@@ -5,8 +5,49 @@ extension OrbitInspectAgent {
 
       var el_selected = null;
       var el_history = [null, null, null, null, null]; // $0..$4
-      // Adopts the records the early-capture stub kept for listeners added before this agent loaded.
-      var el_listeners = (window.__orbitInspectEarly && window.__orbitInspectEarly.listeners) || new WeakMap();
+      var el_listeners = new WeakMap();
+      // Records are weak, deduplicated and bounded, so a page that adds listeners forever neither leaks its closures nor makes each removal scan a list that only grows.
+      var EL_LISTENER_CAP = 500;
+      var EL_LISTENER_SWEEP_FROM = 64;
+      var EL_LISTENER_DUPLICATE_WINDOW = 8;
+
+      function ElListenerRecord(type, capture, passive, once, handler) {
+        this.type = type; this.capture = capture; this.passive = passive; this.once = once;
+        this.handlerSource = ""; this.sourceURL = null; this.sourceLine = null; this.beforeOpen = true;
+        this.ref = null; this.strong = null;
+        var weak = null;
+        try { if (typeof WeakRef === "function") weak = new WeakRef(handler); } catch (e) {}
+        if (weak) this.ref = weak; else this.strong = handler;
+      }
+      try { Object.defineProperty(ElListenerRecord.prototype, "handler", { get: function () { return this.ref ? this.ref.deref() : this.strong; } }); } catch (e) {}
+
+      function el_listenerKnown(list, type, capture, handler) {
+        for (var i = list.length - 1, looked = 0; i >= 0 && looked < EL_LISTENER_DUPLICATE_WINDOW; i--, looked++) {
+          var other = list[i];
+          if (other.type === type && other.capture === capture && other.handler === handler) return true;
+        }
+        return false;
+      }
+
+      function el_listenerPush(list, record) {
+        list.push(record);
+        if (list.length < (list.sweepAt || EL_LISTENER_SWEEP_FROM)) return;
+        var kept = 0;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].handler !== undefined) list[kept++] = list[i];
+        }
+        list.length = kept;
+        if (list.length > EL_LISTENER_CAP) list.splice(0, list.length - EL_LISTENER_CAP);
+        list.sweepAt = Math.max(EL_LISTENER_SWEEP_FROM, list.length * 2);
+      }
+
+      function el_listenerPop(list, type, handler, capture) {
+        for (var i = list.length - 1; i >= 0; i--) {
+          var record = list[i];
+          if (record.type === type && record.capture === capture && record.handler === handler) { list.splice(i, 1); return true; }
+        }
+        return false;
+      }
       var el_mutationBuffer = [];
       var el_mutationTimer = null;
       var el_forceStateMap = {};
@@ -1822,15 +1863,9 @@ extension OrbitInspectAgent {
               var capture = typeof options === "boolean" ? options : !!(options && options.capture);
               var passive = !!(options && typeof options === "object" && options.passive);
               var once    = !!(options && typeof options === "object" && options.once);
-              // The early-capture stub's records are weak, deduplicated and bounded; the same ones are used here so a long-open inspector does not make this list the thing that grows.
-              var early = window.__orbitInspectEarly;
-              var bounded = !!(early && early.record && early.push && early.known);
-              if (bounded && early.known(list, type, capture, handler)) return result;
+              if (el_listenerKnown(list, type, capture, handler)) return result;
               if (!state.presented) {
-                var quiet = bounded ? early.record(type, capture, passive, once, handler)
-                                    : { type: type, capture: capture, passive: passive, once: once,
-                                        handlerSource: "", sourceURL: null, sourceLine: null, handler: handler, beforeOpen: true };
-                if (bounded) early.push(list, quiet); else list.push(quiet);
+                el_listenerPush(list, new ElListenerRecord(type, capture, passive, once, handler));
                 return result;
               }
               var src = "", url = null, line = null;
@@ -1843,10 +1878,9 @@ extension OrbitInspectAgent {
                   if (lm) { url = lm[1]; line = parseInt(lm[2]); break; }
                 }
               } catch(e3) {}
-              var full = bounded ? early.record(type, capture, passive, once, handler)
-                                 : { type: type, capture: capture, passive: passive, once: once, handler: handler };
+              var full = new ElListenerRecord(type, capture, passive, once, handler);
               full.handlerSource = src; full.sourceURL = url; full.sourceLine = line; full.beforeOpen = false;
-              if (bounded) early.push(list, full); else list.push(full);
+              el_listenerPush(list, full);
             }
           } catch(e) {}
           return result;
@@ -1860,16 +1894,7 @@ extension OrbitInspectAgent {
             var list = el_listeners.get(this);
             if (list) {
               var capture = typeof options === "boolean" ? options : !!(options && options.capture);
-              var early = window.__orbitInspectEarly;
-              if (early && early.pop) {
-                early.pop(list, type, handler, capture);
-              } else {
-                for (var i = list.length - 1; i >= 0; i--) {
-                  if (list[i].type === type && list[i].handler === handler && list[i].capture === capture) {
-                    list.splice(i, 1); break;
-                  }
-                }
-              }
+              el_listenerPop(list, type, handler, capture);
             }
           } catch(e) {}
           return origRemove.apply(this, arguments);

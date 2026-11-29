@@ -681,6 +681,50 @@ final class CommandBarRankingTests: XCTestCase {
         XCTAssertEqual(url.absoluteString, "http://localhost:3000")
     }
 
+    func test_results_aTypedAddressLeadsHistoryThatOnlyContainsIt() {
+        let env = AppEnvironment()
+        let profile = Profile(name: "Personal")
+        env.state.profiles = [profile]
+        let space = Space(name: "Personal", profileID: profile.id)
+        env.state.spaces = [space]
+        env.state.activeSpaceID = space.id
+        env.historyEntries = [
+            HistoryEntry(url: URL(string: "https://www.google.com/search?q=localhost:3000?time%3D19:00")!, title: "localhost:3000?time=19:00 - Google Search", visitedAt: Date().addingTimeInterval(-60), visitCount: 40, profileID: profile.id, wasTyped: true),
+            HistoryEntry(url: URL(string: "http://localhost:3000/")!, title: "Next app", visitedAt: Date().addingTimeInterval(-60), visitCount: 200, profileID: profile.id, wasTyped: true),
+        ]
+
+        let results = CommandBarEngine.results(query: "localhost:3000", mode: .newTab, env: env, suggestions: [])
+
+        guard case .typedURL(let url) = results.first?.kind else {
+            XCTFail("What was typed must lead; results were \(results.map(\.title))")
+            return
+        }
+        XCTAssertEqual(url.absoluteString, "http://localhost:3000")
+        XCTAssertFalse(results.contains { result in
+            if case .history(let entry) = result.kind { return entry.url.host() == "localhost" }
+            return false
+        }, "the history entry for the typed page itself only repeats the first row")
+    }
+
+    func test_results_aTypedFullDomainLeadsAFrecentDeepPageOnThatSite() {
+        let env = AppEnvironment()
+        let profile = Profile(name: "Personal")
+        env.state.profiles = [profile]
+        let space = Space(name: "Personal", profileID: profile.id)
+        env.state.spaces = [space]
+        env.state.activeSpaceID = space.id
+        env.historyEntries = [
+            HistoryEntry(url: URL(string: "https://stackoverflow.com/questions/1/stackoverflow-com-tips")!, title: "stackoverflow.com tips", visitedAt: Date().addingTimeInterval(-30), visitCount: 500, profileID: profile.id, wasTyped: true),
+        ]
+
+        let results = CommandBarEngine.results(query: "stackoverflow.com", mode: .newTab, env: env, suggestions: [])
+
+        guard case .typedURL = results.first?.kind else {
+            XCTFail("The typed address must lead; results were \(results.map(\.title))")
+            return
+        }
+    }
+
     // The row CommandBarView highlights (selectedIndex, reset to 0 on every refresh) is always
     // results[0]; commit(instant:) always activates results[selectedIndex]. Asserting against
     // results.first?.kind.activationIntent is therefore exactly "what Enter does" for these cases —
@@ -875,6 +919,36 @@ final class CommandBarRankingTests: XCTestCase {
             KnownTLDs.count, 400,
             "KnownTLDs holds only \(KnownTLDs.count) entries — it has been gutted, and most typed domains will fall through to search."
         )
+    }
+
+    func test_knownTLDs_holdTheWholeDelegatedRootZone() {
+        XCTAssertGreaterThan(KnownTLDs.count, 1_400, "the whole IANA list, not a sample of it")
+        for tld in ["fit", "pizza", "photography", "xn--p1ai", "bl", "eh", "internal"] {
+            XCTAssertTrue(KnownTLDs.isKnown(tld: tld), "\(tld) must be known")
+        }
+        XCTAssertFalse(KnownTLDs.isKnown(tld: "c"))
+        XCTAssertFalse(KnownTLDs.isKnown(tld: "notatld"))
+    }
+
+    func test_results_aTypedDomainOnARecentTLDLeadsEvenWhenAnOpenTabMentionsIt() {
+        XCTAssertEqual(CommandBarEngine.detectTypedURL("were.fit")?.absoluteString, "https://were.fit")
+
+        let env = AppEnvironment()
+        let profile = Profile(name: "Personal")
+        env.state.profiles = [profile]
+        let space = Space(name: "Personal", profileID: profile.id)
+        env.state.spaces = [space]
+        env.state.activeSpaceID = space.id
+        let tab = Tab(spaceID: space.id, section: .today, url: URL(string: "https://ap.www.namecheap.com/domains/domaincontrolpanel/were.fit/domain")!, title: "Domain")
+        env.state.tabs[tab.id] = tab
+
+        let results = CommandBarEngine.results(query: "were.fit", mode: .newTab, env: env, suggestions: [])
+
+        guard case .typedURL(let url) = results.first?.kind else {
+            XCTFail("were.fit is an address and must lead; results were \(results.map(\.title))")
+            return
+        }
+        XCTAssertEqual(url.host(), "were.fit")
     }
 
     // MARK: - One site, not a flood

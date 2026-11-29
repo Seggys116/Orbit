@@ -499,7 +499,11 @@ nonisolated enum CommandBarEngine {
         // now is a parameter, not read directly: frecency makes this function's output time-dependent, and two calls microseconds apart can break a test comparing two result lists for equality.
         // Taken before the history loop adds its own keys: a site root already offered as an open tab, a favourite or the typed address must not be offered again as a synthesised row.
         var siteRootClaims = claimedDestinations
-        if let typedURL = request.typedURL { siteRootClaims.insert(dedupeKey(for: typedURL)) }
+        if let typedURL = request.typedURL {
+            siteRootClaims.insert(dedupeKey(for: typedURL))
+            // The typed address is already the first row; a history entry for that same page would only repeat it.
+            claimedDestinations.insert(dedupeKey(for: typedURL))
+        }
 
         if cancellable && Task.isCancelled { return ScoredSources(rows: [], wasCancelled: true) }
         var rankedHistory: [ScoredHistory] = []
@@ -571,7 +575,7 @@ nonisolated enum CommandBarEngine {
             items.append(CommandResult(id: "suggest-\(suggestion)", kind: .searchSuggestion(suggestion), title: suggestion, subtitle: "Search \(plan.searchEngine.displayName)", symbolName: "magnifyingglass", score: PriorityScore.networkSuggestion))
         }
 
-        return pinningVerbatimRows(in: limitingRepeatedPages(in: items.sorted { $0.score > $1.score }), query: trimmed, atTop: plan.editsCurrentPage)
+        return pinningVerbatimRows(in: limitingRepeatedPages(in: items.sorted { $0.score > $1.score }), query: trimmed, typedURL: plan.request.typedURL, atTop: plan.editsCurrentPage)
     }
 
     // Actions never change at runtime, so their lowercased search text is built once instead of on every keystroke.
@@ -753,7 +757,7 @@ nonisolated enum CommandBarEngine {
     // Verbatim row gets a reserved slot, not a raised score (which would re-break
     // CommandBarRankingTests): literalSearchFallback is low enough that history alone can sink it off-screen. min(_,1) makes this a reservation, not a promotion.
     // atTop: editing a tab's own URL. There the verbatim row leads unconditionally, so Enter can never "switch to" an open tab that merely matches what was typed.
-    private static func pinningVerbatimRows(in results: [CommandResult], query: String, atTop: Bool = false) -> [CommandResult] {
+    private static func pinningVerbatimRows(in results: [CommandResult], query: String, typedURL: URL? = nil, atTop: Bool = false) -> [CommandResult] {
         guard let verbatimIndex = results.firstIndex(where: { isVerbatimRow($0, query: query) }) else { return results }
         var remaining = results
         var block = [remaining.remove(at: verbatimIndex)]
@@ -767,8 +771,34 @@ nonisolated enum CommandBarEngine {
             if case .history(let entry) = first.kind { return !namesTheEntry(entry, query: query) }
             return false
         } ?? false
-        remaining.insert(contentsOf: block, at: atTop || leadsWithCrossSpaceRow || leadsWithPathOnlyMatch ? 0 : min(verbatimIndex, 1))
+        // Match scores grow with the length of the text, so a long typed address can lose to a history row that merely contains it (a past search for "localhost:3000" outranked localhost:3000). An address the user typed in full therefore leads, unless some page's host continues it ("github.co" while github.com is known), which is the partial-domain case the scores are there to settle.
+        let typedAddressLeads: Bool = {
+            guard case .typedURL = results[verbatimIndex].kind, let typedURL else { return false }
+            return !remaining.contains { continuesTypedHost(typedURL, by: $0) }
+        }()
+        remaining.insert(contentsOf: block, at: atTop || typedAddressLeads || leadsWithCrossSpaceRow || leadsWithPathOnlyMatch ? 0 : min(verbatimIndex, 1))
         return remaining
+    }
+
+    // "www." dropped, port kept: localhost:3000 and localhost:30001 are different hosts, and the second continues the first.
+    private static func hostKey(_ url: URL) -> String? {
+        guard var host = url.host()?.lowercased() else { return nil }
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        if let port = url.port { host += ":\(port)" }
+        return host
+    }
+
+    private static func continuesTypedHost(_ typed: URL, by result: CommandResult) -> Bool {
+        guard let typedKey = hostKey(typed) else { return false }
+        let otherKey: String?
+        switch result.kind {
+        case .history(let entry): otherKey = hostKey(entry.url)
+        case .favorite(let favorite): otherKey = hostKey(favorite.url)
+        case .openTab, .pinnedTab, .tabInOtherSpace: otherKey = result.faviconHost.map { $0.lowercased().hasPrefix("www.") ? String($0.lowercased().dropFirst(4)) : $0.lowercased() }
+        default: otherKey = nil
+        }
+        guard let otherKey else { return false }
+        return otherKey != typedKey && otherKey.hasPrefix(typedKey)
     }
 
     /// Whether the text is in the entry's title or names its site, as opposed to turning up only in the path or query.

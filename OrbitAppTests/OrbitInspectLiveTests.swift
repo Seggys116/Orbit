@@ -32,7 +32,7 @@ final class OrbitInspectLiveTests: XCTestCase {
                 contents.close()
             }
 
-            // Native network capture and the early console stub record the page load while DevTools is closed.
+            // Native network capture records the page load while DevTools is closed; the page itself carries nothing.
             let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
             contents.load(server.baseURL)
             try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
@@ -54,17 +54,15 @@ final class OrbitInspectLiveTests: XCTestCase {
             let fetched = try XCTUnwrap(session.network.records.first { $0.url.hasSuffix("/api/data.json") })
             XCTAssertEqual(fetched.requestHeader("X-Fixture"), "yes", "a custom request header must show up")
 
-            try await self.waitUntil("uncaught exception buffered while DevTools is closed", timeout: .seconds(8)) {
-                (try await session.evaluate("""
-                    window.__orbitInspectEarly?.con.some(entry =>
-                        entry.level === 'exception' && entry.args[0].v.includes('late failure')) === true
-                    """) as? Bool) == true
-            }
+            let untouched = try await session.evaluate("typeof window.__orbitInspectEarly === 'undefined' && typeof window.__orbitInspect === 'undefined'") as? Bool
+            XCTAssertEqual(untouched, true, "a page loaded with DevTools closed must carry nothing of the inspector")
             OrbitDevToolsStore.shared.open(contents, panel: .elements, inspectAt: nil, armPicker: false)
             XCTAssertTrue(session.isPresented)
-            try await self.waitUntil("historical console errors", timeout: .seconds(8)) { session.console.errorCount >= 2 }
+            // The agent loads with the next document, so the console fills from a reload.
+            session.reloadPage()
+            try await self.waitUntil("console errors after a reload with the inspector open", timeout: .seconds(8)) { session.console.errorCount >= 2 }
             XCTAssertTrue(session.console.errorMessages.contains { $0.contains("late failure") },
-                          "an uncaught exception from before opening must appear. Got: \(session.console.errorMessages)")
+                          "an uncaught exception on a page loaded with the inspector open must appear. Got: \(session.console.errorMessages)")
             XCTAssertGreaterThanOrEqual(session.console.entries.count, 5)
 
             session.refresh(force: true)

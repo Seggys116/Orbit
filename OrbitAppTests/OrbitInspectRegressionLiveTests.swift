@@ -713,13 +713,13 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
             contents.load(server.baseURL)
             try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
 
-            let isStubOnly = "typeof window.__orbitInspectEarly === 'object' && typeof window.__orbitInspect === 'undefined'"
-            let stubOnlyBeforeChurn = try await session.evaluate(isStubOnly) as? Bool
-            XCTAssertEqual(stubOnlyBeforeChurn, true, "ordinary navigation must install only the stub")
+            let isUntouched = "typeof window.__orbitInspectEarly === 'undefined' && typeof window.__orbitInspect === 'undefined'"
+            let untouchedBeforeChurn = try await session.evaluate(isUntouched) as? Bool
+            XCTAssertEqual(untouchedBeforeChurn, true, "ordinary navigation must install nothing of the inspector")
             _ = try await session.evaluate("for (var i = 0; i < 500; i++) { var d = document.createElement('div'); d.textContent = i; document.body.appendChild(d); d.setAttribute('data-x', i); d.remove(); } 1")
             try await Task.sleep(for: .milliseconds(200))
-            let stubOnlyAfterChurn = try await session.evaluate(isStubOnly) as? Bool
-            XCTAssertEqual(stubOnlyAfterChurn, true, "DOM churn while closed must leave the page with only the stub")
+            let untouchedAfterChurn = try await session.evaluate(isUntouched) as? Bool
+            XCTAssertEqual(untouchedAfterChurn, true, "DOM churn while closed must leave the page with nothing of the inspector")
             let beforeOpening = try await session.evaluate("""
                 document.getElementById('target').addEventListener('click', function closedHandler() { return 1; });
                 window.addEventListener('beforeunload', function () {});
@@ -747,7 +747,7 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
             _ = try await session.evaluate("var n = document.createElement('p'); n.id = 'late'; document.body.appendChild(n); 1")
             try await self.waitUntil("added node in the tree", timeout: .seconds(5)) { self.node(session, id: "late") != nil }
 
-            // Listeners added while closed are still listed, marked as such and without a location.
+            // Listeners added while closed were never recorded: the page carried nothing to record them. Those added once open are listed.
             _ = try await session.evaluate("document.getElementById('target').addEventListener('keydown', function openHandler() {}); 1")
             let target = try XCTUnwrap(self.node(session, id: "target"))
             session.elements.detailTab = .listeners
@@ -756,14 +756,10 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
                 session.elements.eventListeners.contains { $0.eventType == "keydown" }
             }
             let listeners = session.elements.eventListeners
-            let closedClick = try XCTUnwrap(listeners.first { $0.eventType == "click" && !$0.isAncestor })
-            XCTAssertTrue(closedClick.addedBeforeInspector)
-            XCTAssertNil(closedClick.sourceURL)
-            XCTAssertTrue(closedClick.handlerSource.contains("closedHandler"), "the handler text is still available: \(closedClick.handlerSource)")
             let openKey = try XCTUnwrap(listeners.first { $0.eventType == "keydown" })
             XCTAssertFalse(openKey.addedBeforeInspector)
-            XCTAssertTrue(listeners.contains { $0.isWindow && $0.eventType == "beforeunload" && $0.addedBeforeInspector },
-                          "window listeners added while closed are still known (Lighthouse's unload check reads them)")
+            XCTAssertFalse(listeners.contains { $0.handlerSource.contains("closedHandler") },
+                           "a listener added while the inspector was closed must not have been recorded by the page")
             session.elements.detailTab = .styles
 
             for _ in 0..<3 {
@@ -892,6 +888,9 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
     func testForgedHelloAndNavigateCannotChangeTheURLOrWipeEvidence() throws {
         try openInspector { session, contents, _ in
             session.select(panel: .console)
+            try await self.waitUntil("agent presented", timeout: .seconds(8)) {
+                (try await session.evaluate("window.__orbitInspect ? window.__orbitInspect.stats().presented : false") as? Bool) == true
+            }
             _ = try await session.evaluate("console.log('evidence'); 1")
             try await self.waitUntil("console evidence", timeout: .seconds(5)) {
                 session.console.entries.contains { $0.plainText.contains("evidence") }

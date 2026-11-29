@@ -58,7 +58,7 @@ final class OrbitDevToolsStore {
         let session = ensureSession(for: contents)
         session.isPresented = true
         if session.pageURL.isEmpty, let url = contents.webView.url { session.pageURL = url.absoluteString }
-        // The closed-page stub sends no hello, so the title comes from WebKit.
+        // A page with no inspector sends no hello, so the title comes from WebKit.
         if let title = contents.webView.title { session.pageTitle = title }
         session.installFullAgentScript()
         session.attachAgentIfNeeded()
@@ -84,7 +84,7 @@ final class OrbitDevToolsStore {
         session.performance.stopRecording()
         session.device.deactivate()
         session.picking = false
-        session.command(["op": "detach"])
+        if session.agentReady { session.command(["op": "detach"]) }
         session.detachSubframeAgents()
         session.removeFullAgentScript()
         session.attachPolicy.didDetach()
@@ -214,7 +214,7 @@ final class OrbitInspectSession {
     func documentDidCommit(url: URL?) {
         pageURL = url?.absoluteString ?? ""
         subframes.removeAll()
-        // A closed inspector's pages carry only the early-capture stub, so the next command has to inject the agent itself.
+        // A closed inspector's pages carry no agent, so the next command has to inject it itself.
         if !isPresented { agentReady = false }
         for module in modules { module.pageDidReset(preservingLog: preserveLog) }
         picking = false
@@ -235,7 +235,7 @@ final class OrbitInspectSession {
         OrbitInspectAgent.setFullAgentScript(false, on: controller)
     }
 
-    /// Frames already loaded when the inspector opens only have the stub, so the agent is loaded into the ones that said hello.
+    /// Frames already loaded when the inspector opens have no agent until they load again; only a frame that has already said hello is attached here.
     func attachSubframeAgents() {
         guard let webView = contents?.webView, !subframes.isEmpty else { return }
         let frames = subframes
@@ -393,7 +393,10 @@ final class OrbitInspectSession {
     func command(_ object: [String: Any]) {
         guard let contents, !contents.isClosed else { return }
         let inject = !agentReady
-        if inject { agentReady = true }
+        if inject {
+            agentReady = true
+            if let controller = userContentController { OrbitInspectBridge.shared.attach(to: controller) }
+        }
         guard let script = Self.invocation(object, inject: inject) else { return }
         commandTail = Task { [weak self, weak contents, commandTail] in
             await commandTail?.value
