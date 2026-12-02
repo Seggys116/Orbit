@@ -18,6 +18,29 @@ private struct ElRowControlBoundsKey: PreferenceKey {
     }
 }
 
+// focus asked for as the field appears is dropped while the tree is changing; ask again until it holds
+private struct ClaimsFocusWhileEditing: ViewModifier {
+    var focus: FocusState<Bool>.Binding
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { focus.wrappedValue = true }
+            .task {
+                for _ in 0..<40 {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if Task.isCancelled || focus.wrappedValue { return }
+                    focus.wrappedValue = true
+                }
+            }
+    }
+}
+
+private extension View {
+    func claimsFocusWhileEditing(_ focus: FocusState<Bool>.Binding) -> some View {
+        modifier(ClaimsFocusWhileEditing(focus: focus))
+    }
+}
+
 struct ElTreeRowView: View {
     var row: ElFlatRow
     var session: OrbitInspectSession
@@ -293,7 +316,7 @@ struct ElTreeRowView: View {
                     RoundedRectangle(cornerRadius: OrbitRadius.xs, style: .continuous)
                         .strokeBorder(InspectChrome.accent, lineWidth: 1)
                 )
-                .onAppear { editFocused = true }
+                .claimsFocusWhileEditing($editFocused)
                 .onSubmit { model.commitInlineEdit() }
                 .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
                 .onChange(of: editFocused) { _, focused in
@@ -380,7 +403,7 @@ struct ElTreeRowView: View {
                 RoundedRectangle(cornerRadius: OrbitRadius.xs, style: .continuous)
                     .strokeBorder(InspectChrome.accent, lineWidth: 1)
             )
-            .onAppear { editFocused = true }
+            .claimsFocusWhileEditing($editFocused)
             .onSubmit { model.commitInlineEdit() }
             .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
             .onChange(of: editFocused) { _, focused in
@@ -418,7 +441,7 @@ struct ElTreeRowView: View {
                         .strokeBorder(InspectChrome.accent, lineWidth: 1)
                 )
                 .padding(.trailing, 8)
-                .onAppear { editFocused = true }
+                .claimsFocusWhileEditing($editFocused)
                 .onSubmit { model.commitInlineEdit() }
                 .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
                 .onChange(of: editFocused) { _, focused in

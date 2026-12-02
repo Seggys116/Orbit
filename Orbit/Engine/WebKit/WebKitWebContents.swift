@@ -713,21 +713,14 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         delegate?.webContents(self, didChangeZoomFactor: factor)
     }
 
+    // sets what prefers-color-scheme answers; never writes the page's own color-scheme, so a site that did not ask for dark stays light
     func setPreferredColorScheme(_ scheme: ContentColorScheme?) {
         preferredScheme = scheme
-        let value: String
         switch scheme {
-        case .dark:
-            value = "dark"
-            webView.appearance = NSAppearance(named: .darkAqua)
-        case .light:
-            value = "light"
-            webView.appearance = NSAppearance(named: .aqua)
-        case nil:
-            value = "light dark"
-            webView.appearance = nil
+        case .dark: webView.appearance = NSAppearance(named: .darkAqua)
+        case .light: webView.appearance = NSAppearance(named: .aqua)
+        case nil: webView.appearance = nil
         }
-        webView.evaluateJavaScript("document.documentElement.style.colorScheme='\(value)'", completionHandler: nil)
     }
 
     func setMuted(_ muted: Bool) {

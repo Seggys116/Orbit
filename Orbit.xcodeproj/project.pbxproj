@@ -192,6 +192,7 @@
 		1AD85BF91D8BFEABF32BF18C /* FolderHoverPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA628109465E7AA9C343982E /* FolderHoverPreviewView.swift */; };
 		1B1D810058524A054C6BB2F6 /* ProcessSandboxProbeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9848C8DB902E184EBED7712B /* ProcessSandboxProbeTests.swift */; };
 		1B23911538DF6A5AAC52724F /* OrbitLighthouseViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34FD5631E0388C4DA06FAA14 /* OrbitLighthouseViews.swift */; };
+		1B31EE87B3F42F9BE7725CB1 /* InspectElementsEditingLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A7B6E20690EEE0E8C5D5DEC /* InspectElementsEditingLiveTests.swift */; };
 		1B54D8F396BFB746D28855B0 /* WebKitExtensionServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F79523215EB351055390068 /* WebKitExtensionServices.swift */; };
 		1B56E34AEAC4C09CDC4EF5F2 /* SettingsVerificationProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C83DC7D615CAD0FA0CD3B56 /* SettingsVerificationProbe.swift */; };
 		1B58094736301FB8D9101F9B /* ToolbarAddressCopyControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA4A4F15C9D17C99B49E7 /* ToolbarAddressCopyControl.swift */; };
@@ -2369,6 +2370,7 @@
 		79A98081AC828F449594D758 /* FolderPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderPreview.swift; sourceTree = "<group>"; };
 		79B20B5389585AFC49143D37 /* OrbitApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitApp.swift; sourceTree = "<group>"; };
 		7A709915DE052667B8C6F016 /* WebKitDataStoreIdentifiers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitDataStoreIdentifiers.swift; sourceTree = "<group>"; };
+		7A7B6E20690EEE0E8C5D5DEC /* InspectElementsEditingLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectElementsEditingLiveTests.swift; sourceTree = "<group>"; };
 		7AAA194EF63BCCD124C6AFFD /* NewSpaceFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewSpaceFlowView.swift; sourceTree = "<group>"; };
 		7B05EF8AA3361DA49E30D3D2 /* BookmarkMutationRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarkMutationRouter.swift; sourceTree = "<group>"; };
 		7B1C3D258A1EE6E1B0ADC47B /* LibraryPreviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPreviewModel.swift; sourceTree = "<group>"; };
@@ -4146,6 +4148,7 @@
 				BC5A8680847C9143104DAFAA /* IncognitoWindowSessionTests.swift */,
 				120137150390CC1D1D864CB5 /* IndependentWindowSessionTests.swift */,
 				63EDF6C6DDF71D60450D95C3 /* InspectElementContextMenuTests.swift */,
+				7A7B6E20690EEE0E8C5D5DEC /* InspectElementsEditingLiveTests.swift */,
 				37237F18E4CF7A328298EA4B /* InspectPageFootprintTests.swift */,
 				D415B30EEFA6D75F8FA06808 /* InteractionSmoothnessLiveTests.swift */,
 				E6E74A2E0F1B406AEF839D69 /* LegacyPasswordVaultCleanupTests.swift */,
@@ -6002,6 +6005,7 @@
 				D9852BA6655B66B568D7F7C1 /* IncognitoWindowSessionTests.swift in Sources */,
 				D135C100ADC31A338982013D /* IndependentWindowSessionTests.swift in Sources */,
 				F3A859702F90751C5B3038F3 /* InspectElementContextMenuTests.swift in Sources */,
+				1B31EE87B3F42F9BE7725CB1 /* InspectElementsEditingLiveTests.swift in Sources */,
 				150559D9DBAD5CBC34B5A3BE /* InspectPageFootprintTests.swift in Sources */,
 				EAF9BBE445349589AE82D8D1 /* InteractionSmoothnessLiveTests.swift in Sources */,
 				F7140551E2FA7941640A73E3 /* LegacyPasswordVaultCleanupTests.swift in Sources */,

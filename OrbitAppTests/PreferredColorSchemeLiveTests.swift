@@ -117,6 +117,38 @@ final class PreferredColorSchemeLiveTests: XCTestCase {
         XCTAssertGreaterThan(pixel.2, 200, "page did not repaint its light background (blue channel)")
     }
 
+    // no css at all, so its canvas turns dark only if something sets color-scheme on it
+    private static let plainPage = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>no styles of its own</body></html>"
+
+    private static let lightOnlyPage = """
+    <!doctype html><html><head><meta charset="utf-8"><style>:root { color-scheme: light; }</style></head>
+    <body>asks for light only</body></html>
+    """
+
+    func testAPageThatNeverAskedForDarkStaysLightUnderEveryAppearance() throws {
+        for selection in [AppearanceSettings.Appearance.dark, .automatic, .light] {
+            for (name, html) in [("a page with no styles", Self.plainPage), ("a page that declares color-scheme: light", Self.lightOnlyPage)] {
+                let pixel = try WebKitLiveEngineHost.runLive(timeout: 60) { () -> (Int, Int, Int)? in
+                    AppearanceSettings.shared.selection = selection
+                    EngineAppearance.apply()
+
+                    let contents = try await WebKitLiveEngineHost.makeContents()
+                    defer { contents.close() }
+                    contents.view.frame = NSRect(x: 0, y: 0, width: 320, height: 240)
+                    contents.loadHTML(html, baseURL: nil)
+                    try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+                    // the app pushes the appearance again on a loaded page whenever it changes or a tab returns
+                    EngineAppearance.apply()
+                    return await Self.centrePixel(of: contents)
+                }
+                let sample = try XCTUnwrap(pixel, "capturePreview returned nothing for \(name)")
+                XCTAssertGreaterThan(sample.0, 200, "\(name) was painted dark under \(selection) (red channel)")
+                XCTAssertGreaterThan(sample.1, 200, "\(name) was painted dark under \(selection) (green channel)")
+                XCTAssertGreaterThan(sample.2, 200, "\(name) was painted dark under \(selection) (blue channel)")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private static func prefersDark(_ contents: WebKitWebContents) async throws -> Bool {

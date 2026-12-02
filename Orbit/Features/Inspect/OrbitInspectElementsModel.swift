@@ -184,7 +184,9 @@ final class OrbitElementsModel: OrbitInspectModule {
         case attribute(Int, String)
     }
 
-    var inlineEdit: InlineEdit? = nil
+    var inlineEdit: InlineEdit? = nil {
+        didSet { if inlineEdit == nil, rowsDirty { rebuildVisibleRows() } }
+    }
     var inlineEditText: String = ""
     @ObservationIgnored private var inlineEditOriginal: String = ""
 
@@ -751,15 +753,22 @@ final class OrbitElementsModel: OrbitInspectModule {
         if !forgotten.isEmpty { session?.command(OrbitElementsLogic.discardCommand(entries: forgotten)) }
     }
 
+    // page changes wait while a field is open in a row, and land when it closes
+    private func rebuildVisibleRowsUnlessEditing() {
+        if inlineEdit != nil { rowsDirty = true } else { rebuildVisibleRows() }
+    }
+
     private func rebuildVisibleRows() {
         rowsDirty = false
         parentByNode = OrbitElementsLogic.parentMap(children: childrenMap)
-        visibleRows = OrbitElementsLogic.flattenTree(
+        let rows = OrbitElementsLogic.flattenTree(
             rootIDs: rootIDs,
             nodes: nodes,
             children: childrenMap,
             expanded: expanded
         )
+        // unchanged rows are not replaced, so nothing redraws
+        if rows != visibleRows { visibleRows = rows }
     }
 
     /// Bursts of messages rebuild once per frame, except the first rows, which must not flash the empty state.
@@ -774,7 +783,7 @@ final class OrbitElementsModel: OrbitInspectModule {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.flushDelay)
             self?.rowsFlushScheduled = false
-            if self?.rowsDirty == true { self?.rebuildVisibleRows() }
+            if self?.rowsDirty == true { self?.rebuildVisibleRowsUnlessEditing() }
         }
     }
 
@@ -923,9 +932,12 @@ final class OrbitElementsModel: OrbitInspectModule {
         let nodeID  = OrbitInspectDecode.integer(object, "id")
         guard nodeID == selectedID || selectedID == nil else { return }
 
-        cssVarList = OrbitInspectDecode.strings(object, "cssVars")
+        let vars = OrbitInspectDecode.strings(object, "cssVars")
         let rulesArr = OrbitInspectDecode.objects(object, "rules")
-        styleRules = rulesArr.enumerated().map { (i, obj) in parseStyleRule(obj, index: i) }
+        let rules = rulesArr.enumerated().map { (i, obj) in parseStyleRule(obj, index: i) }
+        // asked again on every change to the element or its children; unchanged rules are not replaced under an open edit
+        if vars != cssVarList { cssVarList = vars }
+        if rules != styleRules { styleRules = rules }
     }
 
     private func parseStyleRule(_ obj: [String: Any], index: Int) -> ElStyleRule {
@@ -1146,7 +1158,7 @@ final class OrbitElementsModel: OrbitInspectModule {
 
         if needsRebuild {
             if !unlinked.isEmpty { purgeUnlinked(unlinked) }
-            rebuildVisibleRows()
+            rebuildVisibleRowsUnlessEditing()
             if let id = selectedID {
                 if nodes[id] == nil {
                     selectedID = nil
