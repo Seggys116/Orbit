@@ -71,7 +71,6 @@ enum OrbitInspectAgent {
         treeHover: false,
         picking: false,
         detached: false,
-        navWrapped: false,
         // True only while the inspector is open; page-costly work for the panels waits for it.
         presented: false
       };
@@ -544,17 +543,22 @@ enum OrbitInspectAgent {
         post({ t: "picking", on: true });
       }
 
-      window.addEventListener("keydown", function (event) {
+      function onPickKey(event) {
         if (event.key === "Escape" && state.picking) {
           stopPick();
           hideHighlight();
         }
-      }, true);
-      window.addEventListener("scroll", function () {
+      }
+      function onPickScroll() {
         if ((state.picking || state.treeHover) && state.hoverEl) draw(state.hoverEl);
-      }, true);
-      window.addEventListener("resize", function () {
-        if ((state.picking || state.treeHover) && state.hoverEl) draw(state.hoverEl);
+      }
+      window.addEventListener("keydown", onPickKey, true);
+      window.addEventListener("scroll", onPickScroll, true);
+      window.addEventListener("resize", onPickScroll);
+      disposers.push(function () {
+        window.removeEventListener("keydown", onPickKey, true);
+        window.removeEventListener("scroll", onPickScroll, true);
+        window.removeEventListener("resize", onPickScroll);
       });
 
       function emit(parent, nodes) {
@@ -563,25 +567,25 @@ enum OrbitInspectAgent {
 
 
       inits.push(function () {
-        // History wrapping and the popstate listener are permanent (they only feed navHooks), so wrap once.
-        if (state.navWrapped) return;
-        state.navWrapped = true;
         function wrap(name) {
           var original = history[name];
           if (typeof original !== "function") return;
-          history[name] = function () {
+          var wrapper = history[name] = function () {
             var result = original.apply(this, arguments);
             navHooks.forEach(function (hook) { try { hook(); } catch (error) {} });
             post({ t: "navigate", href: String(location.href), title: String(document.title || "") });
             return result;
           };
+          disposers.push(function () { restoreIfOurs(history, name, wrapper, original); });
         }
         wrap("pushState");
         wrap("replaceState");
-        window.addEventListener("popstate", function () {
+        function onPop() {
           navHooks.forEach(function (hook) { try { hook(); } catch (error) {} });
           post({ t: "navigate", href: String(location.href), title: String(document.title || "") });
-        });
+        }
+        window.addEventListener("popstate", onPop);
+        disposers.push(function () { window.removeEventListener("popstate", onPop); });
       });
 
 
@@ -611,15 +615,17 @@ enum OrbitInspectAgent {
 
       ops.present = function (message) { setPresented(message.on); };
 
+      // leaves the page as it was found: every wrapper put back, newest first so ones stacked on one function unwind in order, and the agent's one global removed
       ops.detach = function () {
         stopPick();
         hideHighlight();
         setPresented(false);
         state.detached = true;
-        disposers.forEach(function (dispose) { try { dispose(); } catch (error) {} });
+        for (var i = disposers.length - 1; i >= 0; i--) { try { disposers[i](); } catch (error) {} }
         disposers.length = permanentDisposerCount;
         var overlay = document.getElementById("orbit-inspect-root");
         if (overlay) overlay.remove();
+        try { delete window.__orbitInspect; } catch (error) {}
       };
 
       // Runs every init again, only after a detach, so a stray attach cannot double-install anything.
@@ -670,9 +676,11 @@ enum OrbitInspectAgent {
       permanentDisposerCount = disposers.length;
       inits.forEach(function (init) { try { init(); } catch (error) {} });
       try { postHello(); } catch (error) {}
-      window.addEventListener("pageshow", function (event) {
+      function onPageShow(event) {
         if (event.persisted) postHello();
-      });
+      }
+      window.addEventListener("pageshow", onPageShow);
+      disposers.push(function () { window.removeEventListener("pageshow", onPageShow); });
     })();
     """##
 }

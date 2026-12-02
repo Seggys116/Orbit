@@ -765,14 +765,16 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
             for _ in 0..<3 {
                 OrbitDevToolsStore.shared.close(contents)
                 try await Task.sleep(for: .milliseconds(100))
-                stats = try await self.agentStats(session)
-                XCTAssertEqual(stats["presented"] as? Bool, false)
-                XCTAssertEqual(stats["observingDOM"] as? Bool, false)
-                XCTAssertEqual(stats["disposers"] as? Int, stats["permanentDisposers"] as? Int, "\(stats)")
+                try await Task.sleep(for: .milliseconds(300))
+                let left = try await session.evaluate("typeof window.__orbitInspect") as? String
+                XCTAssertEqual(left, "undefined", "closing must take the agent out of the page")
                 OrbitDevToolsStore.shared.open(contents, panel: .elements, inspectAt: nil, armPicker: false)
-                try await Task.sleep(for: .milliseconds(100))
+                try await self.waitUntil("agent back after reopening", timeout: .seconds(8)) {
+                    (try await session.evaluate("window.__orbitInspect ? window.__orbitInspect.stats().presented : false") as? Bool) == true
+                }
                 stats = try await self.agentStats(session)
-                XCTAssertEqual(stats["disposers"] as? Int, baseline, "attach/detach cycles must not grow the disposer list")
+                XCTAssertEqual(stats["observingDOM"] as? Bool, true)
+                XCTAssertEqual(stats["disposers"] as? Int, baseline, "open/close cycles must not grow the disposer list")
             }
         }
     }
@@ -790,13 +792,9 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
             let network = session.network
 
             _ = try await session.evaluate("fetch('/big-closed.txt').then(function (r) { return r.text(); }); 1")
-            try await self.waitUntil("closed fetch recorded", timeout: .seconds(5)) {
-                network.flushIfDirty()
-                return network.records.contains { $0.url.hasSuffix("/big-closed.txt") && $0.status == 200 }
-            }
-            try await Task.sleep(for: .milliseconds(400))
-            let closedID = try XCTUnwrap(network.records.first { $0.url.hasSuffix("/big-closed.txt") }?.id)
-            XCTAssertNil(network.richRecord(id: closedID)?.responseBody, "a body was read with the inspector closed")
+            try await Task.sleep(for: .milliseconds(800))
+            network.flushIfDirty()
+            XCTAssertTrue(network.records.isEmpty, "a request was recorded with the inspector closed: \(network.records.map(\.url))")
 
             OrbitDevToolsStore.shared.open(contents, panel: .network, inspectAt: nil, armPicker: false)
             // The page only reads a body once the agent is in and has been told the inspector is open; both go through the command queue.
@@ -1116,7 +1114,10 @@ final class OrbitInspectRegressionLiveTests: XCTestCase {
 
     /// One row per request, each with its URL, method and status.
     func testNetworkListHasOneFullyPopulatedRowPerRequest() throws {
-        try openInspector { session, _, _ in
+        try openInspector { session, contents, _ in
+            // requests are recorded while dev tools is open, so the page is loaded again with it open
+            session.reloadPage()
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
             session.select(panel: .network)
             let network = session.network
             let expected = ["/", "/plain.css", "/modern.css", "/authored.css", "/frame.html", "/app.js", "/pixel.png",

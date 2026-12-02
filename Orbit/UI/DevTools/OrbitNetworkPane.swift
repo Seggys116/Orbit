@@ -138,6 +138,14 @@ struct OrbitNetworkPane: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
+                    if model.records.isEmpty {
+                        InspectEmptyState(
+                            symbol: "arrow.triangle.2.circlepath",
+                            title: "No requests recorded yet",
+                            message: "Requests are recorded only while Dev Tools is open. Reload the page to see the ones it makes."
+                        )
+                        .frame(height: 180)
+                    }
                     ForEach(model.filteredRecords) { record in
                         NetworkRow(record: record, model: model)
                             .id(record.id)

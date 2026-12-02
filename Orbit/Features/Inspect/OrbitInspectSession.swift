@@ -84,7 +84,11 @@ final class OrbitDevToolsStore {
         session.performance.stopRecording()
         session.device.deactivate()
         session.picking = false
-        if session.agentReady { session.command(["op": "detach"]) }
+        if session.agentReady {
+            session.command(["op": "detach"])
+            // the page's agent is gone once that runs, so the next command brings a fresh one
+            session.agentReady = false
+        }
         session.detachSubframeAgents()
         session.removeFullAgentScript()
         session.attachPolicy.didDetach()

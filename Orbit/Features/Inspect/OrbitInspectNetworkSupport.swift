@@ -148,12 +148,18 @@ struct NetRecord: Identifiable, Sendable {
 }
 
 /// Subresources arrive through WebKit's private resource-load delegate; the main document arrives through the navigation delegate instead.
+/// nothing is recorded, and no work is done for a request, unless an inspector is open on the page
 enum OrbitInspectNativeNetwork {
 
     @MainActor
+    private static func presentedSession(for contents: WebKitWebContents) -> OrbitInspectSession? {
+        guard let session = OrbitDevToolsStore.shared.session(for: contents), session.isPresented else { return nil }
+        return session
+    }
+
+    @MainActor
     static func requestSent(contents: WebKitWebContents, info: NSObject, request: URLRequest) {
-        guard let url = request.url else { return }
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents), let url = request.url else { return }
         let net = session.network
         let loadID = String(kvcUInt64(info, "resourceLoadID"))
         let isMain = kvcIsMain(info)
@@ -188,7 +194,7 @@ enum OrbitInspectNativeNetwork {
     @MainActor
     static func mainFrameWillLoad(contents: WebKitWebContents, request: URLRequest) {
         guard let url = request.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents) else { return }
         let headers = (request.allHTTPHeaderFields ?? [:])
             .map { OrbitHeader(name: $0.key, value: $0.value) }
             .sorted { $0.name.lowercased() < $1.name.lowercased() }
@@ -213,7 +219,7 @@ enum OrbitInspectNativeNetwork {
     @MainActor
     static func mainFrameDidReceive(contents: WebKitWebContents, response: HTTPURLResponse) {
         guard let scheme = response.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents) else { return }
         session.network.noteMainFrameResponse(response)
     }
 
@@ -246,7 +252,7 @@ enum OrbitInspectNativeNetwork {
 
     @MainActor
     static func responseReceived(contents: WebKitWebContents, info: NSObject, response: URLResponse) {
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents) else { return }
         let loadID = String(kvcUInt64(info, "resourceLoadID"))
         let fromCache = (info.value(forKey: "loadedFromCache") as? Bool) == true
 
@@ -273,7 +279,7 @@ enum OrbitInspectNativeNetwork {
 
     @MainActor
     static func redirected(contents: WebKitWebContents, info: NSObject, response: URLResponse, newRequest: URLRequest) {
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents) else { return }
         let loadID = String(kvcUInt64(info, "resourceLoadID"))
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
@@ -288,7 +294,7 @@ enum OrbitInspectNativeNetwork {
 
     @MainActor
     static func completed(contents: WebKitWebContents, info: NSObject, error: Error?, response: URLResponse?) {
-        let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+        guard let session = presentedSession(for: contents) else { return }
         let loadID = String(kvcUInt64(info, "resourceLoadID"))
         let fromCache = (info.value(forKey: "loadedFromCache") as? Bool) == true
         let isCancelled = (error as? URLError)?.code == .cancelled

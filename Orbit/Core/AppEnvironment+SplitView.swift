@@ -84,9 +84,106 @@ extension AppEnvironment {
 
     func splitGroup(for tabID: TabID) -> SplitGroup? { store.splitGroup(for: tabID) }
 
+    // the tabs a sidebar drag of this one carries: its whole split, in the order the sidebar lists them, so the split moves as one
+    // row; only members in the same list (Today, or the same Pinned folder) come along, and a tab in no split is just itself
+    func splitBlock(of tabID: TabID) -> [TabID] {
+        guard let tab = tab(tabID), let group = splitGroup(for: tabID), group.tabIDs.count > 1 else { return [tabID] }
+        let siblings: [TabID]
+        if tab.section == .pinned {
+            let nodes = pinnedNodes(in: tab.spaceID)
+            guard let location = PinnedTreeLocation.locate(tabID, in: nodes) else { return [tabID] }
+            let list: [SidebarNode]
+            if let folderID = location.parent, case .folder(let folder)? = PinnedNodeTree.find(folderID, in: nodes) {
+                list = folder.children
+            } else {
+                list = nodes
+            }
+            siblings = list.compactMap { if case .tab(let id) = $0 { return id } else { return nil } }
+        } else {
+            siblings = todayTabs(in: tab.spaceID).map(\.id)
+        }
+        let block = siblings.filter { group.tabIDs.contains($0) }
+        return block.contains(tabID) && block.count > 1 ? block : [tabID]
+    }
+
     var activeSplitGroup: SplitGroup? {
         guard let activeTabID else { return nil }
         return splitGroup(for: activeTabID)
+    }
+
+    // puts a dragged block beside an anchor in Today: the first member where a single tab would go, each next one right after the one before it
+    func placeTodayBlock(_ block: [TabID], beside anchorID: TabID, after: Bool, unpinning: Bool, in spaceID: SpaceID) {
+        guard !block.contains(anchorID) else { return }
+        var previous: TabID?
+        for member in block {
+            let ids = todayTabs(in: spaceID).map(\.id)
+            let draggedIndex = unpinning ? nil : ids.firstIndex(of: member)
+            let index: Int
+            if let previous, let previousIndex = ids.firstIndex(of: previous) {
+                index = SidebarReorderMath.insertionIndex(after: previousIndex, draggedIndex: draggedIndex)
+            } else if let anchorIndex = ids.firstIndex(of: anchorID) {
+                index = after
+                    ? SidebarReorderMath.insertionIndex(after: anchorIndex, draggedIndex: draggedIndex)
+                    : SidebarReorderMath.insertionIndex(before: anchorIndex, draggedIndex: draggedIndex)
+            } else {
+                return
+            }
+            if unpinning {
+                unpinTab(member, toIndex: index, in: spaceID)
+            } else {
+                moveTodayTab(member, toIndex: index, in: spaceID)
+            }
+            previous = member
+        }
+    }
+
+    enum PinnedBlockTarget {
+        case before(UUID)
+        case after(UUID)
+        case insideFolder(FolderID)
+    }
+
+    // the same for the Pinned tree, where a tab that is not pinned yet is pinned on the way
+    func placePinnedBlock(_ block: [UUID], at target: PinnedBlockTarget, pinning: Bool, in spaceID: SpaceID) {
+        switch target {
+        case .before(let id), .after(let id): guard !block.contains(id) else { return }
+        case .insideFolder: break
+        }
+        var previous: UUID?
+        for member in block {
+            let nodes = pinnedNodes(in: spaceID)
+            let memberLocation = pinning ? nil : PinnedTreeLocation.locate(member, in: nodes)
+            func sameParent(_ anchor: (parent: FolderID?, index: Int)) -> Int? {
+                guard let memberLocation, memberLocation.parent == anchor.parent else { return nil }
+                return memberLocation.index
+            }
+            let parent: FolderID?
+            let index: Int
+            if let previous, let after = PinnedTreeLocation.locate(previous, in: nodes) {
+                parent = after.parent
+                index = SidebarReorderMath.insertionIndex(after: after.index, draggedIndex: sameParent(after))
+            } else {
+                switch target {
+                case .before(let id):
+                    let anchor = PinnedTreeLocation.locate(id, in: nodes) ?? (parent: nil, index: nodes.count)
+                    parent = anchor.parent
+                    index = SidebarReorderMath.insertionIndex(before: anchor.index, draggedIndex: sameParent(anchor))
+                case .after(let id):
+                    let anchor = PinnedTreeLocation.locate(id, in: nodes) ?? (parent: nil, index: nodes.count)
+                    parent = anchor.parent
+                    index = SidebarReorderMath.insertionIndex(after: anchor.index, draggedIndex: sameParent(anchor))
+                case .insideFolder(let folderID):
+                    parent = folderID
+                    index = .max
+                }
+            }
+            if pinning {
+                pinTab(member, toParent: parent, atIndex: index, in: spaceID)
+            } else {
+                moveNode(member, toParent: parent, atIndex: index, in: spaceID)
+            }
+            previous = member
+        }
     }
 
     func splitPanes(containing tabID: TabID) -> [Tab] { store.splitPanes(containing: tabID) }

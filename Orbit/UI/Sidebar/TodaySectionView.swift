@@ -166,8 +166,8 @@ struct TodaySectionView: View {
                 resolvedNodeID = payload.nodeID
             }
 
-            let ids = tabs.map(\.id)
-            let draggedIndex = needsUnpin ? nil : ids.firstIndex(of: resolvedNodeID)
+            // a tab in a split carries the whole split, so the row moves as one instead of leaving its other panes behind
+            let block = payload.kind == .favorite ? [resolvedNodeID] : env.splitBlock(of: resolvedNodeID)
 
             @MainActor func apply(toIndex index: Int) {
                 if needsUnpin {
@@ -177,16 +177,15 @@ struct TodaySectionView: View {
                 }
             }
 
+            let ids = tabs.map(\.id)
+            let draggedIndex = needsUnpin ? nil : ids.firstIndex(of: resolvedNodeID)
+
             switch insertion {
             case .before(let targetID):
-                guard let anchorIndex = ids.firstIndex(of: targetID) else { return }
-                let index = SidebarReorderMath.insertionIndex(before: anchorIndex, draggedIndex: draggedIndex)
-                apply(toIndex: index)
+                env.placeTodayBlock(block, beside: targetID, after: false, unpinning: needsUnpin, in: spaceID)
             // Today has no folders, so .insideFolder falls back to the same "insert after" as the row's own bottom strip.
             case .after(let targetID), .insideFolder(let targetID):
-                guard let anchorIndex = ids.firstIndex(of: targetID) else { return }
-                let index = SidebarReorderMath.insertionIndex(after: anchorIndex, draggedIndex: draggedIndex)
-                apply(toIndex: index)
+                env.placeTodayBlock(block, beside: targetID, after: true, unpinning: needsUnpin, in: spaceID)
             case .groupingWithSibling(let targetID, let droppedEdge):
                 guard let anchorIndex = ids.firstIndex(of: targetID) else { return }
                 if env.splitGroup(for: targetID)?.tabIDs.contains(resolvedNodeID) == true { return }

@@ -275,6 +275,73 @@ final class BackgroundTabRendererPolicyTests: XCTestCase {
         XCTAssertEqual(env.webContents.count, 2)
     }
 
+    // MARK: - Leaving a tab
+
+    private func waitUntil(_ description: String, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting for: \(description)") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    // a live tab that is the one in use, chosen an hour ago, with two others live and one released tab to open
+    private func makeLeavingScenario(_ env: AppEnvironment) -> (current: TabID, older: TabID, newer: TabID, cold: TabID) {
+        let spaceID = firstSpaceID(env)
+        env.liveRendererBudget = 3
+        let current = makeLiveTab(env, in: spaceID, url: "https://example.com/form", idleSeconds: 3600)
+        env.store.selectTab(current)
+        env.store.state.tabs[current]?.lastAccessedAt = Date().addingTimeInterval(-3600)
+        let older = makeLiveTab(env, in: spaceID, url: "https://example.com/older", idleSeconds: 200)
+        let newer = makeLiveTab(env, in: spaceID, url: "https://example.com/newer", idleSeconds: 100)
+        let cold = env.store.openTab(url: URL(string: "https://example.com/cold")!, in: spaceID, activate: false)
+        return (current, older, newer, cold)
+    }
+
+    func testTheTabJustLeftIsNotTheFirstOneTheBudgetFrees() {
+        let (env, _) = makeEnvironment()
+        let scenario = makeLeavingScenario(env)
+        XCTAssertEqual(env.activeTabID, scenario.current, "precondition: the long-chosen tab is the one in use")
+
+        env.activateTab(scenario.cold)
+
+        XCTAssertNotNil(env.webContents[scenario.current], "a tab chosen long ago but left a moment ago was freed first, and reloading it empties its form")
+        XCTAssertNil(env.webContents[scenario.older], "the tab left alone longest is the one that pays")
+        XCTAssertNotNil(env.webContents[scenario.cold])
+    }
+
+    func testATabLeftWithAHalfFilledFormSurvivesEveryReleaseButCriticalMemory() async throws {
+        let (env, recorder) = makeEnvironment()
+        let scenario = makeLeavingScenario(env)
+        let form = try XCTUnwrap(recorder.contentsByTab[scenario.current])
+        form.evaluateJavaScriptHandler = { script in script == AppEnvironment.unsavedInputProbe ? true : nil }
+
+        env.activateTab(scenario.cold)
+        try await waitUntil("the page's answer") { env.tabsHoldingUnsavedInput.contains(scenario.current) }
+        env.store.state.tabs[scenario.current]?.lastAccessedAt = Date().addingTimeInterval(-9999)
+
+        let warned = env.releaseBackgroundRenderers(.memoryPressureWarning(idleThreshold: 0))
+        XCTAssertFalse(warned.contains(scenario.current), "a memory warning freed a page with something typed into it")
+        let swept = env.runInactivitySweep(now: Date().addingTimeInterval(24 * 3600))
+        XCTAssertFalse(swept.contains(scenario.current), "the inactivity sweep freed a page with something typed into it")
+        XCTAssertNotNil(env.webContents[scenario.current])
+
+        let critical = env.releaseBackgroundRenderers(.memoryPressureCritical)
+        XCTAssertTrue(critical.contains(scenario.current), "with the system about to run out of memory nothing is spared")
+    }
+
+    func testATabLeftWithACleanPageIsFreedLikeAnyOther() async throws {
+        let (env, _) = makeEnvironment()
+        let scenario = makeLeavingScenario(env)
+
+        env.activateTab(scenario.cold)
+        try await Task.sleep(for: .milliseconds(200))
+        env.store.state.tabs[scenario.current]?.lastAccessedAt = Date().addingTimeInterval(-9999)
+
+        let warned = env.releaseBackgroundRenderers(.memoryPressureWarning(idleThreshold: 0))
+        XCTAssertTrue(warned.contains(scenario.current), "a page with nothing typed into it should still be freed under memory pressure")
+    }
+
     // MARK: - Ordering and eligibility, at the store
 
     func testCandidatesAreOrderedLeastRecentlyUsedFirst() {

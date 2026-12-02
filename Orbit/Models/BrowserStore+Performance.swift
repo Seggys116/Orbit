@@ -12,10 +12,14 @@ nonisolated public struct TabRendererReleasePolicy: Equatable, Sendable {
     // Off under memory pressure: the picture costs memory and keeps the page's process alive for the capture.
     public var capturesSnapshot: Bool
 
-    public init(minimumIdle: TimeInterval, limit: Int?, capturesSnapshot: Bool = true) {
+    // a page with a half-filled form is not released to make room or for sitting idle, since reloading empties the form; only critical memory overrides that
+    public var sparesTabsWithUnsavedInput: Bool
+
+    public init(minimumIdle: TimeInterval, limit: Int?, capturesSnapshot: Bool = true, sparesTabsWithUnsavedInput: Bool = true) {
         self.minimumIdle = minimumIdle
         self.limit = limit
         self.capturesSnapshot = capturesSnapshot
+        self.sparesTabsWithUnsavedInput = sparesTabsWithUnsavedInput
     }
 
     public static func inactivity(after idleThreshold: TimeInterval) -> TabRendererReleasePolicy {
@@ -26,7 +30,7 @@ nonisolated public struct TabRendererReleasePolicy: Equatable, Sendable {
         TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: nil, capturesSnapshot: false)
     }
 
-    public static let memoryPressureCritical = TabRendererReleasePolicy(minimumIdle: 0, limit: nil, capturesSnapshot: false)
+    public static let memoryPressureCritical = TabRendererReleasePolicy(minimumIdle: 0, limit: nil, capturesSnapshot: false, sparesTabsWithUnsavedInput: false)
 
     public static func budgetOvershoot(_ overshoot: Int, idleThreshold: TimeInterval) -> TabRendererReleasePolicy {
         TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: max(0, overshoot))

@@ -69,34 +69,16 @@ struct PinnedSectionView: View {
                 needsPin = payload.spaceID != spaceID
             }
 
-            let currentNodes = nodes
-            let draggedLocation = needsPin ? nil : PinnedTreeLocation.locate(resolvedNodeID, in: currentNodes)
-
-            @MainActor func apply(parent: FolderID?, atIndex index: Int) {
-                if needsPin {
-                    env.pinTab(resolvedNodeID, toParent: parent, atIndex: index, in: spaceID)
-                } else {
-                    env.moveNode(resolvedNodeID, toParent: parent, atIndex: index, in: spaceID)
-                }
-            }
+            // a tab in a split carries the whole split, so the row moves as one instead of leaving its other panes behind
+            let block = payload.kind == .favorite ? [resolvedNodeID] : env.splitBlock(of: resolvedNodeID)
 
             switch insertion {
             case .before(let targetID):
-                let anchor = PinnedTreeLocation.locate(targetID, in: currentNodes) ?? (parent: nil, index: currentNodes.count)
-                let index = SidebarReorderMath.insertionIndex(
-                    before: anchor.index,
-                    draggedIndex: draggedIndexInSameParent(draggedLocation, as: anchor)
-                )
-                apply(parent: anchor.parent, atIndex: index)
+                env.placePinnedBlock(block, at: .before(targetID), pinning: needsPin, in: spaceID)
             case .after(let targetID):
-                let anchor = PinnedTreeLocation.locate(targetID, in: currentNodes) ?? (parent: nil, index: currentNodes.count)
-                let index = SidebarReorderMath.insertionIndex(
-                    after: anchor.index,
-                    draggedIndex: draggedIndexInSameParent(draggedLocation, as: anchor)
-                )
-                apply(parent: anchor.parent, atIndex: index)
+                env.placePinnedBlock(block, at: .after(targetID), pinning: needsPin, in: spaceID)
             case .insideFolder(let folderID):
-                apply(parent: folderID, atIndex: .max)
+                env.placePinnedBlock(block, at: .insideFolder(folderID), pinning: needsPin, in: spaceID)
             case .groupingWithSibling(let targetID, _):
                 // groupIntoNewFolder's moveNode no-ops on a node not yet in the tree, so an unpinned node must be pinned first.
                 if needsPin {
@@ -105,14 +87,6 @@ struct PinnedSectionView: View {
                 groupIntoNewFolder(dragging: resolvedNodeID, onto: targetID)
             }
         }
-    }
-
-    private func draggedIndexInSameParent(
-        _ draggedLocation: (parent: FolderID?, index: Int)?,
-        as anchor: (parent: FolderID?, index: Int)
-    ) -> Int? {
-        guard let draggedLocation, draggedLocation.parent == anchor.parent else { return nil }
-        return draggedLocation.index
     }
 
     private func groupIntoNewFolder(dragging draggedID: UUID, onto targetID: UUID) {

@@ -32,11 +32,25 @@ final class OrbitInspectLiveTests: XCTestCase {
                 contents.close()
             }
 
-            // Native network capture records the page load while DevTools is closed; the page itself carries nothing.
+            // nothing is recorded for a page while dev tools is closed, and the page itself carries nothing
             let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
             contents.load(server.baseURL)
             try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertTrue(session.network.records.isEmpty, "requests were recorded while dev tools was closed: \(session.network.records.map(\.url))")
 
+            let untouched = try await session.evaluate("typeof window.__orbitInspectEarly === 'undefined' && typeof window.__orbitInspect === 'undefined'") as? Bool
+            XCTAssertEqual(untouched, true, "a page loaded with DevTools closed must carry nothing of the inspector")
+            OrbitDevToolsStore.shared.open(contents, panel: .elements, inspectAt: nil, armPicker: false)
+            XCTAssertTrue(session.isPresented)
+            // The agent loads with the next document, so the console fills from a reload.
+            session.reloadPage()
+            try await self.waitUntil("console errors after a reload with the inspector open", timeout: .seconds(8)) { session.console.errorCount >= 2 }
+            XCTAssertTrue(session.console.errorMessages.contains { $0.contains("late failure") },
+                          "an uncaught exception on a page loaded with the inspector open must appear. Got: \(session.console.errorMessages)")
+            XCTAssertGreaterThanOrEqual(session.console.entries.count, 5)
+
+            // the reload recorded the page's requests now that dev tools is open
             try await self.waitUntil("network records", timeout: .seconds(8)) {
                 session.network.records.contains { $0.url.hasSuffix("/api/data.json") && $0.status == 200 }
             }
@@ -54,16 +68,6 @@ final class OrbitInspectLiveTests: XCTestCase {
             let fetched = try XCTUnwrap(session.network.records.first { $0.url.hasSuffix("/api/data.json") })
             XCTAssertEqual(fetched.requestHeader("X-Fixture"), "yes", "a custom request header must show up")
 
-            let untouched = try await session.evaluate("typeof window.__orbitInspectEarly === 'undefined' && typeof window.__orbitInspect === 'undefined'") as? Bool
-            XCTAssertEqual(untouched, true, "a page loaded with DevTools closed must carry nothing of the inspector")
-            OrbitDevToolsStore.shared.open(contents, panel: .elements, inspectAt: nil, armPicker: false)
-            XCTAssertTrue(session.isPresented)
-            // The agent loads with the next document, so the console fills from a reload.
-            session.reloadPage()
-            try await self.waitUntil("console errors after a reload with the inspector open", timeout: .seconds(8)) { session.console.errorCount >= 2 }
-            XCTAssertTrue(session.console.errorMessages.contains { $0.contains("late failure") },
-                          "an uncaught exception on a page loaded with the inspector open must appear. Got: \(session.console.errorMessages)")
-            XCTAssertGreaterThanOrEqual(session.console.entries.count, 5)
 
             session.refresh(force: true)
             try await self.waitUntil("elements tree", timeout: .seconds(8)) { !session.elements.visibleRows.isEmpty }

@@ -878,6 +878,7 @@ final class AppEnvironment {
     // touches state.activeSpaceID — before this existed, opening an
     // Incognito window switched every open window to the Incognito Space.
     func selectSpace(_ id: SpaceID, animated: Bool = true) {
+        let leaving = activeTabID
         animatingSpaceSwitch(animated) {
             guard isWindowScoped else {
                 store.switchToSpace(id)
@@ -886,6 +887,7 @@ final class AppEnvironment {
             guard store.space(id) != nil else { return }
             windowActiveSpaceID = id
         }
+        noteTabLeftScreen(leaving)
         materializeActiveTabIfNeeded()
         syncExtensionActiveTab()
     }
@@ -907,9 +909,11 @@ final class AppEnvironment {
     // Must walk pagerSpaces, never the document's full spaces list — stepping through the full list could step an Incognito or torn-off window onto a Space belonging to a different, persistent window and show that window's own tab, live.
     private func stepSpace(offset: Int) {
         guard isWindowScoped else {
+            let leaving = activeTabID
             animatingSpaceSwitch(true) {
                 if offset > 0 { store.nextSpace() } else { store.previousSpace() }
             }
+            noteTabLeftScreen(leaving)
             materializeActiveTabIfNeeded()
             syncExtensionActiveTab()
             return
@@ -1048,8 +1052,10 @@ final class AppEnvironment {
             OrbitWindowController.window(for: owner)?.makeKeyAndOrderFront(nil)
             return
         }
+        let leaving = activeTabID
         store.selectTab(id, updatingActiveTab: !isIndependentStandardWindow, updatingActiveSpace: !isWindowScoped)
         claimSelectionForThisWindow(id)
+        noteTabLeftScreen(leaving)
         if activeTabID != id {
             Self.logger.error("a tab was chosen but is not the active tab afterwards: sectionIsArchived=\(tab.section == .archived) spaceMatches=\(tab.spaceID == self.activeSpace?.id)")
         }
@@ -1060,6 +1066,19 @@ final class AppEnvironment {
         // Must move AppKit's real first responder, not just the visual highlight, guarded against the Command Bar/Find bar so a tab activation racing one of them never steals focus from a live text field.
         guard !isCommandBarPresented, !isFindBarPresented else { return }
         webContents[id]?.focus()
+    }
+
+    // idleness is measured from when a tab was left, not from when it was chosen, so the tab just left is never the first the policy frees
+    private func noteTabLeftScreen(_ left: TabID?) {
+        guard let left, let now = activeTabID, left != now else { return }
+        var staying: Set<TabID> = [now]
+        if let group = splitGroup(for: now) { staying.formUnion(group.tabIDs) }
+        var leaving: Set<TabID> = [left]
+        if let group = splitGroup(for: left) { leaving.formUnion(group.tabIDs) }
+        for tabID in leaving.subtracting(staying) {
+            store.noteTabAccessed(tabID)
+            checkForUnsavedInput(in: tabID)
+        }
     }
 
     /// Builds a released tab's renderer ahead of the click that will open it. Does nothing the click would not do: a tab with a live page, one already shown in another window, or an archived one (which selecting restores first) is left alone.
@@ -1798,6 +1817,10 @@ final class AppEnvironment {
     // installed, which must never be what its own adoption frees, whatever its tab's last-access time says.
     @ObservationIgnored private var budgetSeenRendererIDs: Set<UUID> = []
 
+    // tabs whose page held something typed or chosen when they were left, and the ones still being looked at; see AppEnvironment+UnsavedInput
+    @ObservationIgnored var tabsHoldingUnsavedInput: Set<TabID> = []
+    @ObservationIgnored var unsavedInputChecksInFlight: Set<TabID> = []
+
     // Root's copy only. Renderers a pane has put on screen: only those have a picture worth keeping on release.
     @ObservationIgnored private var shownRendererIDs: Set<UUID> = []
 
@@ -1954,6 +1977,7 @@ final class AppEnvironment {
         for environment in environments {
             liveTabIDs.formUnion(environment.webContents.keys)
             protected.formUnion(environment.rendererPolicyProtectedTabIDs)
+            if policy.sparesTabsWithUnsavedInput { protected.formUnion(environment.rendererPolicyUnsavedInputTabIDs) }
         }
         let released = store.tabsToReleaseRenderers(
             liveTabIDs: liveTabIDs,
@@ -1984,6 +2008,7 @@ final class AppEnvironment {
         tabErrors.removeValue(forKey: tabID)
         crashedTabs.remove(tabID)
         unresponsiveTabs.remove(tabID)
+        tabsHoldingUnsavedInput.remove(tabID)
         // themeColors is deliberately kept: it's a property of the page,
         // not the renderer — dropping it would flash the header to neutral and back on reselect.
         if let snapshotRequest {
