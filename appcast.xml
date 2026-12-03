@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel><title>Orbit</title><item>
+            <title>2.6.7</title>
+            <pubDate>Thu, 03 Dec 2026 22:10:04 +0000</pubDate>
+            <sparkle:version>45</sparkle:version>
+            <sparkle:shortVersionString>2.6.7</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Seggys116/Orbit/releases/download/v2.6.7/Orbit-2.6.7-arm64.dmg" length="14148416" type="application/octet-stream" sparkle:edSignature="QYuTG6r/jFR6CVTvVEW1CbryLvb8nYpgJCpCOUWi8N1MSYYf4kA6Krz3uraIOH85vM4rLx/4pQ9NYidw07KsAw=="></enclosure>
+        </item>
+    <item>
             <title>2.6.6</title>
             <pubDate>Wed, 02 Dec 2026 21:17:23 +0000</pubDate>
             <sparkle:version>44</sparkle:version>
@@ -81,16 +90,7 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/Seggys116/Orbit/releases/download/v2.5.2/Orbit-2.5.2-arm64.dmg" length="13984390" type="application/octet-stream" sparkle:edSignature="rCL/BUIg8/cHDr/W+IhNtJ+/JfYw9omObYeLEKY3tPqqHIWgfP+jc+wXpSTKqIFoEpuilE40qF0wWQK2nfgWBg=="></enclosure>
         </item>
-    <item>
-            <title>2.5.1</title>
-            <pubDate>Fri, 20 Nov 2026 19:56:28 +0000</pubDate>
-            <sparkle:version>35</sparkle:version>
-            <sparkle:shortVersionString>2.5.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.4</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/Seggys116/Orbit/releases/download/v2.5.1/Orbit-2.5.1-arm64.dmg" length="14009137" type="application/octet-stream" sparkle:edSignature="cv7RX/+izHZKHxo22IH6+6tiuPDao3KSbFlTEV7YqwNEnN7q9iYBjwxRFNAGb6P3FtfIFm1C1fMsjd70528aBA=="></enclosure>
-        </item>
     </channel></rss><!-- sparkle-signatures:
-edSignature: Wmn1HQiKbVegj1DVO4cIa88Eyu8wOBoBWsr44MXBBBx6gIOBDo8WDRU3ht02neBhv/T5cFRHrYWpu8ejXMwIBQ==
+edSignature: dUZ0DWHDDgroFKU5X6GaRYfbi2+EtLSjC+crtS1YIM42VTZj6iWOL/FhCVq/OOFcG+kX2KPXly+OKz1bYrahCw==
 length: 7323
 -->
