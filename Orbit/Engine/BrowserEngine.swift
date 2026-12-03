@@ -288,6 +288,9 @@ public protocol WebContentsDelegate: AnyObject {
 
     func webContents(_ contents: WebContents, didFailLoading error: EngineError)
 
+    /// True when the delegate took a link for another app, so the load is cancelled instead of failing as an unsupported URL.
+    func webContents(_ contents: WebContents, requestsOpenInExternalApp url: URL) -> Bool
+
     func webContents(_ contents: WebContents, didChangeTitle title: String)
     func webContents(_ contents: WebContents, didChangeFavicon image: NSImage?, url: URL?)
     func webContents(_ contents: WebContents, hasCachedFaviconForHost host: String) -> Bool
@@ -418,6 +421,7 @@ public extension WebContentsDelegate {
     func webContents(_ contents: WebContents, didCommitNavigationTo url: URL, kind: NavigationKind) {}
     func webContents(_ contents: WebContents, didFinishLoading url: URL, statusCode: Int) {}
     func webContents(_ contents: WebContents, didFailLoading error: EngineError) {}
+    func webContents(_ contents: WebContents, requestsOpenInExternalApp url: URL) -> Bool { false }
     func webContents(_ contents: WebContents, didChangeTitle title: String) {}
     func webContents(_ contents: WebContents, didChangeFavicon image: NSImage?, url: URL?) {}
     func webContents(_ contents: WebContents, hasCachedFaviconForHost host: String) -> Bool { false }

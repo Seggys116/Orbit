@@ -506,7 +506,9 @@ actor SystemPasswordsSession {
             body: SystemPasswordsMessages.newAccountBody(host: host),
             timeout: .seconds(20)
         )
-        Self.logger.info("Passwords was asked to start an account; status=\(SystemPasswordsMessages.status(of: body).map { String($0.rawValue) } ?? "none", privacy: .public)")
+        let status = SystemPasswordsMessages.status(of: body)
+        Self.logger.info("Passwords was asked to start an account; status=\(status.map { String($0.rawValue) } ?? "none", privacy: .public)")
+        if let status, status != .success { throw SystemPasswordsError.helperFailed("status \(status.rawValue)") }
     }
 
     func oneTimeCodes(pageURL: String, username: String?) async throws -> [SystemPasswordOneTimeCode] {

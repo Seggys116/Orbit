@@ -1401,6 +1401,10 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             decisionHandler(.download)
             return
         }
+        if Self.isForAnotherApp(url), delegate?.webContents(self, requestsOpenInExternalApp: url) == true {
+            decisionHandler(.cancel)
+            return
+        }
         if navigationAction.targetFrame?.isMainFrame ?? true {
             installCosmeticStyleSheet(for: url)
             engine.installWebStoreScriptsIfNeeded(for: url, on: webView.configuration.userContentController)
@@ -1738,9 +1742,19 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         publishNavigation()
         delegate?.webContents(self, didFailLoading: EngineError(
             code: Self.errorCode(nsError),
-            url: navigationState.url,
+            url: (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? navigationState.url,
             underlyingDescription: nsError.localizedDescription
         ))
+    }
+
+    /// A scheme neither WebKit nor Orbit loads itself, such as the voicemod:// a login page sends to finish in the desktop app. Left alone it fails as an unsupported URL.
+    nonisolated static func isForAnotherApp(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
+        let loadedHere: Set<String> = [
+            "orbit", "chrome-extension", "webkit-extension", "safari-web-extension",
+            "about", "javascript", "data", "blob", "file", "view-source", "ws", "wss", "ftp",
+        ]
+        return !loadedHere.contains(scheme) && !WKWebView.handlesURLScheme(scheme)
     }
 
     static func security(for url: URL, mixedContent: Bool = false) -> SecurityLevel {
@@ -1762,6 +1776,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         case NSURLErrorHTTPTooManyRedirects: return .tooManyRedirects
         case NSURLErrorServerCertificateUntrusted, NSURLErrorSecureConnectionFailed: return .certificateInvalid
         case NSURLErrorFileDoesNotExist: return .fileNotFound
+        case NSURLErrorUnsupportedURL: return .unsupportedScheme
         default: return .unknown
         }
     }

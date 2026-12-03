@@ -147,8 +147,11 @@ final class SystemPasswords: SystemPasswordsProviding {
     }
 
     func createAccount(pageURL: URL) async {
+        lastError = nil
         do {
             try await session.startNewAccount(host: SystemPasswordPolicy.host(of: pageURL) ?? pageURL.absoluteString)
+            // The sheet opens in the Passwords app, which sits behind the browser unless it is brought forward; with nothing in view the row seemed to do nothing.
+            openPasswordsApp()
         } catch {
             // The sheet is Passwords' own, so when it will not open from here the app itself is the nearest thing.
             lastError = Self.message(for: error)

@@ -1109,6 +1109,7 @@
 		9BC24344888BDE73E36E099A /* ArcAppPreferencesReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E89A922A65FDAD8A946492BF /* ArcAppPreferencesReaderTests.swift */; };
 		9BD424F5209E01E333091B8C /* DefaultBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0BBAC72B49332711C4D4928 /* DefaultBrowser.swift */; };
 		9C180C230818EEAB834783BB /* DeveloperModePersistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECCA073770C8C147912755A2 /* DeveloperModePersistenceTests.swift */; };
+		9C7573117362DB82D33884D0 /* ExternalAppLinkLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 061C0AAB8F05FF21051091D4 /* ExternalAppLinkLiveTests.swift */; };
 		9C7E763D6DD3CA9F34CABC9E /* TextFinderMenuItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B5165723D9A275F87789BA7 /* TextFinderMenuItem.swift */; };
 		9CC49450BD901D3D99C2F5B7 /* EmojiPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79A222FE33CE90A8F2BBC9B3 /* EmojiPickerView.swift */; };
 		9CD092BA9674D61C166FDEDE /* LevelDBReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9762E6B5002C72D2F807EAC6 /* LevelDBReader.swift */; };
@@ -1136,7 +1137,9 @@
 		9F9C7CA71613C1C93B7C11BA /* ArcKeyBindingsReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CD745B4E4F9C44B6C276C23 /* ArcKeyBindingsReader.swift */; };
 		9FBF3A710D44D67CDAFA3E68 /* PageColorSchemeScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8894EE3D8F47C2F19124AD6F /* PageColorSchemeScript.swift */; };
 		9FFFAB25283EA5C3A4DCC9A9 /* NewTabPageSiteTilesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D916EB4C256F06F659EF778 /* NewTabPageSiteTilesTests.swift */; };
+		A0183014EB2F48899A85D93E /* AppEnvironment+ExternalLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1CAB0AC7628CF41FF7251BD /* AppEnvironment+ExternalLinks.swift */; };
 		A0370807374A2B8AED4DD8F7 /* CommandBarIrrelevantResultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 223760ACB532776EC6FFB412 /* CommandBarIrrelevantResultsTests.swift */; };
+		A051690C6507C509075FFEA7 /* AppEnvironment+ExternalLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1CAB0AC7628CF41FF7251BD /* AppEnvironment+ExternalLinks.swift */; };
 		A06F4FE7DD386456BF1CE132 /* DemoEngineProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3C6E9054EEC9FCE41DE0A7C /* DemoEngineProbe.swift */; };
 		A0A7EFAE4EB8E90FB5B4007C /* BrowserStore+SplitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E35539585BD0046FB0A9A12 /* BrowserStore+SplitView.swift */; };
 		A0DDE7CBF758E8454AEC9738 /* OrbitNSMenuButtonTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 738303BEE436DDAA11D80474 /* OrbitNSMenuButtonTests.swift */; };
@@ -1852,6 +1855,7 @@
 		0596A9D3D61ADE2B78BC2BF2 /* GitHubLiveFolderSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubLiveFolderSource.swift; sourceTree = "<group>"; };
 		05EA9CED2019201EB0C55E53 /* LibraryArchivedTabsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryArchivedTabsView.swift; sourceTree = "<group>"; };
 		05FD1AF3677C36011A114813 /* LinksSettingsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinksSettingsPane.swift; sourceTree = "<group>"; };
+		061C0AAB8F05FF21051091D4 /* ExternalAppLinkLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalAppLinkLiveTests.swift; sourceTree = "<group>"; };
 		061CBADD3CE6A0D723D75CCF /* LiveEnvironmentTestCase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveEnvironmentTestCase.swift; sourceTree = "<group>"; };
 		064626FC7DFDD4B9A31FC188 /* UpdaterStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdaterStatusView.swift; sourceTree = "<group>"; };
 		064A85642799325E53060E80 /* ImportableBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportableBrowser.swift; sourceTree = "<group>"; };
@@ -2655,6 +2659,7 @@
 		B15AD12AE56CAE0A930E0112 /* MainMenuStructureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainMenuStructureTests.swift; sourceTree = "<group>"; };
 		B162EF09E5CA71649C76DA55 /* ExtensionPermissionsConsentSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionPermissionsConsentSheetView.swift; sourceTree = "<group>"; };
 		B18B88169A8458A968ED7CEE /* CommandResultRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandResultRowView.swift; sourceTree = "<group>"; };
+		B1CAB0AC7628CF41FF7251BD /* AppEnvironment+ExternalLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppEnvironment+ExternalLinks.swift"; sourceTree = "<group>"; };
 		B1D79EB122B825A38AA18118 /* SpaceIconChooserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceIconChooserView.swift; sourceTree = "<group>"; };
 		B24D8304352413589EFD5B4C /* SidebarChromeDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarChromeDrag.swift; sourceTree = "<group>"; };
 		B2BB5EE136EF12555969B699 /* WebKitEngine+CacheReload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WebKitEngine+CacheReload.swift"; sourceTree = "<group>"; };
@@ -3931,6 +3936,7 @@
 				EE3713A3674970EF951FC1A9 /* AppEnvironment+Commands.swift */,
 				CB3356F79E2BAA03F4A05CF2 /* AppEnvironment+DataReset.swift */,
 				F6BFBCC12CFC6DD0E16FEADC /* AppEnvironment+ExtensionTabs.swift */,
+				B1CAB0AC7628CF41FF7251BD /* AppEnvironment+ExternalLinks.swift */,
 				103A49908F6DFA33448ECD8A /* AppEnvironment+LibraryMode.swift */,
 				330CA94EEA92DE6E8F060509 /* AppEnvironment+LittleOrbit.swift */,
 				6CB3FBAFDE13D12F2A9C4D02 /* AppEnvironment+Media.swift */,
@@ -4142,6 +4148,7 @@
 				BBE6FB6E8782E98B4F7FA5E6 /* ExtensionsSettingsPaneEngineStateTests.swift */,
 				6594FD883F25252E247FAF19 /* ExtensionsSettingsPaneRowStatesVisualTests.swift */,
 				1AC1EA6CB70C7544E96814B2 /* ExtensionToolbarActionVisualTests.swift */,
+				061C0AAB8F05FF21051091D4 /* ExternalAppLinkLiveTests.swift */,
 				C46F4AE09A74C2D14ED91E6F /* FaviconLegibilityTests.swift */,
 				8D4C168C374411E72EBCB905 /* FaviconLiveTests.swift */,
 				BAE5FA8DB1D2F477383B9387 /* FindAndReplaceMenuRowTests.swift */,
@@ -5004,6 +5011,7 @@
 				51206A78CD8266850145267B /* AppEnvironment+Commands.swift in Sources */,
 				E9FE879C9E99D63C8ED1E3A9 /* AppEnvironment+DataReset.swift in Sources */,
 				7F5B6476B84AB270A76872B4 /* AppEnvironment+ExtensionTabs.swift in Sources */,
+				A051690C6507C509075FFEA7 /* AppEnvironment+ExternalLinks.swift in Sources */,
 				7C429530E3CECF1C5C7505F4 /* AppEnvironment+LibraryMode.swift in Sources */,
 				17031343F8F053C6679B6E69 /* AppEnvironment+LittleOrbit.swift in Sources */,
 				7FED0D7EDFADB8F8C0412672 /* AppEnvironment+Media.swift in Sources */,
@@ -6003,6 +6011,7 @@
 				078CED9C2B38200C18ADE85A /* ExtensionsSettingsPaneEngineStateTests.swift in Sources */,
 				EB6E3F9E9AC314BAFA9FBA4B /* ExtensionsSettingsPaneRowStatesVisualTests.swift in Sources */,
 				FD08523C5856E03BDDAECDC5 /* ExtensionToolbarActionVisualTests.swift in Sources */,
+				9C7573117362DB82D33884D0 /* ExternalAppLinkLiveTests.swift in Sources */,
 				B9D52CD81C144FC70E2D4941 /* FaviconLegibilityTests.swift in Sources */,
 				51D9DD1DC9A5C685E8A1E3DC /* FaviconLiveTests.swift in Sources */,
 				1FFFEDCA8F2E27C56C6A534A /* FindAndReplaceMenuRowTests.swift in Sources */,
@@ -6275,6 +6284,7 @@
 				D17E28C5EB0027DC240C15F9 /* AppEnvironment+Commands.swift in Sources */,
 				C5AF281F5AF612A66D68E9BD /* AppEnvironment+DataReset.swift in Sources */,
 				8C3CCA9D2889775E44FA7134 /* AppEnvironment+ExtensionTabs.swift in Sources */,
+				A0183014EB2F48899A85D93E /* AppEnvironment+ExternalLinks.swift in Sources */,
 				43CE3B3C05D088D8239B0DDE /* AppEnvironment+LibraryMode.swift in Sources */,
 				195CD4D36A21F6DBACD3879A /* AppEnvironment+LittleOrbit.swift in Sources */,
 				838C229C539BF8541E4E796A /* AppEnvironment+Media.swift in Sources */,
