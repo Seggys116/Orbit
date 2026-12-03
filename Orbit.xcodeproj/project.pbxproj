@@ -339,6 +339,7 @@
 		2F55EFCF940653F332EA4741 /* OrbitNSMenuButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2108A0EE2B33EB02040CAE6D /* OrbitNSMenuButton.swift */; };
 		2F5BA57B6896DB4BA3525DCC /* OrbitDefaults.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71B14B1674C94D74FC58D958 /* OrbitDefaults.swift */; };
 		2F985E181D4CB98731F407AA /* ZipArchiveExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F8BA7B2195A1FDD0D11273B /* ZipArchiveExtractor.swift */; };
+		2FF434057F3C4B43FECE02B5 /* PageKeyBeepLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5BD7801077E4C3D90675BC1 /* PageKeyBeepLiveTests.swift */; };
 		30030B3AD8512B67F25B6DF3 /* OrbitInspectFrameworksLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3643F7D05E8E8B349727F1A6 /* OrbitInspectFrameworksLiveTests.swift */; };
 		300BD5BFAF803F31BBD6B225 /* GlyphPlanetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E5319098A4E66126493903 /* GlyphPlanetView.swift */; };
 		30599C27A5518C4EF68A9C1D /* DocumentEditorFlushRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BCD6EE81BDC106DC760073D /* DocumentEditorFlushRegistry.swift */; };
@@ -2605,6 +2606,7 @@
 		A50637CB6CD550ED974A548F /* OnboardingShortcutsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingShortcutsViews.swift; sourceTree = "<group>"; };
 		A5127A9DECD4E0E532E92A58 /* DataSettingsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataSettingsPane.swift; sourceTree = "<group>"; };
 		A57373BDCF5811803E9D0AFF /* SearchSuggestionsClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchSuggestionsClient.swift; sourceTree = "<group>"; };
+		A5BD7801077E4C3D90675BC1 /* PageKeyBeepLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageKeyBeepLiveTests.swift; sourceTree = "<group>"; };
 		A5E1B3A0077580C88F25CD3D /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		A615EA078834C0D4115D7AF6 /* CommandBarModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandBarModel.swift; sourceTree = "<group>"; };
 		A659ED6860227AAEEEEDE4E2 /* UpdaterPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdaterPreferences.swift; sourceTree = "<group>"; };
@@ -4222,6 +4224,7 @@
 				39D7FE65D1FA00C3EED62943 /* PageClipShapeHitTestEvidenceTests.swift */,
 				25264A11CEE43244E0A11298 /* PageFileDropLiveTests.swift */,
 				7720885D3098187F9089A9FF /* PageFocusAfterTabSwitchTests.swift */,
+				A5BD7801077E4C3D90675BC1 /* PageKeyBeepLiveTests.swift */,
 				8EF38C6EA11913A21079C20E /* PageLinkNavigationLiveTests.swift */,
 				D66BC602BAAD7E828CE2DF8C /* PageLoadInspectorABLiveTests.swift */,
 				0D1CDA3A996D9535FF2F60EA /* PageNewWindowAdoptionTests.swift */,
@@ -6085,6 +6088,7 @@
 				5426104DCBDF01DA5861F921 /* PageClipShapeHitTestEvidenceTests.swift in Sources */,
 				A7AF6946079C4ACB8C43B890 /* PageFileDropLiveTests.swift in Sources */,
 				4378B280E42C6BF786170812 /* PageFocusAfterTabSwitchTests.swift in Sources */,
+				2FF434057F3C4B43FECE02B5 /* PageKeyBeepLiveTests.swift in Sources */,
 				446C434DBA7B11D055A3BBF0 /* PageLinkNavigationLiveTests.swift in Sources */,
 				565EA5615C76BDEDC3C91BF1 /* PageLoadInspectorABLiveTests.swift in Sources */,
 				C6C211D3F33079841C2034C1 /* PageNewWindowAdoptionTests.swift in Sources */,

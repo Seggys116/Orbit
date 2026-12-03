@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 import SwiftUI
 
 @MainActor
@@ -292,7 +293,29 @@ final class OrbitAcrylicBackdropView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-final class OrbitBorderlessWindow: NSWindow {
+/// A window that shows web pages. A key the page leaves alone, such as an arrow on a page that does not scroll that way, falls through to the window, whose default answer is the system's invalid sound; a browser stays silent for it.
+class OrbitPageWindow: NSWindow {
+    private(set) var silencedPageKeys = 0
+
+    override func noResponder(for eventSelector: Selector) {
+        if eventSelector == #selector(NSResponder.keyDown(with:)), Self.isPage(firstResponder) {
+            silencedPageKeys += 1
+            return
+        }
+        super.noResponder(for: eventSelector)
+    }
+
+    static func isPage(_ responder: NSResponder?) -> Bool {
+        var view = responder as? NSView
+        while let current = view {
+            if current is WKWebView { return true }
+            view = current.superview
+        }
+        return false
+    }
+}
+
+final class OrbitBorderlessWindow: OrbitPageWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }

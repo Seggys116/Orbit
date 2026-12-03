@@ -40,7 +40,7 @@ final class LittleOrbitWindowController: NSWindowController, NSWindowDelegate {
 
     @discardableResult
     private static func open(tabID: TabID) -> LittleOrbitWindowController {
-        let window = NSWindow(
+        let window = OrbitPageWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
