@@ -2,8 +2,8 @@ import SwiftUI
 import WebKit
 
 // the phone's bottom chrome: one liquid glass container that is the address bar while reading, a small domain pill
-// while scrolled into a page, the overview's controls in the tab overview, the page actions panel and the search field
-// while typing. every state shares glass ids with the next, so the shapes morph into each other instead of fading.
+// while scrolled into a page, the overview's controls in the tab overview, the address over the space controls on the
+// empty temporary space, the page actions panel and the search field while typing. every state shares glass ids with the next, so the shapes morph into each other instead of fading.
 // the actions button on the pill's leading side opens the page's actions; tap the address to search, hold it for the
 // quick text actions, swipe it sideways to walk through tabs (the pages slide with it) and swipe it up to shrink the
 // page into the overview. back and forward are the page's own edge swipes.
@@ -20,6 +20,7 @@ struct PhoneChrome: View {
     private enum Mode: Equatable {
         case expanded
         case collapsed
+        case home
         case overview
         case actions
         case command(CommandBarRequest)
@@ -53,8 +54,10 @@ struct PhoneChrome: View {
 
     private var mode: Mode {
         if let request = browser.commandBar { return .command(request) }
-        if browser.presentation == .tabOverview { return .overview }
+        let home = browser.showsHome
+        if browser.presentation == .tabOverview, !home { return .overview }
         if showsActions { return .actions }
+        if home { return .home }
         let reading = (live?.isScrolledIntoContent ?? false) && browser.barSwipeOffset == 0 && browser.overviewPullProgress == 0
         return reading ? .collapsed : .expanded
     }
@@ -62,25 +65,26 @@ struct PhoneChrome: View {
     var body: some View {
         let mode = mode
         let isCommand = mode.isCommand
-        let showsScrim = mode == .actions || (showsQuickActions && mode == .expanded)
+        let showsScrim = mode == .actions || (showsQuickActions && (mode == .expanded || mode == .home))
         GlassEffectContainer(spacing: 12) {
             VStack(spacing: 10) {
                 switch mode {
                 case .command(let request):
                     InlineCommandBar(request: request, glass: glass, browser: browser)
                         .id(request.id)
-                case .overview:
-                    OverviewControls(glass: glass)
+                case .overview, .home:
+                    // one branch for both, so the carousel keeps its touch while a scrub passes over the home.
+                    if mode == .home {
+                        quickActions
+                        expandedBar
+                    }
+                    OverviewControls(glass: glass, isHome: mode == .home)
                 case .actions:
                     PageActionsPanel(tab: tab, glass: glass, onDismiss: dismissActions)
                 case .collapsed:
                     collapsedPill
                 case .expanded:
-                    if showsQuickActions {
-                        QuickAddressActions(tab: tab) { withAnimation(MobileMotion.morph) { showsQuickActions = false } }
-                            .glassEffect(.regular, in: .rect(cornerRadius: 22))
-                            .glassEffectID(GlassID.quickActions, in: glass)
-                    }
+                    quickActions
                     expandedBar
                 }
             }
@@ -105,6 +109,7 @@ struct PhoneChrome: View {
         // typing keeps the field above the keyboard; otherwise the chrome stays put and the keyboard covers it.
         .ignoresSafeArea(isCommand ? .container : .all)
         .animation(MobileMotion.bar, value: mode == .collapsed)
+        .animation(MobileMotion.morph, value: mode == .home)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: holdTicks)
         .onChange(of: isDragging) { _, dragging in
             guard !dragging else { return }
@@ -138,6 +143,15 @@ struct PhoneChrome: View {
         withAnimation(MobileMotion.morph) {
             showsQuickActions = false
             showsActions = true
+        }
+    }
+
+    @ViewBuilder
+    private var quickActions: some View {
+        if showsQuickActions {
+            QuickAddressActions(tab: tab) { withAnimation(MobileMotion.morph) { showsQuickActions = false } }
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                .glassEffectID(GlassID.quickActions, in: glass)
         }
     }
 
@@ -270,12 +284,15 @@ struct PhoneChrome: View {
     }
 
     // the first movement picks an axis: sideways walks the tabs, upward shrinks the page into the overview. both
-    // follow the finger exactly and hand its speed to the release spring.
+    // follow the finger exactly and hand its speed to the release spring. with the overview already up (the home paged
+    // to inside it) the address only takes taps and holds.
     private func dragChanged(_ value: DragGesture.Value) {
         let dx = value.translation.width
         let dy = value.translation.height
         if axis == nil {
-            if abs(dx) > abs(dy) {
+            if browser.presentation == .tabOverview {
+                axis = .ignored
+            } else if abs(dx) > abs(dy) {
                 axis = .horizontal
                 browser.beginBarSwipe()
             } else if dy < 0 {
@@ -325,6 +342,7 @@ struct PhoneChrome: View {
 
 enum GlassID {
     static let address = "address"
+    static let spaces = "spaces"
     static let tabs = "tabs"
     static let newTab = "new-tab"
     static let settings = "settings"

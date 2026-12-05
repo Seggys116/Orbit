@@ -41,6 +41,7 @@ SCENES = {
     "tabs": (["-OrbitScene", "tabs"], 4.0),
     "command": (["-OrbitScene", "command", "-OrbitCommandText", "orbit"], 4.0),
     "start": (["-OrbitScene", "start"], 3.5),
+    "temporary": (["-OrbitScene", "temporary"], 3.5),
     "sidebar": (["-OrbitScene", "sidebar", "-OrbitPage", DEFAULT_PAGE], 9.0),
     "collapsed": (["-OrbitScene", "collapsed", "-OrbitPage", DEFAULT_PAGE], 9.0),
     "reading": (["-OrbitScene", "page", "-OrbitSpace", "1", "-OrbitPage", "https://developer.apple.com/documentation/swiftui"], 9.0),

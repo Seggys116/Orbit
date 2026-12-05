@@ -12,6 +12,7 @@ struct MobileLaunchOptions {
         case sidebar
         case collapsed
         case menu
+        case temporary
     }
 
     var isDemo: Bool
@@ -49,7 +50,7 @@ struct MobileLaunchOptions {
             spaceIndex: value("OrbitSpace").flatMap(Int.init) ?? 0,
             pageURL: value("OrbitPage").flatMap(URL.init(string:)),
             commandText: value("OrbitCommandText") ?? "",
-            orientation: value("OrbitOrientation").flatMap { $0 == "landscape" ? .landscapeRight : $0 == "portrait" ? .portrait : nil },
+            orientation: value("OrbitOrientation").flatMap { $0 == "landscape" ? .landscapeRight : $0 == "landscape-left" ? .landscapeLeft : $0 == "portrait" ? .portrait : nil },
             pageFit: value("OrbitPageFit").map { ["yes", "1", "true", "on"].contains($0.lowercased()) },
             journey: value("OrbitJourney").flatMap(DemoJourney.init(rawValue:)),
             windowFrame: isDemo ? value("OrbitWindowFrame").flatMap(Self.frame(from:)) : nil,
@@ -102,6 +103,20 @@ struct MobileLaunchOptions {
             browser.isSidebarPresented = true
         case .collapsed:
             browser.isSidebarCollapsed = true
+        case .temporary:
+            // the empty temporary space orbit opens into, with a page open on a mac for its continue strip.
+            let id = browser.store.ensureTemporarySpace()
+            browser.store.switchToSpace(id)
+            browser.overviewSpaceID = id
+            var state = browser.store.state
+            state.devices.append(DevicePresence(
+                name: "MacBook Pro",
+                platform: .mac,
+                activeURL: URL(string: "https://en.wikipedia.org/wiki/Orbit"),
+                activeTitle: "Orbit - Wikipedia",
+                lastActiveAt: Date().addingTimeInterval(-4 * 60)
+            ))
+            browser.store.state = state
         }
         if let secondWindowURL, let spaceID = browser.activeSpace?.id {
             let tabID = browser.store.openTab(url: secondWindowURL, in: spaceID, activate: false)

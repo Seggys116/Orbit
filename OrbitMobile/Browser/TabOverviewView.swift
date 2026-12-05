@@ -112,21 +112,25 @@ struct TabOverviewView: View {
 // the overview's bottom controls: new tab, the space carousel, settings and done. on the phone they share glass ids
 // with the address bar (the carousel's capsule is the address pill, done is the tabs button), so opening the overview
 // morphs one into the other. the carousel's width comes from the bar, whatever the number of spaces.
+// on the temporary home they sit under the address with no done, since the home is not a space to leave: with the
+// overview up the carousel pages it, with the page up it goes straight to the space it lands on.
 struct OverviewControls: View {
     @Environment(MobileBrowser.self) private var browser
     @Environment(\.colorScheme) private var colorScheme
     var glass: Namespace.ID
+    var isHome = false
 
     var body: some View {
         let spaces = browser.spaces
-        let shownID = browser.overviewSpaceID ?? browser.activeSpace?.id
+        let inOverview = browser.presentation == .tabOverview
+        let shownID = inOverview ? browser.overviewSpaceID ?? browser.activeSpace?.id : browser.activeSpace?.id
         let shown = spaces.first { $0.id == shownID } ?? spaces.first
         let chrome = shown?.presentedChrome(for: colorScheme) ?? SpaceTheme().chrome(for: colorScheme)
         HStack(spacing: 10) {
             Button {
                 guard let id = shown?.id else { return }
                 if id != browser.activeSpace?.id { browser.switchSpace(id) }
-                browser.dismissTabOverview()
+                if inOverview { browser.dismissTabOverview() }
                 browser.beginNewTab(in: id)
             } label: {
                 Image(systemName: "plus")
@@ -145,17 +149,23 @@ struct OverviewControls: View {
                 chrome: chrome,
                 pitch: 38,
                 glyphSize: 20,
-                onDetent: { id in browser.overviewSpaceID = id },
+                onDetent: { id in
+                    if browser.presentation == .tabOverview { browser.overviewSpaceID = id }
+                },
                 onCommit: { id in
-                    guard id != browser.overviewSpaceID else { return }
-                    withAnimation(MobileMotion.dramatic) { browser.overviewSpaceID = id }
+                    if browser.presentation == .tabOverview {
+                        guard id != browser.overviewSpaceID else { return }
+                        withAnimation(MobileMotion.dramatic) { browser.overviewSpaceID = id }
+                    } else if id != browser.activeSpace?.id {
+                        browser.switchSpace(id)
+                    }
                 }
             )
             .padding(.horizontal, 4)
             .frame(maxWidth: .infinity)
             .frame(height: 48)
             .glassEffect(.regular.interactive(), in: .capsule)
-            .glassEffectID(GlassID.address, in: glass)
+            .glassEffectID(isHome ? GlassID.spaces : GlassID.address, in: glass)
 
             Button {
                 browser.isSettingsPresented = true
@@ -170,19 +180,21 @@ struct OverviewControls: View {
             .glassEffectID(GlassID.settings, in: glass)
             .accessibilityLabel("Settings")
 
-            Button {
-                if let id = shown?.id, id != browser.activeSpace?.id { browser.switchSpace(id) }
-                browser.dismissTabOverview()
-            } label: {
-                Text("Done")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 48)
-                    .contentShape(.capsule)
+            if !isHome {
+                Button {
+                    if let id = shown?.id, id != browser.activeSpace?.id { browser.switchSpace(id) }
+                    browser.dismissTabOverview()
+                } label: {
+                    Text("Done")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .frame(height: 48)
+                        .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .glassEffectID(GlassID.tabs, in: glass)
             }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .glassEffectID(GlassID.tabs, in: glass)
         }
         .foregroundStyle(chrome.foreground)
         .environment(\.colorScheme, chrome.colorScheme)
@@ -222,23 +234,11 @@ private struct SpaceOverviewPage: View {
                         SectionLabel(title: "Pinned", chrome: chrome)
                         PinnedList(space: space, chrome: chrome, style: .cards)
                     }
-                    HStack {
-                        SectionLabel(title: space.todaySectionTitle, chrome: chrome)
-                        Spacer()
-                        if !today.isEmpty {
-                            Button("Clear") { browser.closeAllToday(in: space.id) }
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(chrome.secondary)
-                        }
-                    }
-                    if today.isEmpty {
-                        Text(space.isTemporary
-                            ? "Tabs you open here are gone when you quit Orbit."
-                            : "Tabs you open today appear here and tidy themselves away after a while.")
-                            .font(.footnote)
-                            .foregroundStyle(chrome.secondary)
+                    if space.isTemporary, today.isEmpty {
+                        // the empty temporary space is its new tab page here too, the same home it opens on.
+                        HandoffStrip(chrome: chrome)
                     } else {
-                        SpaceTabGrid(space: space, tabs: today, chrome: chrome, columns: 2)
+                        TodaySection(space: space, today: today, chrome: chrome, columns: 2)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -260,6 +260,34 @@ private struct SpaceOverviewPage: View {
                 guard revealing, browser.presentation == .page, let id = activeID, today.contains(where: { $0.id == id }) else { return }
                 reader.scrollTo(id)
             }
+        }
+    }
+}
+
+// the today list under its heading, with clear, or a line saying what will appear there.
+private struct TodaySection: View {
+    @Environment(MobileBrowser.self) private var browser
+    var space: Space
+    var today: [Tab]
+    var chrome: SpaceChrome
+    var columns: Int
+
+    var body: some View {
+        HStack {
+            SectionLabel(title: space.todaySectionTitle, chrome: chrome)
+            Spacer()
+            if !today.isEmpty {
+                Button("Clear") { browser.closeAllToday(in: space.id) }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(chrome.secondary)
+            }
+        }
+        if today.isEmpty {
+            Text("Tabs you open today appear here and tidy themselves away after a while.")
+                .font(.footnote)
+                .foregroundStyle(chrome.secondary)
+        } else {
+            SpaceTabGrid(space: space, tabs: today, chrome: chrome, columns: columns)
         }
     }
 }
@@ -320,23 +348,10 @@ struct ContentAreaOverview: View {
                             .frame(height: 40)
                     }
                     FirstSyncCard(chrome: chrome)
-                    HStack {
-                        SectionLabel(title: space.todaySectionTitle, chrome: chrome)
-                        Spacer()
-                        if !today.isEmpty {
-                            Button("Clear") { browser.closeAllToday(in: space.id) }
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(chrome.secondary)
-                        }
-                    }
-                    if today.isEmpty {
-                        Text(space.isTemporary
-                            ? "Tabs you open here are gone when you quit Orbit."
-                            : "Tabs you open today appear here and tidy themselves away after a while.")
-                            .font(.footnote)
-                            .foregroundStyle(chrome.secondary)
+                    if space.isTemporary, today.isEmpty {
+                        HandoffStrip(chrome: chrome)
                     } else {
-                        SpaceTabGrid(space: space, tabs: today, chrome: chrome, columns: columns)
+                        TodaySection(space: space, today: today, chrome: chrome, columns: columns)
                     }
                 }
                 .padding(20)

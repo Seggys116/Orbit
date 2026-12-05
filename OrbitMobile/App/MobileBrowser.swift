@@ -324,6 +324,53 @@ final class MobileBrowser {
         return !StartPage.isStartPage(tab.url)
     }
 
+    // the temporary space with nothing open is a home rather than a page: its new tab page, with the space controls
+    // under the address so another space is one scrub away.
+    func showsTemporaryHome(in space: Space, showing tab: Tab?) -> Bool {
+        guard space.isTemporary, todayTabs(in: space).isEmpty else { return false }
+        return tab.map { StartPage.isStartPage($0.url) } ?? true
+    }
+
+    // the space the person is looking at: the one the overview has paged to while it is up, else the shown one.
+    var spaceInView: Space? {
+        guard presentation == .tabOverview, let id = overviewSpaceID, let space = store.space(id) else { return activeSpace }
+        return space
+    }
+
+    // the home is one state however it is reached: whenever the space in view is the empty temporary space, page or
+    // overview, the chrome is the address over the space controls and never the overview's done.
+    var homeSpaceID: SpaceID? {
+        guard let space = spaceInView,
+              showsTemporaryHome(in: space, showing: activeTabID(in: space.id).flatMap { store.tab($0) }) else { return nil }
+        return space.id
+    }
+
+    var showsHome: Bool { homeSpaceID != nil }
+
+    // the home the overview has paged to while another space is still the shown one.
+    var homeLandingID: SpaceID? {
+        guard presentation == .tabOverview, let id = homeSpaceID, id != activeSpace?.id else { return nil }
+        return id
+    }
+
+    func presentHomeInOverview() {
+        guard presentation == .page, let id = homeSpaceID else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            overviewSpaceID = id
+            presentation = .tabOverview
+        }
+    }
+
+    // makes the paged-to home the shown space, so its address and controls act on it like on any other space. the
+    // overview stays up until a space or a tab is chosen.
+    func landOnHome() {
+        guard let id = homeLandingID else { return }
+        showSpace(id)
+        claimActivePage()
+        publishPresence()
+    }
 
     // a space has at most one new tab page; asking for another goes to the one there is.
     private func existingNewTabPage(in spaceID: SpaceID) -> TabID? {

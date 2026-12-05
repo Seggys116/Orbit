@@ -40,6 +40,14 @@ struct PhoneBrowserView: View {
         }
         .sensoryFeedback(.selection, trigger: browser.selectionTick)
         .onChange(of: usesBottomBar, initial: true) { _, usesBar in browser.usesPhoneBar = usesBar }
+        // the bottom bar's home acts on the shown space, so paging the overview onto it makes it the shown one.
+        .onChange(of: usesBottomBar ? browser.homeLandingID : nil, initial: true) { _, id in
+            if id != nil { browser.landOnHome() }
+        }
+        // the home lives in the overview, so the pager swipes between spaces from it however it was reached.
+        .onChange(of: usesBottomBar && browser.presentation == .page && browser.showsHome, initial: true) { _, onPage in
+            if onPage { browser.presentHomeInOverview() }
+        }
         .onDisappear { browser.usesPhoneBar = false }
     }
 
@@ -82,7 +90,8 @@ struct PhoneBrowserView: View {
         let cameras = cameraExclusions(pageOrigin: pageFrame.origin, pageSize: pageFrame.size)
         // the bar expands while a swipe is under way, but the page keeps its inset so it never shifts mid-slide.
         let collapsed = (live?.isScrolledIntoContent ?? false) && browser.presentation == .page
-        let barHeight: CGFloat = collapsed ? 30 : 50
+        // the temporary home stacks the space controls under the address.
+        let barHeight: CGFloat = collapsed ? 30 : browser.showsTemporaryHome(in: space, showing: tab) ? 108 : 50
         let bottomInset = safe.bottom + barHeight + 14
         let swipe = browser.barSwipeOffset
         let neighbour = swipe == 0 ? nil : browser.adjacentTab(offset: swipe < 0 ? 1 : -1)

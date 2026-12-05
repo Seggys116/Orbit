@@ -18,6 +18,7 @@ struct ScreenGeometry: Equatable {
     var safeInsets = UIEdgeInsets.zero
     // the status bar's frame in window points, when the os reports one.
     var statusBar: CGRect?
+    var interfaceOrientation = UIInterfaceOrientation.unknown
 
     // room for the time and indicators beside a bare camera hole.
     static let statusClusterAllowance: CGFloat = 72
@@ -44,13 +45,41 @@ struct ScreenGeometry: Equatable {
 
     var statusClusters: [CGRect] { occlusions.map(statusCluster(around:)) }
 
-    // an iphone's island in landscape, in window points: as the os reports it where it can, else where every island
-    // iphone puts it, centred on the height a few points in from that edge.
-    func landscapeIsland(onLeading: Bool, fallbackHeight: CGFloat) -> CGRect {
-        if let reported = occlusions.first(where: { $0.height > $0.width }) { return reported }
-        let size = CGSize(width: 37, height: 126)
+    // whether a landscape iphone's island is on the window's left, from what the os reports or else from which way
+    // the phone is turned: the island is at the phone's top, on the left when the interface is landscape right.
+    var landscapeIslandIsOnLeft: Bool? {
+        if let island = occlusions.first(where: { $0.height > $0.width }) { return island.midX < windowSize.width / 2 }
+        switch interfaceOrientation {
+        case .landscapeRight: return true
+        case .landscapeLeft: return false
+        default: return nil
+        }
+    }
+
+    // the resting island of every island iphone, as springboard draws it (portrait 125.33 by 36.67), lying along the
+    // short edge in landscape.
+    static let restingIsland = CGSize(width: 36.67, height: 125.33)
+    // the island's inner side sits this far inside the safe area's edge on every island iphone (14 pt from the screen
+    // edge on the 17 pro and pro max, whose inset is 62; 20 pt on the air, whose inset is 68).
+    static let islandInsideSafeEdge: CGFloat = 11.33
+    // the system keeps touches this far beyond each end of the resting island.
+    static let islandTouchMargin: CGFloat = 10
+
+    // an iphone's island in landscape, in window points: as the os reports it where it can, together with any live
+    // activity bubble beside it, else where springboard puts it, centred on the height just inside the safe area.
+    func landscapeIsland(onLeft: Bool, fallbackHeight: CGFloat) -> CGRect {
+        let side = occlusions.filter { onLeft == ($0.midX < windowSize.width / 2) }
+        if let island = side.first(where: { $0.height > $0.width }) {
+            return side
+                .filter { $0.maxX > island.minX && $0.minX < island.maxX }
+                .reduce(island) { $0.union($1) }
+        }
+        let size = Self.restingIsland
         let height = windowSize.height > 0 ? windowSize.height : fallbackHeight
-        let x = onLeading ? 11 : max(windowSize.width - 11 - size.width, 0)
+        let reported = onLeft ? safeInsets.left : safeInsets.right
+        let column = reported > 0 ? reported : 62
+        let outer = max(column - Self.islandInsideSafeEdge - size.width, 0)
+        let x = onLeft ? outer : max(windowSize.width - outer - size.width, 0)
         return CGRect(x: x, y: (height - size.height) / 2, width: size.width, height: size.height)
     }
 
@@ -201,6 +230,15 @@ final class ScreenGeometryProbeView: UIView {
         report()
     }
 
+    // uikit runs the constraint pass again when a reserved region read during it changes, which is how a live
+    // activity growing the island, with nothing else laid out, reaches us.
+    override class var requiresConstraintBasedLayout: Bool { true }
+
+    override func updateConstraints() {
+        super.updateConstraints()
+        report()
+    }
+
     func report() {
         var geometry = ScreenGeometry()
         var posture = hingeObserver.posture(in: window)
@@ -222,6 +260,7 @@ final class ScreenGeometryProbeView: UIView {
         var geometry = ScreenGeometry()
         geometry.windowSize = window.bounds.size
         geometry.safeInsets = window.safeAreaInsets
+        geometry.interfaceOrientation = window.windowScene?.effectiveGeometry.interfaceOrientation ?? .unknown
         if #available(iOS 27.1, *) {
             switch window.traitCollection.verticalBarEdge {
             case .leading: geometry.railEdge = .leading

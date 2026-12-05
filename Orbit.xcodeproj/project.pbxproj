@@ -1409,6 +1409,7 @@
 		B9D52CD81C144FC70E2D4941 /* FaviconLegibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C46F4AE09A74C2D14ED91E6F /* FaviconLegibilityTests.swift */; };
 		B9DABB5F17079A84DABAFDDA /* SidebarTearOffDecisionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5C89B256D52DDB9A2FA5388 /* SidebarTearOffDecisionTests.swift */; };
 		BA0C06B81203A2B599147604 /* ArcSiteDataStager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 224B6E524E6DB944ED754F94 /* ArcSiteDataStager.swift */; };
+		BA27F44E7560975ECA7C34B7 /* TemporaryHomeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7C01282033553A2E047771 /* TemporaryHomeTests.swift */; };
 		BA4945F3D9693E5B94FB8B74 /* GeneralSettingsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1561A4213E4A78B425ECD10 /* GeneralSettingsPane.swift */; };
 		BA5E501A2ABE85AA67F3FE45 /* SidebarNewItemMenuView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3A25ACC6A2F41B822E541E4 /* SidebarNewItemMenuView.swift */; };
 		BA9645D8D1F221F445201C9B /* ContentBlockingEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A29CA556EDA4BDBEFAD536A /* ContentBlockingEngineTests.swift */; };
@@ -2430,6 +2431,7 @@
 		5D4F1ABF19486E59A492326F /* SpacePagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpacePagerView.swift; sourceTree = "<group>"; };
 		5D68BB36BBEF856EBB55630E /* windows.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = windows.json; sourceTree = "<group>"; };
 		5D7158F6F50058EB684FFBA0 /* SystemPasswordsProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemPasswordsProtocol.swift; sourceTree = "<group>"; };
+		5E7C01282033553A2E047771 /* TemporaryHomeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemporaryHomeTests.swift; sourceTree = "<group>"; };
 		5E965031C271566DC6D4AEA7 /* WebKitSessionContentSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitSessionContentSettingsTests.swift; sourceTree = "<group>"; };
 		5EA5C28F341A307B0DC30327 /* LinkHoverObserverScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkHoverObserverScript.swift; sourceTree = "<group>"; };
 		5EA834793A676F04778FD030 /* PublicSuffixList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicSuffixList.swift; sourceTree = "<group>"; };
@@ -4326,6 +4328,7 @@
 			children = (
 				04B2AA79A777515CA3A85659 /* EdgeSwipeTests.swift */,
 				D4666ADCF74895A04E7F8265 /* SplitViewTests.swift */,
+				5E7C01282033553A2E047771 /* TemporaryHomeTests.swift */,
 			);
 			path = OrbitMobileUITests;
 			sourceTree = "<group>";
@@ -5497,6 +5500,7 @@
 			files = (
 				B421BF4E2429D24CE19D4F10 /* EdgeSwipeTests.swift in Sources */,
 				1A264E44A4B09CEBC6D55345 /* SplitViewTests.swift in Sources */,
+				BA27F44E7560975ECA7C34B7 /* TemporaryHomeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

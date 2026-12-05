@@ -277,7 +277,7 @@ final class BrowserHostingController: UIHostingController<AnyView> {
     // a window wide enough to dock the sidebar tucks it away or brings it back; a narrower one slides it over.
     @objc func toggleOrbitSidebar() {
         withAnimation(MobileMotion.standard) {
-            if view.bounds.width >= SidebarBrowserView.pinnedSidebarWidth {
+            if SidebarBrowserView.docksByDefault(width: view.bounds.width, verticalSizeClass: UserInterfaceSizeClass(traitCollection.verticalSizeClass)) {
                 browser.isSidebarCollapsed.toggle()
             } else {
                 browser.isSidebarPresented.toggle()

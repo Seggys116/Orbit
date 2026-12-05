@@ -155,13 +155,17 @@ enum SideColumn: Equatable {
     static let minimumWidth: CGFloat = 44
 
     // the duo's vertical bar wins; otherwise a landscape window with a cut-out column (at least 44 pt) uses that column.
-    static func resolve(screen: ScreenGeometry, safe: EdgeInsets, size: CGSize) -> SideColumn {
+    // a phone's two landscape insets match, so the side the island is on decides between them.
+    static func resolve(screen: ScreenGeometry, safe: EdgeInsets, size: CGSize, isRightToLeft: Bool = false) -> SideColumn {
         switch screen.railEdge {
         case .leading: return .leading(max(safe.leading, 64))
         case .trailing: return .trailing(max(safe.trailing, 64))
         case .none: break
         }
         guard size.width > size.height else { return .none }
+        if let onLeft = screen.landscapeIslandIsOnLeft, safe.leading == safe.trailing, safe.leading >= minimumWidth {
+            return onLeft != isRightToLeft ? .leading(safe.leading) : .trailing(safe.trailing)
+        }
         if safe.leading >= minimumWidth, safe.leading >= safe.trailing { return .leading(safe.leading) }
         if safe.trailing >= minimumWidth { return .trailing(safe.trailing) }
         return .none
@@ -180,8 +184,12 @@ enum SideColumn: Equatable {
 struct CollapsingDomainPill: View {
     @Environment(MobileBrowser.self) private var browser
     var tab: Tab?
+    // where the page slides with the bar swipe and its neighbour comes in beside it, a sideways drag on the address
+    // walks the tabs, as the phone's bar does.
+    var swipesTabs = false
 
     @State private var showsActions = false
+    @State private var isSwiping = false
     @State private var showsQuickActions = false
     @State private var holdTicks = 0
 
@@ -215,6 +223,7 @@ struct CollapsingDomainPill: View {
             .frame(height: 38)
             .contentShape(.rect)
             .onTapGesture { browser.beginEditingAddress() }
+            .highPriorityGesture(tabSwipe, including: swipesTabs ? .all : .subviews)
             .onLongPressGesture(minimumDuration: 0.35, maximumDistance: 10) {
                 holdTicks += 1
                 showsQuickActions = true
@@ -230,6 +239,8 @@ struct CollapsingDomainPill: View {
             .accessibilityAction { browser.beginEditingAddress() }
             .accessibilityAction(named: "Page Actions") { showsActions = true }
             .accessibilityAction(named: "Quick Actions") { showsQuickActions = true }
+            .accessibilityAction(named: "Next Tab") { browser.stepTab(by: 1) }
+            .accessibilityAction(named: "Previous Tab") { browser.stepTab(by: -1) }
         }
         .frame(maxWidth: 360)
         .overlay(alignment: .bottom) {
@@ -244,6 +255,34 @@ struct CollapsingDomainPill: View {
         .offset(y: collapsed ? 24 : 0)
         .allowsHitTesting(!collapsed)
         .animation(MobileMotion.bar, value: collapsed)
+    }
+
+    private var tabSwipe: some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { value in
+                let dx = value.translation.width
+                if !isSwiping {
+                    guard abs(dx) > abs(value.translation.height) else { return }
+                    isSwiping = true
+                    browser.beginBarSwipe()
+                }
+                let canMove = browser.canSwipe(toward: dx < 0 ? 1 : -1)
+                browser.barSwipeOffset = canMove ? dx : rubberBanded(dx, dimension: browser.barSwipeWidth * 0.3)
+            }
+            .onEnded { value in
+                guard isSwiping else { return }
+                isSwiping = false
+                let dx = value.translation.width
+                let vx = value.velocity.width
+                let offset = dx < 0 ? 1 : -1
+                let flung = abs(vx) > 420 && (vx < 0) == (dx < 0)
+                let reversed = abs(vx) > 220 && (vx < 0) != (dx < 0)
+                if !reversed, abs(dx) > browser.barSwipeWidth * 0.3 || flung, browser.canSwipe(toward: offset) {
+                    browser.commitBarSwipe(toward: offset, velocity: vx)
+                } else {
+                    browser.cancelBarSwipe(velocity: vx)
+                }
+            }
     }
 }
 
@@ -265,8 +304,9 @@ enum RailControls {
 // the page's actions as a glass rail button; the panel opens beside it.
 struct RailActionsButton: View {
     var tab: Tab?
-    // drawn inside the grown dynamic island: a plain white glyph on its black instead of a glass circle.
+    // drawn beside the dynamic island: a plain white glyph on the island's black instead of a glass circle.
     var inIsland = false
+    var glyphSize: CGFloat = 17
 
     @State private var isPresented = false
 
@@ -275,7 +315,7 @@ struct RailActionsButton: View {
             if inIsland {
                 Button { isPresented = true } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: glyphSize, weight: .semibold))
                         .frame(width: IslandRail.buttonSize, height: IslandRail.buttonSize)
                         .contentShape(.circle)
                 }
@@ -328,6 +368,7 @@ struct RailSearchButton: View {
 struct PhoneRail: View {
     @Environment(MobileBrowser.self) private var browser
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.barRailEdge) private var railEdge
     var space: Space
     var tab: Tab?
     var width: CGFloat
@@ -343,22 +384,59 @@ struct PhoneRail: View {
     var body: some View {
         let scheme = fillScheme
         let chrome = SpaceChrome(isDark: scheme == .dark, surface: space.presentedTheme(for: scheme).surface(for: scheme))
-        SideRail(controls: [
+        Group {
+            if browser.showsTemporaryHome(in: space, showing: tab) {
+                homeRail(chrome: chrome)
+            } else {
+                SideRail(controls: [
+                    RailControl("search") {
+                        RailSearchButton(tab: tab)
+                    },
+                    RailControl("actions") {
+                        RailActionsButton(tab: tab)
+                    },
+                    RailControl("tabs") {
+                        TabsButton(count: browser.swipeOrder(in: space).count, onTap: browser.showTabOverview)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                    },
+                ], width: width, scrubber: showsScrubber ? AnyView(RailScrubber(space: space)) : nil)
+            }
+        }
+        .foregroundStyle(chrome.foreground)
+        .environment(\.colorScheme, scheme)
+        // the risen icon and its label reach over the page beside the rail.
+        .zIndex(1)
+    }
+
+    // the temporary home down the rail, as on the phone's bar: search, actions and settings, with the spaces in the
+    // strip's place, going straight to the space the carousel lands on.
+    private func homeRail(chrome: SpaceChrome) -> some View {
+        let spaces = browser.spaces
+        let carousel = SpaceCarouselPicker(
+            spaces: spaces,
+            selection: space.id,
+            chrome: chrome,
+            axis: .vertical,
+            pitch: 40,
+            glyphSize: 20,
+            calloutEdge: railEdge == .leading ? .trailing : .leading,
+            onCommit: { id in
+                if id != browser.activeSpace?.id { browser.switchSpace(id) }
+            }
+        )
+        .frame(width: SideRail.controlSize)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        return SideRail(controls: [
             RailControl("search") {
                 RailSearchButton(tab: tab)
             },
             RailControl("actions") {
                 RailActionsButton(tab: tab)
             },
-            RailControl("tabs") {
-                TabsButton(count: browser.swipeOrder(in: space).count, onTap: browser.showTabOverview)
-                    .glassEffect(.regular.interactive(), in: .circle)
+            RailControl("settings") {
+                RailControls.glassIcon("gearshape", label: "Settings") { browser.isSettingsPresented = true }
             },
-        ], width: width, scrubber: showsScrubber ? AnyView(RailScrubber(space: space)) : nil)
-        .foregroundStyle(chrome.foreground)
-        .environment(\.colorScheme, scheme)
-        // the risen icon and its label reach over the page beside the rail.
-        .zIndex(1)
+        ], width: width, scrubber: spaces.count > 1 && showsScrubber ? AnyView(carousel) : nil)
     }
 }
 

@@ -9,6 +9,8 @@ struct SidebarBrowserView: View {
     @Environment(MobileBrowser.self) private var browser
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.screenGeometry) private var screen
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     var width: CGFloat
     var height: CGFloat
     var safe: EdgeInsets
@@ -22,8 +24,12 @@ struct SidebarBrowserView: View {
     @State private var pageMinX: CGFloat = 0
 
     // the sidebar is only ever docked beside the page, never laid over it. a window wide enough shows it until the
-    // person tucks it away; a narrower one (an iphone in landscape) docks it when asked, the page making room.
-    private var docksByDefault: Bool { width >= Self.pinnedSidebarWidth }
+    // person tucks it away; a narrower one, or any iphone in landscape, docks it when asked, the page making room.
+    private var docksByDefault: Bool { Self.docksByDefault(width: width, verticalSizeClass: verticalSizeClass) }
+
+    static func docksByDefault(width: CGFloat, verticalSizeClass: UserInterfaceSizeClass?) -> Bool {
+        width >= pinnedSidebarWidth && verticalSizeClass != .compact
+    }
     private var sidebarIsPinned: Bool {
         docksByDefault ? !browser.isSidebarCollapsed : browser.isSidebarPresented || browser.sidebarRevealProgress > 0
     }
@@ -46,7 +52,7 @@ struct SidebarBrowserView: View {
             // controls instead of a top toolbar, so the page gets the full height.
             // where the cut-out is, whether or not its column is in use: the side away from it only has the rounded
             // corner to keep clear of.
-            let cutout = SideColumn.resolve(screen: screen, safe: safe, size: CGSize(width: width, height: height))
+            let cutout = SideColumn.resolve(screen: screen, safe: safe, size: CGSize(width: width, height: height), isRightToLeft: layoutDirection == .rightToLeft)
             let column = sidebarIsPinned ? SideColumn.none : cutout
             let canGoBack = browser.pageState(for: browser.activeTab?.id)?.canGoBack ?? false
             let strip: SidebarEdgeStrip? = sidebarIsPinned || canGoBack
@@ -206,8 +212,9 @@ struct SidebarBrowserView: View {
 
     // the island the docked sidebar's rows step around, when it sits on the sidebar's side.
     private func islandClearance() -> [CGRect] {
-        guard screen.railEdge == .none, safe.leading >= SideColumn.minimumWidth, width > height else { return [] }
-        return [screen.landscapeIsland(onLeading: true, fallbackHeight: height)]
+        guard screen.railEdge == .none, safe.leading >= SideColumn.minimumWidth, width > height,
+              let onLeft = screen.landscapeIslandIsOnLeft, onLeft != (layoutDirection == .rightToLeft) else { return [] }
+        return [screen.landscapeIsland(onLeft: onLeft, fallbackHeight: height)]
     }
 
     private func settleStrandedReveal() async {
@@ -627,7 +634,7 @@ private struct PageCard: View {
                     .shadow(color: .black.opacity(isWebPage ? (chrome.isDark ? 0.35 : 0.14) : 0), radius: 10, y: 2)
                     .overlay(alignment: .bottom) {
                         if showsDomainPill, !hasToolbar, isWebPage {
-                            CollapsingDomainPill(tab: tab).padding(.bottom, 10)
+                            CollapsingDomainPill(tab: tab, swipesTabs: true).padding(.bottom, 10)
                         }
                     }
                     .overlay(alignment: .leading) {
