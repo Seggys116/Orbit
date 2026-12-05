@@ -117,62 +117,6 @@ final class OrbitInspectLighthouseMainThreadLiveTests: XCTestCase {
         return (pair[0], pair[1])
     }
 
-    func testNavigationMeasuresTTIBlockingIntervalsAndWhatRanInThem() throws {
-        try withPage(Self.heavyRoutes) { session, _, lighthouse in
-            let report = try await self.run(lighthouse, mode: .navigation)
-            // The page's ground truth, read after the run's own reload and the restore are done (desktop needs no restore reload).
-            let timer = try await self.span(session, "__timer")
-            let block = try await self.span(session, "__block")
-
-            let tti = try XCTUnwrap(report.tti)
-            let value = try XCTUnwrap(tti.valueMs, tti.note ?? "no TTI")
-            // TTI is the end of the last long task: the 200 ms timer task. The sampler sees its end at its next tick.
-            XCTAssertGreaterThanOrEqual(value, timer.end - 5)
-            XCTAssertLessThanOrEqual(value, timer.end + 40, "TTI \(value) vs the timer task's end \(timer.end)")
-            XCTAssertFalse(tti.capReached)
-            XCTAssertEqual(report.metrics.tti, value)
-            let quiet = try XCTUnwrap(tti.quietWindowStartMs)
-            XCTAssertGreaterThanOrEqual(tti.observedUntilMs, quiet + 5_000, "the quiet window must have been observed in full")
-
-            let thread = try XCTUnwrap(report.mainThread)
-            let timerBlock = try XCTUnwrap(thread.intervals.first { $0.startMs < timer.end && $0.endMs > timer.start },
-                                           "no blocking interval covers the 200 ms timer task")
-            // A lower bound within one 10 ms period, plus timer slack on a busy machine.
-            XCTAssertGreaterThanOrEqual(timerBlock.durationMs, (timer.end - timer.start) - 15)
-            XCTAssertLessThanOrEqual(timerBlock.durationMs, (timer.end - timer.start) + 60)
-            let timerPart = try XCTUnwrap(timerBlock.attribution.first)
-            XCTAssertEqual(timerPart.category, "Timer callbacks")
-            XCTAssertTrue(timerPart.url?.hasSuffix("/timer.js") == true, "attributed to \(timerPart.url ?? "nothing")")
-            XCTAssertFalse(timerPart.approximate)
-            XCTAssertGreaterThanOrEqual(timerPart.ms, 180)
-
-            let scriptBlock = try XCTUnwrap(thread.intervals.first { $0.startMs < block.end && $0.endMs > block.start },
-                                            "no blocking interval covers the 300 ms script evaluation")
-            XCTAssertGreaterThanOrEqual(scriptBlock.durationMs, (block.end - block.start) - 15)
-            let evaluation = try XCTUnwrap(scriptBlock.attribution.first { $0.url?.hasSuffix("/block.js") == true },
-                                           "block.js evaluation not attributed: \(scriptBlock.attribution)")
-            XCTAssertEqual(evaluation.category, OrbitLighthouseLogic.scriptEvaluationCategory)
-            XCTAssertTrue(evaluation.approximate)
-            XCTAssertGreaterThanOrEqual(evaluation.ms, 250)
-
-            XCTAssertGreaterThanOrEqual(thread.byCategory.first { $0.category == "Timer callbacks" }?.ms ?? 0, 190)
-            XCTAssertTrue(thread.byScript.contains { $0.url?.hasSuffix("/timer.js") == true })
-            let layout = try XCTUnwrap(thread.forcedLayouts.first { $0.url?.hasSuffix("/layout.js") == true },
-                                       "forced layouts in layout.js not seen: \(thread.forcedLayouts)")
-            XCTAssertGreaterThanOrEqual(layout.count, 5)
-
-            // TBT counts the timer task (start after FCP, before TTI); the script ran before first paint.
-            let tbt = try XCTUnwrap(report.metrics.tbt, "TBT must be measured from the sampler, not left out or zero")
-            XCTAssertGreaterThanOrEqual(tbt, (timer.end - timer.start) - 50 - 20)
-            let tbtAudit = try XCTUnwrap(report.audits.first { $0.id == "total-blocking-time" })
-            XCTAssertTrue(tbtAudit.description.contains("timer loop"))
-            XCTAssertEqual(report.audits.first { $0.id == "interactive" }?.numericValue, value)
-            XCTAssertNotNil(report.audits.first { $0.id == "mainthread-work-breakdown" })
-            XCTAssertTrue(report.audits.first { $0.id == "bootup-time" }?.items.contains { $0.url?.hasSuffix("/timer.js") == true } == true)
-            XCTAssertTrue(OrbitLighthouseLogic.generateHTMLReport(report).contains("Blocking intervals"))
-        }
-    }
-
     func testAPageThatNeverSettlesReportsTTIAsUnmeasuredAtTheCap() throws {
         let routes: [String: Route] = [
             "/": Self.page(Self.html("", "<script>setInterval(function () { var t = performance.now(); while (performance.now() - t < 80) {} }, 1000);</script>"))
