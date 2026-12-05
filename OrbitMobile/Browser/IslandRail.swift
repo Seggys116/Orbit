@@ -17,7 +17,6 @@ struct IslandRail: View {
     var onToggleSidebar: () -> Void
 
     static let buttonSize: CGFloat = 44
-    static let islandPhoneInset: CGFloat = 55
 
     @State private var isOpen = false
     @State private var ownActivities = 0
@@ -97,38 +96,25 @@ struct IslandRail: View {
         )
     }
 
-    // what the os reserves in this column, in its own coordinates: the island's pieces as drawn, and the room around
-    // them that interactive content must keep out of. both grow while a live activity enlarges the island.
+    // what the os reserves in this column, in its own coordinates. it reports the cut-out itself (the island, grown by
+    // any live activity, and each activity bubble beside it) and, separately, the status area that runs from the
+    // screen's edge. only the floating pieces are the island; a phone with a notch reports nothing floating.
     private func reportedIsland(in proxy: GeometryProxy) -> IslandMeasure? {
         guard #available(iOS 27.1, *) else { return nil }
         let size = proxy.size
-        let regions = proxy.reservedRegions(kind: .occlusion)
+        let frames = proxy.reservedRegions(kind: .occlusion)
             .filter { $0.isActive && $0.frame.maxX > 0 && $0.frame.minX < size.width }
-        guard let first = regions.first else { return nil }
-        let keepOut = regions.dropFirst().reduce(first.frame) { $0.union($1.frame) }
-        let shapes = regions.map { region in
-            let frame = region.frame
-            let margins = region.margins
-            return CGRect(
-                x: frame.minX + margins.leading,
-                y: frame.minY + margins.top,
-                width: max(frame.width - margins.leading - margins.trailing, 0),
-                height: max(frame.height - margins.top - margins.bottom, 0)
-            )
+            .map(\.frame)
+        func touchesEdge(_ frame: CGRect) -> Bool { frame.minX <= 1 || frame.maxX >= size.width - 1 }
+        let island = frames.filter { !touchesEdge($0) }
+        if let first = island.first {
+            let span = island.dropFirst().reduce(first) { $0.union($1) }
+            return IslandMeasure(shapes: island, keepOut: span, isNotch: false)
         }
-        // an island phone's landscape inset is 59 pt or more, a notch phone's 50 or less. the reported frames can run to
-        // the screen's edge either way, so they only give the island's length and where it sits along it; its column
-        // is where springboard puts the island.
-        if max(screen.safeInsets.left, screen.safeInsets.right) >= Self.islandPhoneInset {
-            guard keepOut.height < size.height * 0.6 else { return nil }
-            let column = assumedIsland(in: proxy).shapes[0]
-            func aligned(_ rect: CGRect) -> CGRect { CGRect(x: column.minX, y: rect.minY, width: column.width, height: rect.height) }
-            return IslandMeasure(shapes: shapes.map(aligned), keepOut: aligned(keepOut), isNotch: false)
-        }
-        let touchesEdge = shapes.contains { edge == .leading ? $0.minX <= 1 : $0.maxX >= size.width - 1 }
-        guard touchesEdge else { return IslandMeasure(shapes: shapes, keepOut: keepOut, isNotch: false) }
-        let capped = CGSize(width: min(keepOut.width, ScreenGeometry.restingIsland.width), height: min(keepOut.height, ScreenGeometry.restingIsland.height))
-        let notch = CGRect(x: keepOut.midX - capped.width / 2, y: keepOut.midY - capped.height / 2, width: capped.width, height: capped.height)
+        guard let first = frames.first else { return nil }
+        let reach = frames.dropFirst().reduce(first) { $0.union($1) }
+        let capped = CGSize(width: min(reach.width, ScreenGeometry.restingIsland.width), height: min(reach.height, ScreenGeometry.restingIsland.height))
+        let notch = CGRect(x: reach.midX - capped.width / 2, y: reach.midY - capped.height / 2, width: capped.width, height: capped.height)
         return IslandMeasure(shapes: [notch], keepOut: notch, isNotch: true)
     }
 
@@ -190,6 +176,7 @@ struct IslandRailLayout: Equatable {
     static let activityGrowth: CGFloat = 100
     // air between the drawn island and each drop, and the least kept beyond the os's keep-out room.
     static let gap: CGFloat = 12
+    static let pairGap: CGFloat = 10
     static let keepOutGap: CGFloat = 2
     // the closest a drop comes to the window's top or bottom edge, clear of the rounded corner.
     static let edgeMargin: CGFloat = 14
@@ -206,8 +193,21 @@ struct IslandRailLayout: Equatable {
         let bottom = max(keepOut.maxY + clearance, island.maxY + gap)
         let lowest = Self.edgeMargin + half
         let highest = height - Self.edgeMargin - half
-        let sidebarY = min(max(top - half, lowest), highest)
-        let actionsY = max(min(bottom + half, highest), lowest)
+        var sidebarY = min(max(top - half, lowest), highest)
+        var actionsY = max(min(bottom + half, highest), lowest)
+        if !isNotch {
+            // one above and one below while both fit; otherwise the pair sits together on the side with room.
+            let pitch = drop + Self.pairGap
+            let fitsAbove = top - half >= lowest
+            let fitsBelow = bottom + half <= highest
+            if !fitsAbove, bottom + half + pitch <= highest {
+                sidebarY = bottom + half
+                actionsY = sidebarY + pitch
+            } else if !fitsBelow, top - half - pitch >= lowest {
+                actionsY = top - half
+                sidebarY = actionsY - pitch
+            }
+        }
         var capsule: CGRect?
         if isNotch {
             let width = max(46, island.width)

@@ -48,7 +48,7 @@ struct ScreenGeometry: Equatable {
     // whether a landscape iphone's island is on the window's left, from what the os reports or else from which way
     // the phone is turned: the island is at the phone's top, on the left when the interface is landscape right.
     var landscapeIslandIsOnLeft: Bool? {
-        if let island = occlusions.first(where: { $0.height > $0.width }) { return island.midX < windowSize.width / 2 }
+        if let island = occlusions.first(where: { $0.height > $0.width && $0.minX > 1 && $0.maxX < windowSize.width - 1 }) { return island.midX < windowSize.width / 2 }
         switch interfaceOrientation {
         case .landscapeRight: return true
         case .landscapeLeft: return false
@@ -68,7 +68,8 @@ struct ScreenGeometry: Equatable {
     // an iphone's island in landscape, in window points: as the os reports it where it can, together with any live
     // activity bubble beside it, else where springboard puts it, centred on the height just inside the safe area.
     func landscapeIsland(onLeft: Bool, fallbackHeight: CGFloat) -> CGRect {
-        let side = occlusions.filter { onLeft == ($0.midX < windowSize.width / 2) }
+        // the os also reports the status area running from the screen's edge; only a floating piece is the island.
+        let side = occlusions.filter { onLeft == ($0.midX < windowSize.width / 2) && $0.minX > 1 && $0.maxX < windowSize.width - 1 }
         if let island = side.first(where: { $0.height > $0.width }) {
             return side
                 .filter { $0.maxX > island.minX && $0.minX < island.maxX }
