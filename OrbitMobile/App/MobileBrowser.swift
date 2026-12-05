@@ -324,13 +324,6 @@ final class MobileBrowser {
         return !StartPage.isStartPage(tab.url)
     }
 
-    // the temporary space showing its new tab page with no other tab has no card to shrink into, so a swipe up on the
-    // bar does nothing there. every other space and page keeps the pull.
-    func pullsUpToOverview(in space: Space, showing tab: Tab?) -> Bool {
-        guard space.isTemporary else { return true }
-        if let tab, !StartPage.isStartPage(tab.url) { return true }
-        return !todayTabs(in: space).isEmpty
-    }
 
     // a space has at most one new tab page; asking for another goes to the one there is.
     private func existingNewTabPage(in spaceID: SpaceID) -> TabID? {

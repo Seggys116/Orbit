@@ -278,7 +278,7 @@ struct PhoneChrome: View {
             if abs(dx) > abs(dy) {
                 axis = .horizontal
                 browser.beginBarSwipe()
-            } else if dy < 0, browser.pullsUpToOverview(in: space, showing: tab) {
+            } else if dy < 0 {
                 axis = .vertical
             } else {
                 axis = .ignored
