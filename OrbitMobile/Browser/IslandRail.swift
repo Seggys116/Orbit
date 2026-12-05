@@ -138,8 +138,11 @@ struct IslandRail: View {
         let frame = proxy.frame(in: .global)
         let window = screen.landscapeIsland(onLeft: frame.midX < screen.windowSize.width / 2, fallbackHeight: frame.maxY)
         let island = window.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        let growth = ownActivities > 0 ? IslandRailLayout.activityGrowth / 2 : 0
-        return IslandMeasure(shapes: [island], keepOut: island.insetBy(dx: 0, dy: -ScreenGeometry.islandTouchMargin - growth), isNotch: false)
+        // ios tells an app nothing about another app's live activity, so the drops always clear the island as one
+        // compact activity draws it (165 pt long on an iphone 18 pro max), and further while orbit's own runs.
+        let reach = max(island.height, IslandRailLayout.compactActivityLength) + (ownActivities > 0 ? IslandRailLayout.activityGrowth : 0)
+        let span = island.insetBy(dx: 0, dy: (island.height - reach) / 2)
+        return IslandMeasure(shapes: [span], keepOut: span, isNotch: false)
     }
 
     // counts orbit's download live activities while the os cannot report the island's size, so the controls step
@@ -187,6 +190,7 @@ struct IslandRailLayout: Equatable {
 
     // how much a live activity lengthens the island, as measured on ios 27.2 (90 to 100 pt).
     static let activityGrowth: CGFloat = 100
+    static let compactActivityLength: CGFloat = 165
     // air between the drawn island and each drop, and the least kept beyond the os's keep-out room.
     static let gap: CGFloat = 20
     static let pairGap: CGFloat = 10
