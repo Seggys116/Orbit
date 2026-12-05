@@ -23,7 +23,7 @@ enum SidebarNewItemOption: CaseIterable {
         case .newSplitView:
             env.perform(.addSplit)
         case .newFolder:
-            if let spaceID = env.activeSpace?.id { env.createFolder(name: "New Folder", in: spaceID) }
+            if let space = env.activeSpace, !space.isTemporary { env.createFolder(name: "New Folder", in: space.id) }
         case .newSpace:
             NotificationCenter.default.post(name: .orbitPresentNewSpaceFlow, object: nil)
         case .newNote:

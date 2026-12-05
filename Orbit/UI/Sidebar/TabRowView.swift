@@ -632,7 +632,8 @@ struct TabContextMenu {
                 env.closeTab(tab.id)
             }))
         }
-        return entries
+        guard env.state.spaces.first(where: { $0.id == tab.spaceID })?.isTemporary == true else { return entries }
+        return entries.removingItems(titled: ["Pin Tab", "Unpin Tab", "Add to Favorites"])
     }
 
     // NSAlert with an accessory NSTextField, not a SwiftUI sheet: a context-menu action runs after the menu tears down, with no view left to attach a sheet/alert to.

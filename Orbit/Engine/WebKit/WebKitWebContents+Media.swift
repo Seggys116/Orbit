@@ -123,16 +123,25 @@ extension WebKitWebContents {
       try {
         if (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing') playing = true;
       } catch (e) {}
+      function inPip(el) {
+        if (typeof el.webkitPresentationMode === 'string') return el.webkitPresentationMode === 'picture-in-picture';
+        return document.pictureInPictureElement === el;
+      }
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
         if (!el.paused && !el.ended) playing = true;
-        try {
-          if (el.tagName === 'VIDEO' &&
-              (document.pictureInPictureElement === el || el.webkitPresentationMode === 'picture-in-picture')) {
-            pip = true;
-          }
-        } catch (e) {}
+        try { if (el.tagName === 'VIDEO' && inPip(el)) pip = true; } catch (e) {}
       }
+      try {
+        // the window's Return button takes the video back inline but leaves document.pictureInPictureElement and the window behind; close it
+        var presented = document.pictureInPictureElement;
+        if (presented && !inPip(presented)) {
+          var exiting = document.exitPictureInPicture();
+          if (exiting && exiting.catch) exiting.catch(function() {});
+        } else if (presented) {
+          pip = true;
+        }
+      } catch (e) {}
       return JSON.stringify({ playing: playing, pip: pip });
     })()
     """

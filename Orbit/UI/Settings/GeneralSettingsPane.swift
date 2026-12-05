@@ -5,6 +5,8 @@ struct GeneralSettingsPane: View {
     @Environment(AppEnvironment.self) private var env
     // Key name is load-bearing: renaming it resets the preference for anyone who already set it.
     @AppStorage("OrbitConfirmBeforeQuit", store: OrbitDefaults.standard) private var confirmBeforeQuit = false
+    @AppStorage(TemporarySpaceSettings.enabledKey, store: OrbitDefaults.standard) private var temporarySpaceEnabled = true
+    @AppStorage(TemporarySpaceSettings.opensAtLaunchKey, store: OrbitDefaults.standard) private var opensIntoTemporarySpace = false
 
     @State private var borderless = BorderlessSettings.shared
     @State private var isDefaultBrowser = false
@@ -16,6 +18,17 @@ struct GeneralSettingsPane: View {
             OrbitSettingsSection(title: "Browsing") {
                 OrbitSettingsRow(title: "Warn before quitting", description: "Only prompts when multiple tabs are open.") {
                     OrbitToggle(accessibilityLabel: "Warn before quitting with multiple tabs open", isOn: $confirmBeforeQuit, accentColor: SettingsPalette.accent)
+                }
+            }
+
+            OrbitSettingsSection(title: "Temporary Space") {
+                OrbitSettingsRow(title: "Temporary Space", description: "A Space that is only tabs. They are gone when you quit; history keeps what you visited.") {
+                    OrbitToggle(accessibilityLabel: "Temporary Space", isOn: $temporarySpaceEnabled, accentColor: SettingsPalette.accent)
+                }
+                if temporarySpaceEnabled {
+                    OrbitSettingsRow(title: "Open into it", description: "Start in the Temporary Space each time Orbit opens.") {
+                        OrbitToggle(accessibilityLabel: "Open into the Temporary Space", isOn: $opensIntoTemporarySpace, accentColor: SettingsPalette.accent)
+                    }
                 }
             }
 
@@ -73,6 +86,7 @@ struct GeneralSettingsPane: View {
             }
         }
         .onAppear { isDefaultBrowser = DefaultBrowser.isDefault }
+        .onChange(of: temporarySpaceEnabled) { _, _ in env.applyTemporarySpacePreference() }
     }
 
     private var orbitVersionDescription: String {

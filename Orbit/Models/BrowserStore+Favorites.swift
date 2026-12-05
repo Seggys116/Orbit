@@ -47,7 +47,7 @@ public extension BrowserStore {
     }
 
     func canAddFavorite(in spaceID: SpaceID) -> Bool {
-        favorites(for: spaceID).count < OrbitMetrics.favoritesMaximumCount
+        space(spaceID)?.isTemporary != true && favorites(for: spaceID).count < Favorite.maximumCount
     }
 
     @discardableResult

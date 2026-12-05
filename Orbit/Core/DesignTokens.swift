@@ -87,7 +87,7 @@ enum OrbitMetrics {
     static let favoriteGridSpacing: CGFloat = 8
     static let favoriteGridVerticalPadding: CGFloat = 10
 
-    static let favoritesMaximumCount = 12
+    static let favoritesMaximumCount = Favorite.maximumCount
 
     static let sidebarBottomBarHeight: CGFloat = 36
     static let sidebarBottomBarIconSize: CGFloat = 24

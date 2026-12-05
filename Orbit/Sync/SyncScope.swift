@@ -12,7 +12,7 @@ public enum SyncScope {
         let ephemeralProfiles = ephemeralProfileIDs(in: state)
         return Set(
             state.spaces
-                .filter { $0.isEphemeral || ephemeralProfiles.contains($0.profileID) }
+                .filter { $0.isEphemeral || $0.isTemporary || ephemeralProfiles.contains($0.profileID) }
                 .map(\.id)
         )
     }
@@ -56,6 +56,18 @@ public enum SyncScope {
             case .profile(let id): return droppedProfiles.contains(id)
             case .application, .littleOrbit, .mostRecentSpace: return false
             }
+        }
+
+        // a device looking at an Incognito page must not announce the page, its tab or its space
+        for index in scoped.devices.indices {
+            let device = scoped.devices[index]
+            let hidden = device.activeSpaceID.map(droppedSpaces.contains) == true
+                || device.activeTabID.map(droppedTabIDs.contains) == true
+            guard hidden else { continue }
+            scoped.devices[index].activeSpaceID = nil
+            scoped.devices[index].activeTabID = nil
+            scoped.devices[index].activeURL = nil
+            scoped.devices[index].activeTitle = nil
         }
 
         return scoped

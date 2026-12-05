@@ -1,0 +1,7 @@
+#!/bin/bash
+# Renders the iOS demo build on headless simulators and saves PNGs; see Scripts/mobile_screenshots.py --help.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "${SCRIPT_DIR}/mobile_screenshots.py" "$@"

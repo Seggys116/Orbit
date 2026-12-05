@@ -235,7 +235,7 @@ enum ManageSpacesOverflowMenu {
     }
 
     static func entries(for space: Space, in env: AppEnvironment, actions: Actions) -> [OrbitContextMenuEntry] {
-        [
+        let entries: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: "Rename Space", systemImage: "pencil", action: actions.rename)),
             .item(OrbitContextMenuItem(title: "Change Icon…", systemImage: "face.smiling", action: actions.changeIcon)),
             .item(OrbitContextMenuItem(title: "Theme…", systemImage: "paintpalette", action: actions.editTheme)),
@@ -243,12 +243,14 @@ enum ManageSpacesOverflowMenu {
             .item(OrbitContextMenuItem(
                 title: "Delete Space",
                 systemImage: "trash",
-                isEnabled: env.spaces.count > 1,
+                isEnabled: env.spaces.filter { !$0.isTemporary }.count > 1,
                 isDestructive: true
             ) {
                 env.deleteSpace(space.id)
             }),
         ]
+        guard space.isTemporary else { return entries }
+        return entries.removingItems(titled: ["Delete Space"])
     }
 }
 

@@ -58,12 +58,12 @@ final class GlobalKeyEventMonitorDispatchTests: XCTestCase {
         return keyDown(key: binding.key, modifiers: binding.modifierFlags)
     }
 
-    private func keyDown(key: String, modifiers: NSEvent.ModifierFlags) -> NSEvent {
+    private func keyDown(key: String, modifiers: NSEvent.ModifierFlags, timestamp: TimeInterval = 0) -> NSEvent {
         guard let event = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
             modifierFlags: modifiers,
-            timestamp: 0,
+            timestamp: timestamp,
             windowNumber: 0,
             context: nil,
             characters: key,
@@ -88,6 +88,10 @@ final class GlobalKeyEventMonitorDispatchTests: XCTestCase {
     // MARK: - Consume vs pass through
 
     func testHandledCommandRunsAndConsumesTheEvent() {
+        let registry = ShortcutRegistry.shared
+        let factory = registry.command(for: .toggleSidebar)?.defaultBinding
+        registry.setBinding(.cmdShift("b"), for: .toggleSidebar)
+        defer { registry.setBinding(factory, for: .toggleSidebar) }
         let wasVisible = env.isSidebarVisible
         env.isSidebarVisible = true
 
@@ -103,6 +107,46 @@ final class GlobalKeyEventMonitorDispatchTests: XCTestCase {
         XCTAssertFalse(env.isSidebarVisible, "The key event reached the monitor but the sidebar never toggled.")
 
         env.isSidebarVisible = wasVisible
+    }
+
+    func testTheFirstCmdSGoesToThePageAndTheSecondTogglesTheSidebar() {
+        let wasVisible = env.isSidebarVisible
+        env.isSidebarVisible = true
+        defer { env.isSidebarVisible = wasVisible }
+        let base = ProcessInfo.processInfo.systemUptime + 1000
+
+        let first = keyDown(key: "s", modifiers: .command, timestamp: base)
+        XCTAssertTrue(GlobalKeyEventMonitor.handle(first, in: env) === first, "the first Cmd+S must reach the page")
+        XCTAssertTrue(env.isSidebarVisible, "one press must not touch the sidebar")
+
+        let second = keyDown(key: "s", modifiers: .command, timestamp: base + 0.2)
+        XCTAssertNil(GlobalKeyEventMonitor.handle(second, in: env), "the second press is Orbit's")
+        XCTAssertFalse(env.isSidebarVisible)
+    }
+
+    func testTwoPressesFarApartAreTwoFirstPresses() {
+        let wasVisible = env.isSidebarVisible
+        env.isSidebarVisible = true
+        defer { env.isSidebarVisible = wasVisible }
+        let base = ProcessInfo.processInfo.systemUptime + 2000
+
+        let first = keyDown(key: "s", modifiers: .command, timestamp: base)
+        let later = keyDown(key: "s", modifiers: .command, timestamp: base + 5)
+        XCTAssertTrue(GlobalKeyEventMonitor.handle(first, in: env) === first)
+        XCTAssertTrue(GlobalKeyEventMonitor.handle(later, in: env) === later, "a press seconds later is a new first press")
+        XCTAssertTrue(env.isSidebarVisible)
+    }
+
+    func testTheDoublePressTrackerCountsPressesNotRepeats() {
+        var tracker = DoublePressTracker()
+        let id = ShortcutCommandID.toggleSidebar
+        XCTAssertFalse(tracker.isSecondPress(of: id, at: 10, isRepeat: false))
+        XCTAssertFalse(tracker.isSecondPress(of: id, at: 10.05, isRepeat: true), "a held key repeating is still the first press")
+        XCTAssertTrue(tracker.isSecondPress(of: id, at: 10.3, isRepeat: false))
+        XCTAssertFalse(tracker.isSecondPress(of: id, at: 10.4, isRepeat: false), "a third press starts over")
+        XCTAssertFalse(tracker.isSecondPress(of: id, at: 11.5, isRepeat: false), "too slow to be the second")
+        XCTAssertTrue(tracker.isSecondPress(of: id, at: 11.6, isRepeat: false))
+        XCTAssertFalse(tracker.isSecondPress(of: .newWindow, at: 11.7, isRepeat: false), "another command's press does not pair with it")
     }
 
     func testUnhandledCommandPassesTheEventThrough() {

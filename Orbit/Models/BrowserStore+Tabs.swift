@@ -47,8 +47,9 @@ public extension BrowserStore {
     // MARK: - Opening
 
     @discardableResult
-    func openTab(url: URL, in spaceID: SpaceID, section: TabSection = .today, at index: Int? = nil, activate: Bool = true) -> TabID {
+    func openTab(url: URL, in spaceID: SpaceID, section requestedSection: TabSection = .today, at index: Int? = nil, activate: Bool = true, openedFrom openerID: TabID? = nil) -> TabID {
         var newState = state
+        let section: TabSection = state.spaces.first { $0.id == spaceID }?.isTemporary == true ? .today : requestedSection
         let tab = Tab(spaceID: spaceID, section: section, url: url, pinnedURL: section == .pinned ? url : nil)
         newState.tabs[tab.id] = tab
 
@@ -61,7 +62,8 @@ public extension BrowserStore {
                     let members = newState.tabs[activeID]?.splitGroupID.flatMap { newState.splitGroups[$0]?.tabIDs } ?? [activeID]
                     return members.compactMap { today.firstIndex(of: $0) }.max().map { $0 + 1 }
                 } : nil
-                let clamped = (index ?? afterActive).map { max(0, min($0, today.count)) } ?? today.count
+                let afterOpener: Int? = openerID.flatMap { insertionIndexAfter(opener: $0, in: spaceID, today: today, state: newState) }
+                let clamped = (index ?? afterOpener ?? afterActive).map { max(0, min($0, today.count)) } ?? today.count
                 today.insert(tab.id, at: clamped)
                 newState.spaces[spaceIndex].today = today
             case .pinned:
@@ -77,10 +79,25 @@ public extension BrowserStore {
         if activate {
             newState.activeTabBySpace[spaceID] = tab.id
             newState.activeSpaceID = spaceID
+        } else if let openerID, section == .today {
+            lastBackgroundTabOpenedFrom[openerID] = tab.id
         }
 
         state = newState
         return tab.id
+    }
+
+    /// where a tab opened from a page goes: after the tab it came from, or after the last one already opened from it, so a run of middle-clicks keeps its order; the top of Today when the opener is pinned
+    private func insertionIndexAfter(opener openerID: TabID, in spaceID: SpaceID, today: [TabID], state: OrbitState) -> Int? {
+        func endOfGroup(_ tabID: TabID) -> Int? {
+            let members = state.tabs[tabID]?.splitGroupID.flatMap { state.splitGroups[$0]?.tabIDs } ?? [tabID]
+            return members.compactMap { today.firstIndex(of: $0) }.max().map { $0 + 1 }
+        }
+        if let previous = lastBackgroundTabOpenedFrom[openerID], state.tabs[previous]?.spaceID == spaceID, let index = endOfGroup(previous) {
+            return index
+        }
+        if let index = endOfGroup(openerID) { return index }
+        return state.tabs[openerID]?.spaceID == spaceID ? 0 : nil
     }
 
     func selectTab(_ id: TabID) {
@@ -243,7 +260,7 @@ public extension BrowserStore {
 
     func pin(_ id: TabID, capturedURL: URL? = nil, capturedTitle: String? = nil) {
         guard let tab = state.tabs[id], tab.section != .pinned else { return }
-        guard let spaceIndex = state.spaces.firstIndex(where: { $0.id == tab.spaceID }) else { return }
+        guard let spaceIndex = state.spaces.firstIndex(where: { $0.id == tab.spaceID }), !state.spaces[spaceIndex].isTemporary else { return }
         var newState = state
         removeFromAllContainers(id, spaceID: tab.spaceID, in: &newState)
         newState.tabs[id]?.section = .pinned
@@ -263,7 +280,7 @@ public extension BrowserStore {
 
     func pin(_ id: TabID, toParent parentFolderID: FolderID?, atIndex index: Int, in spaceID: SpaceID, capturedURL: URL? = nil, capturedTitle: String? = nil) {
         guard let tab = state.tabs[id] else { return }
-        guard let destinationSpaceIndex = state.spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+        guard let destinationSpaceIndex = state.spaces.firstIndex(where: { $0.id == spaceID }), !state.spaces[destinationSpaceIndex].isTemporary else { return }
         let wasAlreadyPinned = tab.section == .pinned
         let sourceSpaceID = tab.spaceID
         var newState = state
@@ -434,7 +451,8 @@ public extension BrowserStore {
         guard var tab = state.tabs[id], state.spaces.contains(where: { $0.id == destinationSpaceID }) else { return }
         var newState = state
         let sourceSpaceID = tab.spaceID
-        let resolvedSection: TabSection = section ?? (tab.section == .pinned ? .pinned : .today)
+        let destinationIsTemporary = state.spaces.first { $0.id == destinationSpaceID }?.isTemporary == true
+        let resolvedSection: TabSection = destinationIsTemporary ? .today : (section ?? (tab.section == .pinned ? .pinned : .today))
         removeFromAllContainers(id, spaceID: tab.spaceID, in: &newState)
         tab.spaceID = destinationSpaceID
         tab.section = resolvedSection

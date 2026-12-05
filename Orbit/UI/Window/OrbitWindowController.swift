@@ -345,6 +345,11 @@ final class OrbitWindowContentView: NSView {
     }
 
     static func topmostClickCatcher(in root: NSView, atPointInWindow pointInWindow: NSPoint) -> NSView? {
+        // this walk calls hitTest on the catcher itself, so a scroll view's own refusal of points outside it is never asked; a row scrolled out of view would otherwise answer for a click on whatever is drawn over that spot
+        if root.clipsToBounds || root.layer?.masksToBounds == true,
+           !root.bounds.contains(root.convert(pointInWindow, from: nil)) {
+            return nil
+        }
         for subview in root.subviews.reversed() {
             if let found = topmostClickCatcher(in: subview, atPointInWindow: pointInWindow) { return found }
         }

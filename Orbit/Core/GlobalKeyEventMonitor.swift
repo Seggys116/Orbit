@@ -31,11 +31,20 @@ final class GlobalKeyEventMonitor {
     /// lookup below.
     static func handle(_ event: NSEvent, in environment: AppEnvironment) -> NSEvent? {
         if let commandID = ShortcutRegistry.shared.command(matching: event),
+           firesNow(commandID, event),
            environment.perform(commandID) {
             return nil
         }
         if ExtensionCommandRegistry.shared.handle(event, in: environment) { return nil }
         return event
+    }
+
+    private static var doublePresses = DoublePressTracker()
+
+    /// a single-press binding fires at once; a double-press one waits for its second press and lets the first reach the page
+    private static func firesNow(_ commandID: ShortcutCommandID, _ event: NSEvent) -> Bool {
+        guard ShortcutRegistry.shared.binding(for: commandID)?.doublePress == true else { return true }
+        return doublePresses.isSecondPress(of: commandID, at: event.timestamp, isRepeat: event.isARepeat)
     }
 
     func stop() {
@@ -87,5 +96,22 @@ enum MouseNavigationButton {
             }
         }
         return nil
+    }
+}
+
+/// tells a second press of the same shortcut from a first; a held key repeating is one press
+struct DoublePressTracker {
+    static let window: TimeInterval = 0.45
+
+    private var lastPress: [ShortcutCommandID: TimeInterval] = [:]
+
+    mutating func isSecondPress(of id: ShortcutCommandID, at time: TimeInterval, isRepeat: Bool) -> Bool {
+        guard !isRepeat else { return false }
+        if let last = lastPress[id], time >= last, time - last <= Self.window {
+            lastPress[id] = nil
+            return true
+        }
+        lastPress[id] = time
+        return false
     }
 }

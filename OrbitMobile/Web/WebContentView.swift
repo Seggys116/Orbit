@@ -1,0 +1,154 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+// hosts whichever WKWebView belongs to the shown tab; switching tabs swaps the child view, it never reloads a page.
+struct WebContentView: UIViewRepresentable {
+    var webTab: WebTab
+    var obscuredInsets: EdgeInsets
+    // camera cut-outs over the page, in this view's coordinate space, in points; the page is refitted around them.
+    var cameraExclusions: [CGRect] = []
+
+    func makeUIView(context: Context) -> WebContainerView {
+        WebContainerView()
+    }
+
+    func updateUIView(_ container: WebContainerView, context: Context) {
+        container.show(webTab.webView)
+        container.onWidthChange = { [weak webTab] in
+            guard let webTab else { return }
+            PageFitCoordinator.shared.viewportDidChange(webTab)
+            CameraWrapCoordinator.shared.viewportDidChange(webTab)
+            webTab.sampleTopColor()
+        }
+        webTab.setBaseContentInsets(UIEdgeInsets(
+            top: obscuredInsets.top,
+            left: obscuredInsets.leading,
+            bottom: obscuredInsets.bottom,
+            right: obscuredInsets.trailing
+        ))
+        CameraWrapCoordinator.shared.setExclusions(cameraExclusions, baseTopInset: obscuredInsets.top, for: webTab)
+    }
+}
+
+final class WebContainerView: UIView, UIGestureRecognizerDelegate {
+    private weak var current: WKWebView?
+    private var lastWidth: CGFloat = 0
+    var onWidthChange: (() -> Void)?
+
+    // a swipe that starts this close to either side of the page goes back (from the left) or forward (from the
+    // right), the page following the finger over a dimmed backdrop.
+    private static let edgeZone: CGFloat = 24
+    private let edgePan = UIPanGestureRecognizer()
+    private let backdrop = UIView()
+    private var swipeDirection: CGFloat = 0
+    private let feedback = UIImpactFeedbackGenerator(style: .light)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backdrop.backgroundColor = UIColor.black.withAlphaComponent(0.18)
+        backdrop.alpha = 0
+        backdrop.isUserInteractionEnabled = false
+        edgePan.delegate = self
+        edgePan.maximumNumberOfTouches = 1
+        edgePan.addTarget(self, action: #selector(edgePanned(_:)))
+        addGestureRecognizer(edgePan)
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    // MARK: edge swipe
+
+    private func isLeftToRight() -> Bool { effectiveUserInterfaceLayoutDirection == .leftToRight }
+
+    override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard recognizer === edgePan, let webView = current else { return super.gestureRecognizerShouldBegin(recognizer) }
+        let start = edgePan.location(in: self).x - edgePan.translation(in: self).x
+        let velocity = edgePan.velocity(in: self)
+        guard abs(velocity.x) > abs(velocity.y) * 1.2 else { return false }
+        if start <= Self.edgeZone, velocity.x > 0 {
+            return isLeftToRight() ? webView.canGoBack : webView.canGoForward
+        }
+        if start >= bounds.width - Self.edgeZone, velocity.x < 0 {
+            return isLeftToRight() ? webView.canGoForward : webView.canGoBack
+        }
+        return false
+    }
+
+    // the page's own scrolling waits for the edge swipe to fail, which it does at once away from the edges.
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        recognizer === edgePan && other.view is UIScrollView
+    }
+
+    @objc private func edgePanned(_ pan: UIPanGestureRecognizer) {
+        guard let webView = current else { return }
+        let dx = pan.translation(in: self).x
+        switch pan.state {
+        case .began:
+            // the side it started from sets the direction; the first movement can still read zero.
+            let start = pan.location(in: self).x - dx
+            swipeDirection = start <= bounds.width / 2 ? 1 : -1
+            insertSubview(backdrop, belowSubview: webView)
+            backdrop.frame = bounds
+            feedback.prepare()
+        case .changed:
+            let travel = swipeDirection > 0 ? max(dx, 0) : min(dx, 0)
+            webView.transform = CGAffineTransform(translationX: travel, y: 0)
+            backdrop.alpha = 1 - min(abs(travel) / max(bounds.width, 1), 1)
+        case .ended, .cancelled, .failed:
+            let travel = webView.transform.tx
+            let velocity = pan.velocity(in: self).x
+            let committed = pan.state == .ended
+                && (abs(travel) > bounds.width * 0.33 || (abs(velocity) > 500 && velocity.sign == travel.sign))
+                && travel != 0
+            if committed {
+                feedback.impactOccurred()
+                let goesBack = (swipeDirection > 0) == isLeftToRight()
+                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+                    webView.transform = CGAffineTransform(translationX: self.swipeDirection * self.bounds.width, y: 0)
+                    self.backdrop.alpha = 0
+                } completion: { _ in
+                    if goesBack { webView.goBack() } else { webView.goForward() }
+                    webView.alpha = 0
+                    webView.transform = .identity
+                    UIView.animate(withDuration: 0.2, delay: 0.05) { webView.alpha = 1 }
+                    self.backdrop.removeFromSuperview()
+                }
+            } else {
+                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0) {
+                    webView.transform = .identity
+                    self.backdrop.alpha = 0
+                } completion: { _ in
+                    self.backdrop.removeFromSuperview()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    // folding, unfolding, rotating and resizing an ipad window all land here.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard abs(bounds.width - lastWidth) > 0.5 else { return }
+        let hadWidth = lastWidth > 0
+        lastWidth = bounds.width
+        if hadWidth { onWidthChange?() }
+    }
+
+    func show(_ webView: WKWebView) {
+        guard current !== webView else { return }
+        current?.removeFromSuperview()
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        current = webView
+    }
+}

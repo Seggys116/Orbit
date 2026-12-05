@@ -10,7 +10,12 @@ enum MoveTabToSpaceMenu {
             systemImage: "arrow.right.square",
             isEnabled: !targets.isEmpty,
             submenu: targets.map { space -> OrbitContextMenuEntry in
-                .item(OrbitContextMenuItem(title: space.name, submenu: [
+                if space.isTemporary {
+                    return .item(OrbitContextMenuItem(title: space.name, systemImage: "timer") {
+                        env.moveTab(tabID, toSpace: space.id, section: .today)
+                    })
+                }
+                return .item(OrbitContextMenuItem(title: space.name, submenu: [
                     .item(OrbitContextMenuItem(title: "Pinned", systemImage: "pin") {
                         env.moveTab(tabID, toSpace: space.id, section: .pinned)
                     }),

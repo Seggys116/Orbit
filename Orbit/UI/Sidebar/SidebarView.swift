@@ -41,7 +41,8 @@ struct SidebarView: View {
         // A subview is omitted from this VStack entirely, not rendered at zero height, whenever it should contribute no space: spacing: is charged between every adjacent subview pair regardless of how small any one of them reports its own height.
         let hasPinnedNodes = !env.pinnedNodes(in: space.id).isEmpty
         let showPinnedSection = hasPinnedNodes && !space.isPinnedSectionCollapsed
-        let showsLiveFolderAlone = !showPinnedSection
+        let showsLiveFolderAlone = !space.isTemporary
+            && !showPinnedSection
             && !space.isPinnedSectionCollapsed
             && GitHubLiveFolderVisibility.shouldRender(config: space.githubLiveFolder, store: .shared)
 
@@ -103,7 +104,9 @@ struct SidebarView: View {
                 TornOffWindowBar(theme: space.theme)
             }
 
-            FavoritesGridView(spaceID: space.id, theme: space.theme)
+            if !space.isTemporary {
+                FavoritesGridView(spaceID: space.id, theme: space.theme)
+            }
 
             LiveCalendarJoinRow(spaceID: space.id, theme: space.theme)
 
@@ -118,7 +121,9 @@ struct SidebarView: View {
                     TodayDividerRow(spaceID: space.id, theme: space.theme, revealsBroom: isHovered)
                         .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding + OrbitMetrics.sidebarRowContentInset)
                         .overlay(alignment: .top) {
-                            if !hasPinnedNodes {
+                            if space.isTemporary {
+                                EmptyView()
+                            } else if !hasPinnedNodes {
                                 PinnedSectionEmptyDropZone(spaceID: space.id, theme: space.theme)
                                     .offset(y: -OrbitMetrics.sidebarRowHeight)
                             } else if !showPinnedSection {

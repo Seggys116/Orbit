@@ -89,6 +89,14 @@ nonisolated public struct SyncProblem: Equatable, Sendable {
         )
     }
 
+    nonisolated public static func rereadingICloud() -> SyncProblem {
+        SyncProblem(
+            kind: .network,
+            message: "Orbit is reading your iCloud data again before it sends any changes, and couldn't reach iCloud to finish.",
+            recoveryHint: "Your changes stay on this Mac and go up once Orbit has read iCloud. Check your internet connection or choose Sync Now."
+        )
+    }
+
     nonisolated public static func incompleteRecovery() -> SyncProblem {
         SyncProblem(
             kind: .network,

@@ -25,6 +25,10 @@ public final class BrowserStore {
     @ObservationIgnored
     var archivedTabsCache: [SpaceID?: [Tab]] = [:]
 
+    // opener -> the tab most recently opened in the background from it, so a run of middle-clicks lands in the order it was made; session-only
+    @ObservationIgnored
+    var lastBackgroundTabOpenedFrom: [TabID: TabID] = [:]
+
     // MARK: - Recently closed (session-only; not persisted)
 
     // Posted here rather than at the mutation sites so the clears in
@@ -85,6 +89,7 @@ public final class BrowserStore {
         migrateRetiredDefaultSpaceIcon()
         migrateSpaceArchivePolicyToProfile()
         purgeIncognitoResidue()
+        purgeTemporaryResidue()
         runArchiveSweep()
         repairSidebarMembership()
         if let autoArchiveInterval {
@@ -158,6 +163,15 @@ public final class BrowserStore {
         state = purged
     }
 
+    /// a crash can leave a state file written while temporary tabs were open, so they are dropped at launch too
+    /// (only the expired ones when the app keeps temporary tabs for a while)
+    private func purgeTemporaryResidue() {
+        let cutoff = stateStore.temporaryTabRetention.map { Date().addingTimeInterval(-$0) }
+        let purged = state.strippingTemporaryTabs(keepingAccessedSince: cutoff)
+        guard purged.tabs.count != state.tabs.count else { return }
+        state = purged
+    }
+
     // MARK: - Autosave
 
     // Chained, not fire-and-forget: unstructured tasks reach the actor in no guaranteed order, so an older snapshot could arrive last and become the one written.
@@ -215,7 +229,7 @@ public final class BrowserStore {
 
     static let firstRunTabURL = URL(string: "https://orbit-browser.app")!
 
-    private static func defaultFavorites() -> [Favorite] {
+    static func defaultFavorites() -> [Favorite] {
         [
             Favorite(url: URL(string: "https://www.google.com")!, title: "Google"),
             Favorite(url: URL(string: "https://www.apple.com")!, title: "Apple"),
@@ -249,7 +263,7 @@ public final class BrowserStore {
         var changed = false
         var archivedIDs: [TabID] = []
 
-        for space in newState.spaces {
+        for space in newState.spaces where !space.isTemporary {
             guard let profile = newState.profiles.first(where: { $0.id == space.profileID }),
                   let interval = profile.archivePolicy.interval
             else { continue }

@@ -56,7 +56,13 @@ struct SyncSettingsPane: View {
     private var status: SyncStatus { engine?.status ?? .disabled }
     private var problem: SyncProblem? { engine?.lastProblem }
     private var isRecovering: Bool { engine?.isRecovering ?? false }
-    private var isBusy: Bool { isRefreshing || isRecovering || status.isActivelyWorking }
+    private var isPaused: Bool { SyncPreferences.isPausedForThisLaunch }
+    private var isBusy: Bool { isRefreshing || isRecovering || (!isPaused && status.isActivelyWorking) }
+    private var statusMessage: String {
+        isPaused && !isRecovering
+            ? "Paused for this launch. Nothing is sent to or taken from iCloud until you choose a Replace action below."
+            : status.userFacingMessage
+    }
     private var isInError: Bool {
         if case .error = status { return true }
         return false
@@ -82,8 +88,14 @@ struct SyncSettingsPane: View {
                     .disabled(engine == nil)
                 }
 
-                OrbitSettingsValueRow(title: "Status", description: status.userFacingMessage) {
-                    statusIndicator
+                OrbitSettingsValueRow(title: "Status", description: statusMessage) {
+                    if isPaused && !isRecovering {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Paused")
+                    } else {
+                        statusIndicator
+                    }
                 }
 
                 OrbitSettingsActionRow {
@@ -100,11 +112,11 @@ struct SyncSettingsPane: View {
                         }
                     }
                     .fixedSize()
-                    .disabled(engine == nil || isRefreshing || isRecovering || !canSyncNow)
+                    .disabled(engine == nil || isRefreshing || isRecovering || isPaused || !canSyncNow)
                 }
             }
 
-            if problem != nil || isRecovering {
+            if problem != nil || isRecovering || isPaused {
                 troubleshootingSection(for: problem)
             }
 
@@ -174,7 +186,7 @@ struct SyncSettingsPane: View {
                     .disabled(engine == nil || isBusy)
                 }
                 recoveryRow(.replaceThisMacWithICloud)
-            } else if let problem, !problem.isSchemaProblem {
+            } else if problem.map({ !$0.isSchemaProblem }) ?? isPaused {
                 recoveryRow(.replaceICloudWithThisMac)
                 recoveryRow(.replaceThisMacWithICloud)
             }

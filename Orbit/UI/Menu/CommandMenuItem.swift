@@ -31,7 +31,7 @@ final class CommandMenuItem: NSMenuItem, NSMenuItemValidation {
         let binding = ShortcutRegistry.shared.binding(for: command)
         let equivalent = binding?.menuKeyEquivalent ?? ""
         if keyEquivalent != equivalent { keyEquivalent = equivalent }
-        let flags = binding?.modifierFlags ?? []
+        let flags = binding.map { $0.doublePress ? [] : $0.modifierFlags } ?? []
         if keyEquivalentModifierMask != flags { keyEquivalentModifierMask = flags }
     }
 }

@@ -72,7 +72,7 @@ public extension BrowserStore {
             }
         }
 
-        newState = newState.strippingEphemeralEntities()
+        newState = newState.strippingEphemeralEntities().strippingTemporaryTabs()
         state = newState
 
         try saveNow()

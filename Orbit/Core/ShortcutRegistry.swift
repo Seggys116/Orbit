@@ -146,6 +146,8 @@ enum ShortcutCategory: String, CaseIterable, Hashable, Sendable {
 struct KeyBinding: Codable, Hashable, Sendable {
     var key: String
     var modifiers: UInt
+    /// fires on the second press in a row; the first goes to the page untouched, so a site's own use of the key still works
+    var doublePress = false
 
     // Not deviceIndependentFlagsMask: it keeps .capsLock/.function/.numericPad, which broke shortcuts under Caps Lock and every arrow-key binding.
     static let significantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
@@ -166,11 +168,37 @@ struct KeyBinding: Codable, Hashable, Sendable {
         self.key = try container.decode(String.self, forKey: .key)
         let stored = try container.decode(UInt.self, forKey: .modifiers)
         self.modifiers = stored & KeyBinding.significantModifiers.rawValue
+        self.doublePress = try container.decodeIfPresent(Bool.self, forKey: .doublePress) ?? false
+    }
+
+    // the key is written only when set, so a single-press binding keeps the file it always had
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(key, forKey: .key)
+        try container.encode(modifiers, forKey: .modifiers)
+        if doublePress { try container.encode(true, forKey: .doublePress) }
     }
 
     private enum CodingKeys: String, CodingKey {
         case key
         case modifiers
+        case doublePress
+    }
+
+    // the same keys are the same shortcut however often they are pressed: two commands cannot share them, and recording them again restores the default
+    static func == (lhs: KeyBinding, rhs: KeyBinding) -> Bool {
+        lhs.key == rhs.key && lhs.modifiers == rhs.modifiers
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(key)
+        hasher.combine(modifiers)
+    }
+
+    func pressedTwice() -> KeyBinding {
+        var twice = self
+        twice.doublePress = true
+        return twice
     }
 
     var modifierFlags: NSEvent.ModifierFlags {
@@ -193,12 +221,15 @@ struct KeyBinding: Codable, Hashable, Sendable {
         if flags.contains(.option) { out += "⌥" }
         if flags.contains(.shift) { out += "⇧" }
         if flags.contains(.command) { out += "⌘" }
-        out += KeyBinding.displayName(for: key)
-        return out
+        out += keyDisplayName
+        return doublePress ? out + " ×2" : out
     }
 
+    var keyDisplayName: String { KeyBinding.displayName(for: key) }
+
+    /// empty for a double press: a menu key equivalent would fire on the first press, which belongs to the page
     var menuKeyEquivalent: String {
-        KeyBinding.menuEquivalent(for: key)
+        doublePress ? "" : KeyBinding.menuEquivalent(for: key)
     }
 
     private static func displayName(for key: String) -> String {
@@ -474,7 +505,7 @@ final class ShortcutRegistry {
             .init(id: .hideOthers, title: "Hide Others", category: .essentials, defaultBinding: .cmdShift("h")),
             .init(id: .minimize, title: "Minimize", category: .essentials, defaultBinding: .cmd("m")),
             .init(id: .quit, title: "Quit Orbit", category: .essentials, defaultBinding: .cmd("q")),
-            .init(id: .toggleSidebar, title: "Show/Hide Sidebar", category: .essentials, defaultBinding: .cmd("s")),
+            .init(id: .toggleSidebar, title: "Show/Hide Sidebar", category: .essentials, defaultBinding: KeyBinding.cmd("s").pressedTwice()),
             .init(id: .toggleFullScreen, title: "Toggle Full Screen", category: .essentials, defaultBinding: KeyBinding(key: "f", modifiers: [.command, .control])),
             .init(id: .openSettings, title: "Settings…", category: .essentials, defaultBinding: .cmd(",")),
             .init(id: .askChatGPTCommandBar, title: "Ask ChatGPT", category: .essentials, defaultBinding: .cmdOption("g")),

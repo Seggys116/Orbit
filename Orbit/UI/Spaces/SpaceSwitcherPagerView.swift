@@ -147,7 +147,7 @@ struct SpaceSwitcherPagerView: View {
     }
 
     private func dotMenuEntries(space: Space, index: Int) -> [OrbitContextMenuEntry] {
-        [
+        let entries: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: "New Folder", systemImage: "folder.badge.plus") {
                 env.createFolder(name: "New Folder", in: space.id)
             }),
@@ -182,12 +182,14 @@ struct SpaceSwitcherPagerView: View {
             .item(OrbitContextMenuItem(
                 title: "Delete",
                 systemImage: "trash",
-                isEnabled: orderedSpaces.count > 1,
+                isEnabled: orderedSpaces.filter { !$0.isTemporary }.count > 1,
                 isDestructive: true
             ) {
                 env.deleteSpace(space.id)
             }),
         ]
+        guard space.isTemporary else { return entries }
+        return entries.removingItems(titled: ["New Folder", "Duplicate", "Delete"])
     }
 
     private func pasteAsNewTab(into spaceID: SpaceID) {

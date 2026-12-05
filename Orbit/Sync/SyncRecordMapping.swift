@@ -1,28 +1,34 @@
-//  On-disk format: one `CKRecord` per entity in the private zone `OrbitState`; `recordName` is the entity's own UUID, except `TodayEntry`'s composite "today-<spaceID>-<tabID>".
+//  On-disk format: one `CKRecord` per entity in the private zone `OrbitState`; `recordName` is the entity's own UUID, except `TodayEntry`'s composite "today-<spaceID>-<tabID>" and a pinned tab's `PinnedTabRow` "pinned-<tabID>" (its `Tab` record already owns the bare tab UUID).
 //  Conflict resolution: scalar fields are last-writer-wins on `clientModifiedAt`/`updatedAt`; ordered collections (Pinned siblings, Today, Favorites) merge via `SyncMerge.mergeOrderedIDs` below.
 
+#if canImport(AppKit)
 import AppKit
+#endif
 import CloudKit
 import Foundation
 
 // MARK: - Record type & zone constants
 
-public enum SyncRecordType {
+nonisolated public enum SyncRecordType {
     public static let zoneName = "OrbitState"
 
     public static let profile = "Profile"
     public static let space = "Space"
     public static let favorite = "Favorite"
     public static let sidebarNode = "SidebarNode"
+    // a pinned tab's row. builds up to 2.6.7 read every SidebarNode name as a uuid and report any other as
+    // unreadable, while a record type they do not know is passed over without an error.
+    public static let pinnedTabRow = "PinnedTabRow"
     public static let todayEntry = "TodayEntry"
     public static let tab = "Tab"
     public static let boost = "Boost"
     public static let easel = "Easel"
     public static let note = "Note"
     public static let routingRule = "RoutingRule"
+    public static let device = "Device"
 
     public static let all: [String] = [
-        profile, space, favorite, sidebarNode, todayEntry, tab, boost, easel, note, routingRule,
+        profile, space, favorite, sidebarNode, pinnedTabRow, todayEntry, tab, boost, easel, note, routingRule, device,
     ]
 }
 
@@ -41,6 +47,63 @@ public enum TodayEntryRecordName {
               let tabID = UUID(uuidString: tabIDString)
         else { return nil }
         return (spaceID, tabID)
+    }
+}
+
+// a folder row is a `SidebarNode` named with the folder's uuid. a pinned tab's row has had three names: the bare tab
+// uuid (builds before tabs and rows were told apart), a `SidebarNode` "pin-<tabID>" (never released), and now a
+// `PinnedTabRow` "pinned-<tabID>". all three are read; only the last is written.
+nonisolated public enum SidebarNodeRecordName {
+    static let pinnedTabPrefix = "pinned-"
+    static let supersededPinRowPrefix = "pin-"
+
+    public static func make(for node: FlatSidebarNode) -> String {
+        switch node.kind {
+        case .tab: return make(pinnedTabID: node.id)
+        case .folder: return node.id.uuidString
+        }
+    }
+
+    public static func recordType(for node: FlatSidebarNode) -> String {
+        switch node.kind {
+        case .tab: return SyncRecordType.pinnedTabRow
+        case .folder: return SyncRecordType.sidebarNode
+        }
+    }
+
+    public static func make(pinnedTabID: TabID) -> String {
+        pinnedTabPrefix + pinnedTabID.uuidString
+    }
+
+    public static func supersededPinRow(pinnedTabID: TabID) -> String {
+        supersededPinRowPrefix + pinnedTabID.uuidString
+    }
+
+    public static func pinnedTabID(in recordName: String) -> TabID? {
+        guard recordName.hasPrefix(pinnedTabPrefix) else { return nil }
+        return UUID(uuidString: String(recordName.dropFirst(pinnedTabPrefix.count)))
+    }
+
+    public static func supersededPinRowTabID(in recordName: String) -> TabID? {
+        guard recordName.hasPrefix(supersededPinRowPrefix) else { return nil }
+        return UUID(uuidString: String(recordName.dropFirst(supersededPinRowPrefix.count)))
+    }
+
+    public static func nodeID(in recordName: String) -> UUID? {
+        pinnedTabID(in: recordName) ?? supersededPinRowTabID(in: recordName) ?? UUID(uuidString: recordName)
+    }
+
+    // which of a tab row's names this is: 2 for "pinned-", 1 for "pin-", 0 for a bare uuid. the highest one known speaks for the row
+    public static func generation(of recordName: String) -> Int {
+        if pinnedTabID(in: recordName) != nil { return 2 }
+        if supersededPinRowTabID(in: recordName) != nil { return 1 }
+        return 0
+    }
+
+    // a pinned tab's row under one of the names no longer written
+    static func isSupersededTabRow(name: String, recordType: String) -> Bool {
+        guard recordType == SyncRecordType.sidebarNode else { return false }
+        return supersededPinRowTabID(in: name) != nil
     }
 }
 
@@ -101,8 +164,8 @@ public struct SpaceScalarFields: Sendable, Hashable {
     }
 }
 
-public struct FlatSidebarNode: Sendable, Hashable {
-    public enum Kind: String, Sendable {
+nonisolated public struct FlatSidebarNode: Sendable, Hashable, Codable {
+    public enum Kind: String, Sendable, Codable {
         case tab
         case folder
     }
@@ -134,7 +197,7 @@ public struct FlatSidebarNode: Sendable, Hashable {
     }
 }
 
-public struct FlatTodayEntry: Sendable, Hashable {
+nonisolated public struct FlatTodayEntry: Sendable, Hashable, Codable {
     public var spaceID: SpaceID
     public var tabID: TabID
     public var order: Int
@@ -146,7 +209,7 @@ public struct FlatTodayEntry: Sendable, Hashable {
     }
 }
 
-public struct FlatFavorite: Sendable, Hashable {
+nonisolated public struct FlatFavorite: Sendable, Hashable, Codable {
     public var favorite: Favorite
     public var spaceID: SpaceID
     public var order: Int
@@ -182,14 +245,18 @@ public enum SidebarTreeFlattening {
     public static func unflatten(_ flat: [FlatSidebarNode], spaceID: SpaceID) -> [SidebarNode] {
         let rows = flat.filter { $0.spaceID == spaceID }
         let folderIDs = Set(rows.filter { $0.kind == .folder }.map(\.id))
+        // a row whose parent is not a folder here sits at the top level
+        var roots: [FlatSidebarNode] = []
+        var childrenByFolder: [UUID: [FlatSidebarNode]] = [:]
+        for row in rows {
+            if let parentID = row.parentID, folderIDs.contains(parentID) {
+                childrenByFolder[parentID, default: []].append(row)
+            } else {
+                roots.append(row)
+            }
+        }
         func build(parentID: UUID?) -> [SidebarNode] {
-            rows
-                .filter { row in
-                    if let parentID {
-                        return row.parentID == parentID
-                    }
-                    return row.parentID == nil || !folderIDs.contains(row.parentID!)
-                }
+            (parentID.map { childrenByFolder[$0] ?? [] } ?? roots)
                 .sorted { $0.order < $1.order }
                 .map { row -> SidebarNode in
                     switch row.kind {
@@ -218,6 +285,75 @@ public enum SyncMerge {
 
     // Starts from remoteOrder, then reinserts each local-only id next to its nearest surviving local neighbour (or appends).
     public static func mergeOrderedIDs<ID: Hashable>(
+        remoteOrder: [ID],
+        localOrder: [ID],
+        tombstoned: Set<ID> = []
+    ) -> [ID] {
+        let remote = remoteOrder.filter { !tombstoned.contains($0) }
+        let remoteSet = Set(remote)
+        guard localOrder.contains(where: { !remoteSet.contains($0) && !tombstoned.contains($0) }) else { return remote }
+        guard Set(localOrder).count == localOrder.count else {
+            return mergeOrderedIDsByInsertion(remoteOrder: remoteOrder, localOrder: localOrder, tombstoned: tombstoned)
+        }
+
+        // a linked list over the result: each id's nearest surviving local predecessor is already placed when it is reached
+        var ids = remote
+        var next = Array(remote.indices.dropFirst()) + [-1]
+        var previous = [-1] + Array(remote.indices.dropLast())
+        if remote.isEmpty {
+            next = []
+            previous = []
+        }
+        var head = remote.isEmpty ? -1 : 0
+        var tail = remote.count - 1
+        var nodeByID: [ID: Int] = [:]
+        nodeByID.reserveCapacity(remote.count + localOrder.count)
+        for (node, id) in remote.enumerated() where nodeByID[id] == nil {
+            nodeByID[id] = node
+        }
+
+        func link(_ id: ID, after anchor: Int) {
+            let node = ids.count
+            ids.append(id)
+            previous.append(anchor)
+            next.append(anchor == -1 ? head : next[anchor])
+            if anchor == -1 {
+                if head != -1 { previous[head] = node }
+                head = node
+            } else {
+                if next[anchor] != -1 { previous[next[anchor]] = node }
+                next[anchor] = node
+            }
+            if next[node] == -1 { tail = node }
+            nodeByID[id] = node
+        }
+
+        var predecessor: ID?
+        for (localIndex, id) in localOrder.enumerated() where !tombstoned.contains(id) {
+            defer { predecessor = id }
+            guard !remoteSet.contains(id) else { continue }
+            if let predecessor, let anchor = nodeByID[predecessor] {
+                link(id, after: anchor)
+            } else if let successor = localOrder[(localIndex + 1)...].first(where: { remoteSet.contains($0) }),
+                      let successorNode = nodeByID[successor] {
+                link(id, after: previous[successorNode])
+            } else {
+                link(id, after: tail)
+            }
+        }
+
+        var result: [ID] = []
+        result.reserveCapacity(ids.count)
+        var cursor = head
+        while cursor != -1 {
+            result.append(ids[cursor])
+            cursor = next[cursor]
+        }
+        return result
+    }
+
+    // the original insertion merge, kept for a local list that repeats an id, whose placement it defines
+    static func mergeOrderedIDsByInsertion<ID: Hashable>(
         remoteOrder: [ID],
         localOrder: [ID],
         tombstoned: Set<ID> = []
@@ -256,7 +392,9 @@ public enum SyncMerge {
 nonisolated public struct SyncTombstoneLog: Codable, Sendable {
     public private(set) var deletedAt: [String: Date] = [:]
 
-    public static let retention: TimeInterval = 90 * 24 * 3600
+    // a tombstone is what lets a delete beat a stale copy a device re-saves later, so it has to outlive the longest a
+    // device can sit unopened with that copy: a spare ipad left for months. a year of deletions stays a few megabytes.
+    public static let retention: TimeInterval = 365 * 24 * 3600
 
     public init() {}
 
@@ -508,10 +646,11 @@ public enum SyncRecordMapping {
         return FlatFavorite(favorite: favorite, spaceID: spaceID, order: order)
     }
 
-    // MARK: SidebarNode (Pinned tree row — tab leaf or Folder)
+    // MARK: SidebarNode (folder) and PinnedTabRow (pinned tab), the rows of the Pinned tree
 
     public static func sidebarNodeRecord(from node: FlatSidebarNode, clientModifiedAt: Date, existing: CKRecord?) -> CKRecord {
-        let record = existing ?? CKRecord(recordType: SyncRecordType.sidebarNode, recordID: CloudSyncEngine.recordID(SyncRecordType.sidebarNode, name: node.id.uuidString))
+        let recordType = SidebarNodeRecordName.recordType(for: node)
+        let record = existing ?? CKRecord(recordType: recordType, recordID: CloudSyncEngine.recordID(recordType, name: SidebarNodeRecordName.make(for: node)))
         record[secure: "spaceID"] = node.spaceID.uuidString as CKRecordValue
         record.setOptionalString(node.parentID?.uuidString, forKey: "parentID")
         record[secure: "order"] = node.order as CKRecordValue
@@ -525,7 +664,7 @@ public enum SyncRecordMapping {
     }
 
     public static func sidebarNode(from record: CKRecord) -> FlatSidebarNode? {
-        guard let id = UUID(uuidString: record.recordID.recordName),
+        guard let id = SidebarNodeRecordName.nodeID(in: record.recordID.recordName),
               let spaceIDString = record[secure: "spaceID"] as? String,
               let spaceID = UUID(uuidString: spaceIDString),
               let order = record[secure: "order"] as? Int,
@@ -773,6 +912,40 @@ public enum SyncRecordMapping {
             return nil
         }
         return RoutingRule(id: id, pattern: pattern, destination: destination, isEnabled: isEnabled)
+    }
+
+    // MARK: Device
+
+    public static func deviceRecord(from device: DevicePresence, clientModifiedAt: Date, existing: CKRecord?) -> CKRecord {
+        let record = existing ?? CKRecord(recordType: SyncRecordType.device, recordID: CloudSyncEngine.recordID(SyncRecordType.device, name: device.id.uuidString))
+        record[secure: "name"] = device.name as CKRecordValue
+        record[secure: "platform"] = device.platform.rawValue as CKRecordValue
+        record[secure: "model"] = device.model as CKRecordValue
+        record.setOptionalString(device.activeSpaceID?.uuidString, forKey: "activeSpaceID")
+        record.setOptionalString(device.activeTabID?.uuidString, forKey: "activeTabID")
+        record.setOptionalString(device.activeURL?.absoluteString, forKey: "activeURL")
+        record.setOptionalString(device.activeTitle, forKey: "activeTitle")
+        record[secure: "lastActiveAt"] = device.lastActiveAt as CKRecordValue
+        record[secure: "clientModifiedAt"] = clientModifiedAt as CKRecordValue
+        return record
+    }
+
+    public static func device(from record: CKRecord) -> DevicePresence? {
+        guard let id = UUID(uuidString: record.recordID.recordName),
+              let name = record[secure: "name"] as? String,
+              let platformRaw = record[secure: "platform"] as? String,
+              let platform = DevicePresence.Platform(rawValue: platformRaw),
+              let model = record[secure: "model"] as? String,
+              let lastActiveAt = record[secure: "lastActiveAt"] as? Date
+        else { return nil }
+        return DevicePresence(
+            id: id, name: name, platform: platform, model: model,
+            activeSpaceID: (record[secure: "activeSpaceID"] as? String).flatMap(UUID.init(uuidString:)),
+            activeTabID: (record[secure: "activeTabID"] as? String).flatMap(UUID.init(uuidString:)),
+            activeURL: (record[secure: "activeURL"] as? String).flatMap(URL.init(string:)),
+            activeTitle: record[secure: "activeTitle"] as? String,
+            lastActiveAt: lastActiveAt
+        )
     }
 }
 

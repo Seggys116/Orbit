@@ -130,6 +130,47 @@ ORBIT_APP_TESTS_REUSED_SOURCES = [
     "OrbitTests/Support/ExtensionAPISchemaSurface.swift",
 ]
 
+# OrbitMobile is the iOS and iPadOS app; it compiles the platform-neutral model, persistence and sync sources
+# from the Mac app rather than a copy, so both apps read and write the same state and CloudKit records.
+ORBIT_MOBILE_SHARED_SOURCES = [
+    "Orbit/Core/OrbitDataRoot.swift",
+    "Orbit/Core/OrbitDefaults.swift",
+    "Orbit/Core/OrbitProcessLiveness.swift",
+    "Orbit/Core/OrbitRuntimeScope.swift",
+    "Orbit/Engine/EngineTypes.swift",
+    "Orbit/Features/GitHubLiveFolders/GitHubLiveFolderModels.swift",
+    "Orbit/Models/BrowserStore+Favorites.swift",
+    "Orbit/Models/BrowserStore+Folders.swift",
+    "Orbit/Models/BrowserStore+Profiles.swift",
+    "Orbit/Models/BrowserStore+Restore.swift",
+    "Orbit/Models/BrowserStore+SiteProfiles.swift",
+    "Orbit/Models/BrowserStore+Spaces.swift",
+    "Orbit/Models/BrowserStore+SplitView.swift",
+    "Orbit/Models/BrowserStore+Tabs.swift",
+    "Orbit/Models/BrowserStore.swift",
+    "Orbit/Models/FolderPreview.swift",
+    "Orbit/Models/ModelTypes.swift",
+    "Orbit/Models/PinnedNodeTree.swift",
+    "Orbit/Models/SiteIdentity.swift",
+    "Orbit/Models/SplitMemberOrdering.swift",
+    "Orbit/Persistence/AtomicJSONFileWriter.swift",
+    "Orbit/Persistence/HistoryStore.swift",
+    "Orbit/Persistence/SchemaMigration.swift",
+    "Orbit/Persistence/StateStore.swift",
+    "Orbit/Sync/CloudSyncEngine.swift",
+    "Orbit/Sync/DevicePresenceReporter.swift",
+    "Orbit/Sync/SyncPreferences.swift",
+    "Orbit/Sync/SyncProblem.swift",
+    "Orbit/Sync/SyncRecordMapping.swift",
+    "Orbit/Sync/SyncScope.swift",
+    "Orbit/Sync/SyncStatus.swift",
+    "Orbit/Sync/SyncTransport.swift",
+    "Orbit/UI/CommandBar/FuzzyMatcher.swift",
+    "Orbit/UI/CommandBar/KnownTLDs.swift",
+    "Orbit/UI/CommandBar/SearchSuggestionsClient.swift",
+    "Orbit/UI/Theme/SpaceThemePalette.swift",
+]
+
 # Loose files are only copied into a bundle when they are named here: the scan below adds
 # sources and resource directories, and nothing else.
 APP_RESOURCES: list[str] = [
@@ -159,6 +200,26 @@ TARGETS = {
         "extra_sources": list(ORBIT_TESTS_REUSED_SOURCES),
         "extra_resources": [],
     },
+    "OrbitMobile": {
+        "roots": ["OrbitMobile"],
+        # Info.plist is INFOPLIST_FILE here, so it must not also be copied as a resource.
+        "exclude": ["OrbitMobile/Info.plist"],
+        "extra_sources": list(ORBIT_MOBILE_SHARED_SOURCES),
+        "extra_resources": ["Orbit/icon.icon"],
+    },
+    "OrbitMobileWidgets": {
+        "roots": ["OrbitMobileWidgets"],
+        "exclude": ["OrbitMobileWidgets/Info.plist"],
+        # the live activity's attributes are shared with the app that starts the activity.
+        "extra_sources": ["OrbitMobile/Web/Downloads/DownloadActivityAttributes.swift"],
+        "extra_resources": [],
+    },
+    "OrbitMobileUITests": {
+        "roots": ["OrbitMobileUITests"],
+        "exclude": [],
+        "extra_sources": [],
+        "extra_resources": [],
+    },
     "OrbitAppTests": {
         "roots": ["OrbitAppTests"],
         "exclude": [],
@@ -167,7 +228,7 @@ TARGETS = {
     },
 }
 
-NAVIGATOR_ROOTS = ["Orbit", "OrbitDemo", "OrbitTests", "OrbitAppTests"]
+NAVIGATOR_ROOTS = ["Orbit", "OrbitDemo", "OrbitMobile", "OrbitMobileWidgets", "OrbitMobileUITests", "OrbitTests", "OrbitAppTests"]
 
 SKIP_NAMES = {".DS_Store", ".git", ".gitignore", ".svn"}
 

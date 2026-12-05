@@ -62,14 +62,32 @@ public enum MediaSessionObserverScript {
             } catch (e) { return 'none'; }
           }
 
+          // the presentation mode says whether the window is up; document.pictureInPictureElement alone lingers after the window's own Return button has taken the video back inline
           function isInPictureInPicture(el) {
             try {
-              if (document.pictureInPictureElement === el) { return true; }
-              return el.webkitPresentationMode === 'picture-in-picture';
+              if (typeof el.webkitPresentationMode === 'string') { return el.webkitPresentationMode === 'picture-in-picture'; }
+              return document.pictureInPictureElement === el;
             } catch (e) { return false; }
           }
 
+          function pictureInPictureIsOpen(elements) {
+            var presented = document.pictureInPictureElement;
+            if (presented) { return isInPictureInPicture(presented); }
+            return elements.some(isInPictureInPicture);
+          }
+
+          // the Return button leaves the window up with nothing in it, so close it
+          function closeLingeringPictureInPictureWindow() {
+            try {
+              var presented = document.pictureInPictureElement;
+              if (!presented || isInPictureInPicture(presented)) { return; }
+              var exiting = document.exitPictureInPicture();
+              if (exiting && exiting.catch) { exiting.catch(function() {}); }
+            } catch (e) {}
+          }
+
           function reportPlaybackState() {
+            closeLingeringPictureInPictureWindow();
             try {
               var elements = Array.prototype.slice.call(document.querySelectorAll('video, audio'));
               var hasVideo = elements.some(function(el) { return el.tagName === 'VIDEO'; });
@@ -84,8 +102,7 @@ public enum MediaSessionObserverScript {
                 elements.some(function(el) { return el.__orbitPlaybackBegun === true; })
                 || sessionState === 'playing'
                 || sessionState === 'paused';
-              var inPictureInPicture =
-                !!document.pictureInPictureElement || elements.some(isInPictureInPicture);
+              var inPictureInPicture = pictureInPictureIsOpen(elements);
               var canPictureInPicture = elements.some(function(el) {
                 if (el.tagName !== 'VIDEO' || el.disablePictureInPicture) { return false; }
                 try {

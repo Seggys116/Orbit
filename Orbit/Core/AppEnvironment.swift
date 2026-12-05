@@ -467,6 +467,9 @@ final class AppEnvironment {
             for tabID in tabIDs { self.releaseWebContents(for: tabID) }
         }
 
+        // installed browser only; a demo or test environment keeps exactly the spaces it was given
+        if syncsWithICloud { applyTemporarySpacePreference(atLaunch: true) }
+
         Task { await refreshHistoryCache() }
     }
 
@@ -972,13 +975,30 @@ final class AppEnvironment {
     func setSpaceIcon(_ id: SpaceID, icon: String, isEmoji: Bool) { store.setIcon(icon, isEmoji: isEmoji, forSpace: id) }
     func updateSpaceTheme(_ id: SpaceID, theme: SpaceTheme) { store.setTheme(theme, forSpace: id) }
     func deleteSpace(_ id: SpaceID) {
-        guard spaces.count > 1, space(id) != nil else { return }
+        guard let target = space(id), !target.isTemporary, spaces.filter({ !$0.isTemporary }).count > 1 else { return }
         for tabID in state.tabs.values.filter({ $0.spaceID == id }).map(\.id) {
             releaseWebContents(for: tabID)
         }
         store.deleteSpace(id)
     }
     func reorderSpaces(_ ids: [SpaceID]) { store.reorderSpaces(ids) }
+
+    /// makes the temporary space match its setting: present while on, gone with its tabs while off
+    func applyTemporarySpacePreference(atLaunch: Bool = false) {
+        if TemporarySpaceSettings.isEnabled {
+            let id = store.ensureTemporarySpace()
+            if atLaunch, TemporarySpaceSettings.opensAtLaunch { selectSpace(id, animated: false) }
+            return
+        }
+        guard let temporary = store.temporarySpace else { return }
+        if resolvedActiveSpaceID == temporary.id, let other = spaces.first(where: { !$0.isTemporary }) {
+            selectSpace(other.id, animated: false)
+        }
+        for tabID in state.tabs.values.filter({ $0.spaceID == temporary.id }).map(\.id) {
+            releaseWebContents(for: tabID)
+        }
+        store.removeTemporarySpace()
+    }
 
     // Sets only the switch — a name or icon the user already chose must not be reset by automatic activation.
     func autoActivateGitHubLiveFolder(in spaceID: SpaceID) {
@@ -1022,9 +1042,9 @@ final class AppEnvironment {
     func pinnedNodes(in spaceID: SpaceID) -> [SidebarNode] { store.pinnedNodes(in: spaceID) }
 
     @discardableResult
-    func openTab(url: URL, in spaceID: SpaceID, section: TabSection = .today, activate: Bool = true, siteProfileID: SiteProfileID? = nil) -> TabID {
+    func openTab(url: URL, in spaceID: SpaceID, section: TabSection = .today, activate: Bool = true, siteProfileID: SiteProfileID? = nil, openedFrom openerID: TabID? = nil) -> TabID {
         let tabID = scopingActiveSpaceToThisWindow {
-            store.openTab(url: url, in: spaceID, section: section, activate: activate)
+            store.openTab(url: url, in: spaceID, section: section, activate: activate, openedFrom: openerID)
         }
         if let siteProfileID { _ = store.setSiteProfile(siteProfileID, forTab: tabID) }
         // No visit is recorded here: the page's own commit records it, with its final address and its own title. A visit
@@ -1639,9 +1659,9 @@ final class AppEnvironment {
     // A page's own window.open(), whose WebContents the engine already built and started navigating.
     // Adopting it, not reloading fresh, keeps window.opener and the navigation in flight — reloading breaks OAuth/checkout popups.
     @discardableResult
-    func adoptPageCreatedTab(_ contents: any WebContents, url: URL, in spaceID: SpaceID, activate: Bool) -> TabID {
+    func adoptPageCreatedTab(_ contents: any WebContents, url: URL, in spaceID: SpaceID, activate: Bool, openedFrom openerID: TabID? = nil) -> TabID {
         let tabID = scopingActiveSpaceToThisWindow {
-            store.openTab(url: url, in: spaceID, section: .today, activate: activate)
+            store.openTab(url: url, in: spaceID, section: .today, activate: activate, openedFrom: openerID)
         }
         adoptWebContents(contents, for: tabID, url: url)
         if activate {

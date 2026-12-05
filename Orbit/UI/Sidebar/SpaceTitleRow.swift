@@ -83,7 +83,7 @@ struct SpaceTitleRow: View {
 
     private var menuEntries: [OrbitContextMenuEntry] {
         let liveFolder = gitHubLiveFolderItem
-        return [
+        let entries: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: "New Folder", systemImage: "folder.badge.plus") {
                 env.createFolder(name: "New Folder", in: space.id)
             }),
@@ -117,6 +117,10 @@ struct SpaceTitleRow: View {
                 env.deleteSpace(space.id)
             }),
         ]
+        guard space.isTemporary else { return entries }
+        return entries.removingItems(titled: [
+            "New Folder", "Expand Pinned", "Collapse Pinned", GitHubLiveFolderCopy.spaceMenuLiveFolders, "Delete Space",
+        ])
     }
 
     // MARK: - Live Folders ▸ GitHub

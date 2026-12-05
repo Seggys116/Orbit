@@ -134,6 +134,9 @@ extension AppEnvironment: WebContentsDelegate {
         // Load progress alone fires this many times a second; writing an identical Tab back would reschedule the autosave debounce every time and starve it.
         guard tab != existing else { return }
         state.tabs[tabID] = tab
+        if tabID == store.activeTab?.id, !contents.navigationState.isLoading {
+            store.publishLocalPresence(activeURL: tab.url, activeTitle: tab.title.isEmpty ? nil : tab.title)
+        }
     }
 
     func webContents(
@@ -310,7 +313,7 @@ extension AppEnvironment: WebContentsDelegate {
             openTab(url: request.url, in: tab.spaceID, section: .today, activate: true, siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url))
             return true
         case .newBackgroundTab:
-            let opened = openTab(url: request.url, in: tab.spaceID, section: .today, activate: false, siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url))
+            let opened = openTab(url: request.url, in: tab.spaceID, section: .today, activate: false, siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url), openedFrom: tabID)
             announceBackgroundTab(opened)
             return true
         case .newWindow:
@@ -354,7 +357,8 @@ extension AppEnvironment: WebContentsDelegate {
                 adopted,
                 url: request.url,
                 in: tab.spaceID,
-                activate: request.disposition != .newBackgroundTab
+                activate: request.disposition != .newBackgroundTab,
+                openedFrom: tabID
             )
             if request.disposition == .newBackgroundTab { announceBackgroundTab(opened) }
             return true

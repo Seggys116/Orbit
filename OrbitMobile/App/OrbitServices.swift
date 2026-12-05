@@ -1,0 +1,209 @@
+import Observation
+import OSLog
+import SwiftUI
+import UIKit
+import WebKit
+
+// what every window shares: the store, sync, history, the live pages and the launch options. each window is a
+// MobileBrowser over these with a selection of its own or the shared one.
+@MainActor
+@Observable
+final class OrbitServices {
+    private static let logger = Logger(subsystem: "com.orbit.browser", category: "OrbitServices")
+
+    let store: BrowserStore
+    let sync: CloudSyncEngine?
+    let history: HistoryStore?
+    let pages: WebTabRegistry
+    let launch: MobileLaunchOptions
+    let toasts = MobileToastCenter.shared
+    let webViews = WindowWebViewOwnership()
+
+    // the window last brought forward; page dialogs show there and the page registry reports through it.
+    private(set) var frontWindowID: UUID?
+
+    @ObservationIgnored private var windows: [UUID: WeakWindow] = [:]
+    @ObservationIgnored private var hasAppliedDemoScene = false
+    @ObservationIgnored private var dialogHostByDialog: (dialog: UUID, window: UUID)?
+    @ObservationIgnored var pendingTypedVisit: (url: URL, spaceID: SpaceID, profileID: ProfileID)?
+
+    init(launch: MobileLaunchOptions) {
+        self.launch = launch
+        let snapshotFolder: URL
+        if launch.isDemo {
+            let root = OrbitDataRoot.scratch(label: "MobileDemo")
+            // the fixture's tabs keep their ids between launches, so demo previews live in a folder of their own
+            // that outlasts the throwaway state, which is how a relaunch is checked in the simulator.
+            snapshotFolder = URL.cachesDirectory.appendingPathComponent("TabSnapshots-Demo")
+            let stateStore = StateStore(rootDirectory: root.state)
+            stateStore.temporaryTabRetention = TemporaryTabRetention.current.interval
+            do {
+                _ = try stateStore.saveNow(launch.demoState())
+            } catch {
+                Self.logger.error("demo fixture write failed: \(error.localizedDescription, privacy: .public)")
+            }
+            store = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
+            history = try? HistoryStore(databaseURL: root.url.appendingPathComponent("History/History.sqlite"))
+            sync = nil
+            pages = WebTabRegistry(persistentWebsiteData: false)
+        } else {
+            snapshotFolder = URL.cachesDirectory.appendingPathComponent("TabSnapshots")
+            StateStore.shared.temporaryTabRetention = TemporaryTabRetention.current.interval
+            store = BrowserStore()
+            history = try? HistoryStore()
+            sync = CloudSyncEngine(store: nil)
+            pages = WebTabRegistry(persistentWebsiteData: true)
+        }
+        TabSnapshots.shared.configure(directory: snapshotFolder, liveTabs: Set(store.state.tabs.keys))
+        if let sync {
+            sync.attach(store: store)
+            if OrbitRuntimeScope.current.isProduction { sync.start() }
+        }
+        if launch.isDemo {
+            if let pageFit = launch.pageFit { PageFitSettings.shared.isEnabled = pageFit }
+        } else {
+            // on this device orbit opens into the temporary space unless the person turned that off.
+            OrbitDefaults.standard.register(defaults: [TemporarySpaceSettings.opensAtLaunchKey: true])
+            applyTemporarySpacePreference(atLaunch: true)
+            applyTemporaryTabRetention()
+        }
+    }
+
+    // MARK: windows
+
+    var liveWindows: [MobileBrowser] { windows.values.compactMap(\.browser) }
+
+    func window(_ id: UUID) -> MobileBrowser? { windows[id]?.browser }
+
+    var frontWindow: MobileBrowser? { frontWindowID.flatMap { window($0) } ?? liveWindows.first }
+
+    var sharedWindow: MobileBrowser? { liveWindows.first { $0.followsSharedSelection } }
+
+    func register(_ browser: MobileBrowser) {
+        windows = windows.filter { $0.value.browser != nil }
+        windows[browser.id] = WeakWindow(browser: browser)
+        if pages.browser == nil { pages.browser = browser }
+        if frontWindowID == nil { frontWindowID = browser.id }
+        if launch.isDemo, !hasAppliedDemoScene, browser.followsSharedSelection {
+            hasAppliedDemoScene = true
+            launch.applyDemoScene(to: browser)
+        }
+    }
+
+    func unregister(_ browser: MobileBrowser) {
+        windows.removeValue(forKey: browser.id)
+        webViews.release(window: browser.id)
+        let next = liveWindows.first
+        if frontWindowID == browser.id { frontWindowID = next?.id }
+        if pages.browser === browser { pages.browser = frontWindow }
+    }
+
+    func bringForward(_ browser: MobileBrowser) {
+        if frontWindowID != browser.id { frontWindowID = browser.id }
+        if pages.browser !== browser { pages.browser = browser }
+    }
+
+    // the window showing a tab, preferring the one in front, for pages that open links in new tabs.
+    func window(showing tabID: TabID) -> MobileBrowser? {
+        if let front = frontWindow, front.isDisplaying(tabID) { return front }
+        return liveWindows.first { $0.isDisplaying(tabID) }
+    }
+
+    // the window a page dialog shows in: the one in front when it first asked, for as long as that window is open.
+    func dialogHost(for dialogID: UUID) -> UUID? {
+        if let host = dialogHostByDialog, host.dialog == dialogID, window(host.window) != nil { return host.window }
+        guard let front = frontWindow else { return nil }
+        dialogHostByDialog = (dialogID, front.id)
+        return front.id
+    }
+
+    // a window that kept the shared selection has gone for good, so the one in front takes it over.
+    func adoptSharedSelectionIfNeeded() {
+        guard sharedWindow == nil, let candidate = frontWindow else { return }
+        candidate.adoptSharedSelection()
+    }
+
+    // MARK: temporary space
+
+    var temporarySpace: Space? { store.temporarySpace }
+
+    // mirrors the mac: shown means the space exists, opening into it selects it at launch, and switching it off takes
+    // its tabs with it and moves every window that shows it to another space.
+    func applyTemporarySpacePreference(atLaunch: Bool = false) {
+        if TemporarySpaceSettings.isEnabled {
+            let id = store.ensureTemporarySpace()
+            if atLaunch, TemporarySpaceSettings.opensAtLaunch {
+                store.switchToSpace(id)
+                for window in liveWindows where window.followsSharedSelection { window.overviewSpaceID = id }
+            }
+            return
+        }
+        guard let temporary = store.temporarySpace else { return }
+        let fallback = store.spaces.first { !$0.isTemporary }
+        for window in liveWindows { window.leaveSpace(temporary.id, for: fallback?.id) }
+        if store.state.activeSpaceID == temporary.id, let fallback { store.switchToSpace(fallback.id) }
+        for tabID in store.state.tabs.values.filter({ $0.spaceID == temporary.id }).map(\.id) {
+            pages.discard(tabID)
+            TabSnapshots.shared.forget(tabID)
+            webViews.forget(tabID)
+        }
+        store.removeTemporarySpace()
+    }
+
+    // MARK: temporary tab retention
+
+    @ObservationIgnored private var retentionSweep: Task<Void, Never>?
+
+    // saves keep the space's tabs for the chosen window, and the sweep closes the ones that went unused for longer.
+    func applyTemporaryTabRetention() {
+        let interval = TemporaryTabRetention.current.interval
+        store.stateStore.temporaryTabRetention = interval
+        retentionSweep?.cancel()
+        retentionSweep = nil
+        guard let interval else { return }
+        expireTemporaryTabs()
+        retentionSweep = Task { [weak self] in
+            // an hour's window is checked every few minutes; a week's no more than every hour.
+            let every = Duration.seconds(min(max(interval / 12, 60), 3600))
+            while !Task.isCancelled {
+                try? await Task.sleep(for: every)
+                self?.expireTemporaryTabs()
+            }
+        }
+    }
+
+    func expireTemporaryTabs() {
+        guard let interval = TemporaryTabRetention.current.interval else { return }
+        let before = Set(store.state.tabs.keys)
+        let kept = store.state.strippingTemporaryTabs(keepingAccessedSince: Date().addingTimeInterval(-interval))
+        let gone = before.subtracting(kept.tabs.keys)
+        guard !gone.isEmpty else { return }
+        for tabID in gone {
+            pages.discard(tabID)
+            TabSnapshots.shared.forget(tabID)
+            webViews.forget(tabID)
+        }
+        store.state = kept
+    }
+
+    // MARK: lifecycle
+
+    // ios may end a backgrounded app without warning, so the debounced save and sync caches are written now.
+    func flushForBackground() {
+        do {
+            try store.saveNow()
+        } catch {
+            Self.logger.error("background save failed: \(error.localizedDescription, privacy: .public)")
+        }
+        sync?.flushPendingCacheWrites()
+    }
+
+    // every window keeps the page it shows; everything else drops its web view and reloads when shown again.
+    func handleMemoryWarning() {
+        pages.discardAll(except: Set(liveWindows.compactMap { $0.activeTab?.id }))
+    }
+}
+
+private struct WeakWindow {
+    weak var browser: MobileBrowser?
+}

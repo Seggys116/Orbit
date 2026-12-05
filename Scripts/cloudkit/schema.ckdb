@@ -97,6 +97,27 @@ DEFINE SCHEMA
         GRANT READ TO "_world"
     );
 
+    RECORD TYPE PinnedTabRow (
+        "___createTime"   TIMESTAMP,
+        "___createdBy"    REFERENCE,
+        "___etag"         STRING,
+        "___modTime"      TIMESTAMP,
+        "___modifiedBy"   REFERENCE,
+        "___recordID"     REFERENCE QUERYABLE,
+        e_clientModifiedAt  ENCRYPTED TIMESTAMP,
+        e_icon              ENCRYPTED STRING,
+        e_iconIsEmoji       ENCRYPTED INT64,
+        e_isExpanded        ENCRYPTED INT64,
+        e_kind              ENCRYPTED STRING,
+        e_name              ENCRYPTED STRING,
+        e_order             ENCRYPTED INT64,
+        e_parentID          ENCRYPTED STRING,
+        e_spaceID           ENCRYPTED STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud",
+        GRANT READ TO "_world"
+    );
+
     RECORD TYPE TodayEntry (
         "___createTime"   TIMESTAMP,
         "___createdBy"    REFERENCE,
@@ -211,6 +232,27 @@ DEFINE SCHEMA
         e_destinationValue  ENCRYPTED STRING,
         e_isEnabled         ENCRYPTED INT64,
         e_pattern           ENCRYPTED STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud",
+        GRANT READ TO "_world"
+    );
+
+    RECORD TYPE Device (
+        "___createTime"   TIMESTAMP,
+        "___createdBy"    REFERENCE,
+        "___etag"         STRING,
+        "___modTime"      TIMESTAMP,
+        "___modifiedBy"   REFERENCE,
+        "___recordID"     REFERENCE QUERYABLE,
+        e_activeSpaceID     ENCRYPTED STRING,
+        e_activeTabID       ENCRYPTED STRING,
+        e_activeTitle       ENCRYPTED STRING,
+        e_activeURL         ENCRYPTED STRING,
+        e_clientModifiedAt  ENCRYPTED TIMESTAMP,
+        e_lastActiveAt      ENCRYPTED TIMESTAMP,
+        e_model             ENCRYPTED STRING,
+        e_name              ENCRYPTED STRING,
+        e_platform          ENCRYPTED STRING,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud",
         GRANT READ TO "_world"

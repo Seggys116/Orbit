@@ -81,8 +81,8 @@ extension AppEnvironment {
     }
 
     func createFolderInActiveSpace() -> Bool {
-        guard let spaceID = activeSpace?.id else { return false }
-        createFolder(name: "New Folder", in: spaceID)
+        guard let space = activeSpace, !space.isTemporary else { return false }
+        createFolder(name: "New Folder", in: space.id)
         return true
     }
 

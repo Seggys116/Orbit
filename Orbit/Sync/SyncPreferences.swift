@@ -20,4 +20,16 @@ public enum SyncPreferences {
     public static func resetToDefault() {
         defaults.removeObject(forKey: enabledKey)
     }
+
+    public static let pausedEnvironmentName = "ORBIT_SYNC_PAUSED"
+
+    /// Set `ORBIT_SYNC_PAUSED=1` when launching to keep sync from fetching or sending anything on its own for that
+    /// launch: nothing comes down from iCloud and nothing goes up until a recovery action in Settings (Replace iCloud
+    /// with This Mac, or the reverse) runs it explicitly. For repairing a bad iCloud copy without it reaching the Mac.
+    public static var isPausedForThisLaunch: Bool {
+        switch ProcessInfo.processInfo.environment[pausedEnvironmentName]?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "1", "yes", "true": true
+        default: false
+        }
+    }
 }

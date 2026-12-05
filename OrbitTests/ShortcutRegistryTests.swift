@@ -116,6 +116,7 @@ final class ShortcutRegistryTests: XCTestCase {
     func testCmdSResolvesToToggleSidebar() {
         let binding = ShortcutRegistry.shared.binding(for: .toggleSidebar)
         XCTAssertEqual(binding, KeyBinding.cmd("s"), "toggleSidebar's factory binding drifted from Cmd+S.")
+        XCTAssertEqual(binding?.doublePress, true, "a single press of Cmd+S must stay with the page, so the sidebar waits for the second")
         let event = KeyEventFixtures.keyDownEvent(for: KeyBinding.cmd("s"))
         XCTAssertEqual(ShortcutRegistry.shared.command(matching: event), .toggleSidebar)
     }

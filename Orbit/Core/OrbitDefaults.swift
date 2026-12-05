@@ -1,6 +1,15 @@
 import Foundation
 import OSLog
 
+/// the temporary space: tabs only, gone when the app quits; key names are load-bearing, renaming one resets the preference
+enum TemporarySpaceSettings {
+    static let enabledKey = "OrbitTemporarySpaceEnabled"
+    static let opensAtLaunchKey = "OrbitOpenIntoTemporarySpace"
+
+    static var isEnabled: Bool { OrbitDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+    static var opensAtLaunch: Bool { OrbitDefaults.standard.bool(forKey: opensAtLaunchKey) }
+}
+
 /// Where every Orbit setting is read and written. Only the installed browser gets
 /// `UserDefaults.standard`. A named suite excludes the app's own domain from its search list
 /// in both directions, so a scoped run can neither read nor overwrite the real preferences.

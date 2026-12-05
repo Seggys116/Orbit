@@ -77,8 +77,13 @@ struct OrbitDataRoot: Sendable, Equatable {
     var isProduction: Bool { url == OrbitDataRoot.production.url }
 
     static var applicationSupportBase: URL {
+        #if os(macOS)
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        #else
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        #endif
     }
 
     // MARK: - Owned subdirectories

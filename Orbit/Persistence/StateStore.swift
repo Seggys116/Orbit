@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // On disk: State/state.json (current), State/Backups/state-<ISO8601>.json (rolling), State/.state-<uuid>.tmp (transient write target).
 
@@ -179,6 +180,13 @@ public actor StateStore {
 
     // MARK: - Init
 
+    /// how long temporary tabs outlive a quit, when the app keeps them at all; nil drops them from every write.
+    public nonisolated var temporaryTabRetention: TimeInterval? {
+        get { temporaryTabRetentionLock.withLock { $0 } }
+        set { temporaryTabRetentionLock.withLock { $0 = newValue } }
+    }
+    private nonisolated let temporaryTabRetentionLock = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+
     public init(
         rootDirectory: URL? = nil,
         maxBackups: Int = 10,
@@ -309,11 +317,12 @@ public actor StateStore {
         let backups = backupsDirectory
         let keep = maxBackups
         let onFailure = debouncedSaveFailureHandler
+        let retention = temporaryTabRetention
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .default).async {
                 do {
                     try coordinator.writeIfNotSuperseded(scheduledAt: generation) {
-                        try Self.write(toSave, stateFileURL: fileURL, backupsDirectory: backups, maxBackups: keep)
+                        try Self.write(toSave, stateFileURL: fileURL, backupsDirectory: backups, maxBackups: keep, temporaryTabRetention: retention)
                     }
                 } catch {
                     onFailure?(error)
@@ -335,7 +344,7 @@ public actor StateStore {
     @discardableResult
     public nonisolated func saveNow(_ state: OrbitState) throws -> URL {
         try writeCoordinator.write {
-            try Self.write(state, stateFileURL: stateFileURL, backupsDirectory: backupsDirectory, maxBackups: maxBackups)
+            try Self.write(state, stateFileURL: stateFileURL, backupsDirectory: backupsDirectory, maxBackups: maxBackups, temporaryTabRetention: temporaryTabRetention)
         }
         return stateFileURL
     }
@@ -346,10 +355,12 @@ public actor StateStore {
         _ state: OrbitState,
         stateFileURL: URL,
         backupsDirectory: URL,
-        maxBackups: Int
+        maxBackups: Int,
+        temporaryTabRetention: TimeInterval?
     ) throws {
         // Every write funnels through here so an Incognito Profile/Space never reaches state.json.
-        let persistable = state.strippingEphemeralEntities()
+        let cutoff = temporaryTabRetention.map { Date().addingTimeInterval(-$0) }
+        let persistable = state.strippingEphemeralEntities().strippingTemporaryTabs(keepingAccessedSince: cutoff)
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

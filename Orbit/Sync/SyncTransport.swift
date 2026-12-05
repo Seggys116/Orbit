@@ -16,11 +16,16 @@ public enum SyncEntitlements {
     public static let containerIdentifiersKey = "com.apple.developer.icloud-container-identifiers"
 
     nonisolated public static func entitledContainerIdentifiers() -> [String] {
+        #if os(macOS)
         guard let task = SecTaskCreateFromSelf(nil) else { return [] }
         guard let value = SecTaskCopyValueForEntitlement(task, containerIdentifiersKey as CFString, nil) else {
             return []
         }
         return (value as? [String]) ?? []
+        #else
+        // ios has no SecTask api, so the signed entitlements are read from the executable's own code signature.
+        return (EmbeddedEntitlements.current()[containerIdentifiersKey] as? [String]) ?? []
+        #endif
     }
 
     nonisolated public static func availability(forContainer identifier: String) -> SyncAvailability {
@@ -50,6 +55,8 @@ public protocol SyncTransport: AnyObject {
     func remove(pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange])
 
     func deactivate()
+
+    func isCurrent(_ engine: CKSyncEngine) -> Bool
 
     func fetchChanges() async throws
     func sendChanges() async throws
@@ -107,6 +114,7 @@ public final class CloudKitSyncTransport: SyncTransport {
             delegate: delegate
         )
         configuration.subscriptionID = subscriptionID
+        configuration.automaticallySync = !SyncPreferences.isPausedForThisLaunch
         syncEngine = CKSyncEngine(configuration)
     }
 
@@ -141,6 +149,10 @@ public final class CloudKitSyncTransport: SyncTransport {
 
     public func deactivate() {
         syncEngine = nil
+    }
+
+    public func isCurrent(_ engine: CKSyncEngine) -> Bool {
+        syncEngine === engine
     }
 
     public func fetchChanges() async throws {

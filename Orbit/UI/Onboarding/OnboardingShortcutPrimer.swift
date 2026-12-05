@@ -31,7 +31,7 @@ enum OnboardingKeycaps {
             caps.append(OnboardingKeycap(label: symbol, kind: .modifier(flag.rawValue), spokenName: name))
             modifierSymbolCount += 1
         }
-        let keyLabel = String(binding.displayString.dropFirst(modifierSymbolCount))
+        let keyLabel = binding.keyDisplayName + (binding.doublePress ? " ×2" : "")
         caps.append(OnboardingKeycap(label: keyLabel, kind: .key, spokenName: keyLabel))
         return caps
     }

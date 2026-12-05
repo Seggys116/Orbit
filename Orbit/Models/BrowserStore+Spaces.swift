@@ -20,6 +20,22 @@ public extension BrowserStore {
         return space(tab.spaceID)
     }
 
+    // MARK: - Temporary Space
+
+    /// a space that is only tabs: gone when the app quits, while history keeps what was visited
+    var temporarySpace: Space? { state.spaces.first { $0.isTemporary } }
+
+    @discardableResult
+    func ensureTemporarySpace() -> SpaceID {
+        if let existing = temporarySpace { return existing.id }
+        let id = createSpace(name: "Temporary", icon: "timer", activate: false)
+        mutateSpace(id) {
+            $0.isTemporary = true
+            $0.favorites = []
+        }
+        return id
+    }
+
     // MARK: - Creation
 
     @discardableResult
@@ -175,6 +191,19 @@ public extension BrowserStore {
     // MARK: - Deletion
 
     func deleteSpace(_ id: SpaceID) {
+        guard let target = space(id), !target.isTemporary,
+              state.spaces.filter({ !$0.isTemporary }).count > 1
+        else { return }
+        removeSpace(id)
+    }
+
+    /// switching the temporary space off, which takes its tabs with it; deleting it by hand does nothing
+    func removeTemporarySpace() {
+        guard let id = temporarySpace?.id else { return }
+        removeSpace(id)
+    }
+
+    private func removeSpace(_ id: SpaceID) {
         guard state.spaces.count > 1, let index = state.spaces.firstIndex(where: { $0.id == id }) else { return }
         var newState = state
         newState.spaces.remove(at: index)
@@ -304,7 +333,7 @@ private extension BrowserStore {
         guard let originIndex = newState.spaces.firstIndex(where: { $0.id == originSpaceID }) else { return }
         let profileID = newState.spaces[originIndex].profileID
         let siblingIndices = newState.spaces.indices.filter {
-            newState.spaces[$0].profileID == profileID && newState.spaces[$0].id != originSpaceID
+            newState.spaces[$0].profileID == profileID && newState.spaces[$0].id != originSpaceID && !newState.spaces[$0].isTemporary
         }
         guard !siblingIndices.isEmpty else { return }
 
@@ -338,9 +367,9 @@ private extension BrowserStore {
     }
 
     func adoptSharedFavorites(forSpace id: SpaceID, in newState: inout OrbitState) {
-        guard let index = newState.spaces.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = newState.spaces.firstIndex(where: { $0.id == id }), !newState.spaces[index].isTemporary else { return }
         let profileID = newState.spaces[index].profileID
-        guard let donor = newState.spaces.first(where: { $0.profileID == profileID && $0.id != id }) else { return }
+        guard let donor = newState.spaces.first(where: { $0.profileID == profileID && $0.id != id && !$0.isTemporary }) else { return }
         newState.spaces[index].favorites = BrowserStore.deduplicatedByURL(
             donor.favorites.map { Favorite(url: $0.url, title: $0.title) }
         )

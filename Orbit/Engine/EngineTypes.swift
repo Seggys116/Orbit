@@ -1,4 +1,7 @@
+#if canImport(AppKit)
 import AppKit
+#endif
+import CoreGraphics
 import Foundation
 
 // MARK: - Engine identity
@@ -212,6 +215,7 @@ nonisolated public struct NewContentRequest: Sendable {
     }
 }
 
+#if os(macOS)
 /// One new-window request the engine has already built the content for.
 /// `adopt()` transfers ownership; call exactly once, only once committed to hosting it.
 @MainActor
@@ -234,6 +238,7 @@ public final class PendingWebContents {
 
     public var isAdopted: Bool { make == nil }
 }
+#endif
 
 // MARK: - Errors
 
@@ -497,6 +502,7 @@ nonisolated public struct HTTPCredentialResponse: Sendable, Equatable {
 
 // MARK: - Context menu
 
+#if os(macOS)
 nonisolated public struct ContextMenuContext: Sendable {
     public enum MediaKind: String, Sendable {
         case none, image, video, audio, canvas, file, plugin
@@ -547,6 +553,7 @@ nonisolated public struct ContextMenuContext: Sendable {
         self.location = location
     }
 }
+#endif
 
 // MARK: - Media
 

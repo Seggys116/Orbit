@@ -1,4 +1,8 @@
+#if canImport(AppKit)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 
 // MARK: - Identifiers
@@ -167,6 +171,7 @@ nonisolated public struct ThemeColor: Codable, Hashable, Sendable {
         self.alpha = alpha
     }
 
+    #if canImport(AppKit)
     public init(_ color: NSColor) {
         let rgb = color.usingColorSpace(.sRGB) ?? .white
         self.init(
@@ -180,6 +185,20 @@ nonisolated public struct ThemeColor: Codable, Hashable, Sendable {
     public var nsColor: NSColor {
         NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
     }
+    #else
+    public init(_ color: UIColor) {
+        var r: CGFloat = 1, g: CGFloat = 1, b: CGFloat = 1, a: CGFloat = 1
+        if !color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var white: CGFloat = 1
+            if color.getWhite(&white, alpha: &a) { r = white; g = white; b = white }
+        }
+        self.init(red: Double(r), green: Double(g), blue: Double(b), alpha: Double(a))
+    }
+
+    public var uiColor: UIColor {
+        UIColor(red: red, green: green, blue: blue, alpha: alpha)
+    }
+    #endif
 
     public var luminance: Double {
         0.2126 * red + 0.7152 * green + 0.0722 * blue
@@ -219,7 +238,11 @@ nonisolated public struct ThemeColor: Codable, Hashable, Sendable {
     }
 
     public var hsb: (hue: Double, saturation: Double, brightness: Double) {
+        #if canImport(AppKit)
         let color = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        #else
+        let color = uiColor
+        #endif
         var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         color.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
         return (Double(h), Double(s), Double(b))
@@ -227,7 +250,12 @@ nonisolated public struct ThemeColor: Codable, Hashable, Sendable {
 
     public func withBrightness(_ brightness: Double, saturation: Double? = nil) -> ThemeColor {
         let current = hsb
-        let color = NSColor(
+        #if canImport(AppKit)
+        let platformColor = NSColor.self
+        #else
+        let platformColor = UIColor.self
+        #endif
+        let color = platformColor.init(
             hue: CGFloat(current.hue),
             saturation: CGFloat(min(max(saturation ?? current.saturation, 0), 1)),
             brightness: CGFloat(min(max(brightness, 0), 1)),
@@ -379,6 +407,14 @@ nonisolated public struct Space: Identifiable, Codable, Hashable, Sendable {
         set { ephemeral = newValue }
     }
 
+    // optional so an older state.json still decodes; a temporary space is only tabs, never written to disk, with no favourites or pinned items
+    public var temporary: Bool?
+
+    public var isTemporary: Bool {
+        get { temporary ?? false }
+        set { temporary = newValue ? true : nil }
+    }
+
     public var githubLiveFolder: GitHubLiveFolderConfig?
 
     public init(
@@ -396,6 +432,7 @@ nonisolated public struct Space: Identifiable, Codable, Hashable, Sendable {
         today: [TabID] = [],
         createdAt: Date = Date(),
         isEphemeral: Bool = false,
+        isTemporary: Bool = false,
         legacyArchivePolicy: String? = nil
     ) {
         self.id = id
@@ -412,6 +449,7 @@ nonisolated public struct Space: Identifiable, Codable, Hashable, Sendable {
         self.today = today
         self.createdAt = createdAt
         self.ephemeral = isEphemeral ? true : nil
+        self.temporary = isTemporary ? true : nil
         self.legacyArchivePolicy = legacyArchivePolicy
     }
 
@@ -471,7 +509,7 @@ nonisolated public struct Space: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, icon, iconIsEmoji, iconKind, iconImageID, theme, profileID, order
         case favorites, pinned, today, createdAt
-        case pinnedSectionCollapsed, ephemeral, githubLiveFolder
+        case pinnedSectionCollapsed, ephemeral, temporary, githubLiveFolder
         case legacyArchivePolicy = "archivePolicy"
     }
 }
@@ -507,6 +545,9 @@ nonisolated public enum ArchivePolicy: String, Codable, Sendable, CaseIterable {
 // MARK: - Favourites
 
 nonisolated public struct Favorite: Identifiable, Codable, Hashable, Sendable {
+    // favorites sync between devices, so every platform enforces the same cap.
+    public static let maximumCount = 12
+
     public var id: UUID
     public var url: URL
     public var title: String
@@ -1083,6 +1124,48 @@ nonisolated public struct RoutingRule: Identifiable, Codable, Hashable, Sendable
     }
 }
 
+// MARK: - Devices
+
+nonisolated public struct DevicePresence: Identifiable, Codable, Hashable, Sendable {
+    public enum Platform: String, Codable, Sendable {
+        case mac
+        case iPhone
+        case iPad
+    }
+
+    public var id: UUID
+    public var name: String
+    public var platform: Platform
+    public var model: String
+    public var activeSpaceID: SpaceID?
+    public var activeTabID: TabID?
+    public var activeURL: URL?
+    public var activeTitle: String?
+    public var lastActiveAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        platform: Platform,
+        model: String = "",
+        activeSpaceID: SpaceID? = nil,
+        activeTabID: TabID? = nil,
+        activeURL: URL? = nil,
+        activeTitle: String? = nil,
+        lastActiveAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.model = model
+        self.activeSpaceID = activeSpaceID
+        self.activeTabID = activeTabID
+        self.activeURL = activeURL
+        self.activeTitle = activeTitle
+        self.lastActiveAt = lastActiveAt
+    }
+}
+
 // MARK: - Split view
 
 nonisolated public struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
@@ -1143,10 +1226,11 @@ nonisolated public struct OrbitState: Codable, Sendable {
     public var siteProfiles: [SiteProfile]
     /// Names the user gave a site's built-in profile, keyed by site. A site missing here still calls it `SiteProfile.defaultName`.
     public var siteDefaultProfileNames: [String: String]
+    public var devices: [DevicePresence]
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, profiles, spaces, tabs, splitGroups
-        case boosts, easels, notes, routingRules, activeSpaceID, activeTabBySpace, siteProfiles, siteDefaultProfileNames
+        case boosts, easels, notes, routingRules, activeSpaceID, activeTabBySpace, siteProfiles, siteDefaultProfileNames, devices
     }
 
     public init(from decoder: Decoder) throws {
@@ -1164,6 +1248,7 @@ nonisolated public struct OrbitState: Codable, Sendable {
         activeTabBySpace = try container.decode([SpaceID: TabID].self, forKey: .activeTabBySpace)
         siteProfiles = try container.decodeIfPresent([SiteProfile].self, forKey: .siteProfiles) ?? []
         siteDefaultProfileNames = try container.decodeIfPresent([String: String].self, forKey: .siteDefaultProfileNames) ?? [:]
+        devices = try container.decodeIfPresent([DevicePresence].self, forKey: .devices) ?? []
     }
 
     // siteProfiles is omitted while empty so a document that never used the feature keeps its pre-existing key set.
@@ -1186,6 +1271,9 @@ nonisolated public struct OrbitState: Codable, Sendable {
         if !siteDefaultProfileNames.isEmpty {
             try container.encode(siteDefaultProfileNames, forKey: .siteDefaultProfileNames)
         }
+        if !devices.isEmpty {
+            try container.encode(devices, forKey: .devices)
+        }
     }
 
     public init(
@@ -1201,7 +1289,8 @@ nonisolated public struct OrbitState: Codable, Sendable {
         activeSpaceID: SpaceID? = nil,
         activeTabBySpace: [SpaceID: TabID] = [:],
         siteProfiles: [SiteProfile] = [],
-        siteDefaultProfileNames: [String: String] = [:]
+        siteDefaultProfileNames: [String: String] = [:],
+        devices: [DevicePresence] = []
     ) {
         self.schemaVersion = schemaVersion
         self.profiles = profiles
@@ -1216,6 +1305,7 @@ nonisolated public struct OrbitState: Codable, Sendable {
         self.activeTabBySpace = activeTabBySpace
         self.siteProfiles = siteProfiles
         self.siteDefaultProfileNames = siteDefaultProfileNames
+        self.devices = devices
     }
 }
 
@@ -1273,6 +1363,52 @@ public extension OrbitState {
 
         return stripped
     }
+
+    /// what a temporary space keeps across a quit: the space itself, with none of its tabs; applied at every persistence write.
+    /// with a cutoff, tabs used since then are kept and only older ones go (a retention window set by the app).
+    func strippingTemporaryTabs(keepingAccessedSince cutoff: Date? = nil) -> OrbitState {
+        let temporaryIDs = Set(spaces.filter(\.isTemporary).map(\.id))
+        guard !temporaryIDs.isEmpty else { return self }
+        if let cutoff { return strippingTemporaryTabs(accessedBefore: cutoff, in: temporaryIDs) }
+        let leftOver = tabs.values.filter { temporaryIDs.contains($0.spaceID) }
+        let holdsSomething = !leftOver.isEmpty
+            || spaces.contains { $0.isTemporary && (!$0.today.isEmpty || !$0.pinned.isEmpty) }
+            || temporaryIDs.contains { activeTabBySpace[$0] != nil }
+        guard holdsSomething else { return self }
+
+        var stripped = self
+        var droppedSplitGroupIDs: Set<UUID> = []
+        for tab in leftOver {
+            if let groupID = tab.splitGroupID { droppedSplitGroupIDs.insert(groupID) }
+            stripped.tabs.removeValue(forKey: tab.id)
+        }
+        for groupID in droppedSplitGroupIDs { stripped.splitGroups.removeValue(forKey: groupID) }
+        for index in stripped.spaces.indices where stripped.spaces[index].isTemporary {
+            stripped.spaces[index].today = []
+            stripped.spaces[index].pinned = []
+            stripped.spaces[index].favorites = []
+        }
+        for id in temporaryIDs { stripped.activeTabBySpace.removeValue(forKey: id) }
+        return stripped
+    }
+
+    private func strippingTemporaryTabs(accessedBefore cutoff: Date, in temporaryIDs: Set<SpaceID>) -> OrbitState {
+        let expired = tabs.values.filter { temporaryIDs.contains($0.spaceID) && $0.lastAccessedAt < cutoff }
+        guard !expired.isEmpty else { return self }
+        let expiredIDs = Set(expired.map(\.id))
+        var stripped = self
+        for tab in expired {
+            stripped.tabs.removeValue(forKey: tab.id)
+            if let groupID = tab.splitGroupID { stripped.splitGroups.removeValue(forKey: groupID) }
+        }
+        for index in stripped.spaces.indices where stripped.spaces[index].isTemporary {
+            stripped.spaces[index].today.removeAll { expiredIDs.contains($0) }
+        }
+        for id in temporaryIDs where stripped.activeTabBySpace[id].map(expiredIDs.contains) == true {
+            stripped.activeTabBySpace[id] = stripped.spaces.first { $0.id == id }?.today.last
+        }
+        return stripped
+    }
 }
 
 // MARK: - Sidebar membership repair
@@ -1280,7 +1416,7 @@ public extension OrbitState {
 public extension OrbitState {
 
     /// The content pane renders `activeTabBySpace` while the sidebar renders `Space.today`, so a tab that falls out of `today` alone becomes a page with no row. Returns nil when nothing needed repairing.
-    func repairingSidebarMembership() -> OrbitState? {
+    func repairingSidebarMembership(placedElsewhere: Set<TabID> = []) -> OrbitState? {
         var repaired = self
         var changed = false
 
@@ -1293,6 +1429,7 @@ public extension OrbitState {
             let spaceID = repaired.spaces[index].id
             var contained = Set(repaired.spaces[index].today)
                 .union(repaired.spaces[index].pinned.flatMap(\.allTabIDs))
+                .union(placedElsewhere)
 
             let orphans = (todayTabsBySpace[spaceID] ?? [])
                 .filter { !contained.contains($0.id) }
@@ -1306,6 +1443,7 @@ public extension OrbitState {
             guard let activeID = repaired.activeTabBySpace[spaceID],
                   let active = repaired.tabs[activeID],
                   active.spaceID == spaceID,
+                  active.section != .pinned,
                   !contained.contains(activeID)
             else { continue }
             repaired.tabs[activeID]?.section = .today

@@ -512,4 +512,33 @@ final class WebKitPictureInPictureLiveTests: LiveEnvironmentTestCase {
             "the engine did not survive tearing Picture-in-Picture down through a navigation"
         )
     }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testTheStateTheReturnButtonLeavesIsReportedAsClosedAndTheLeftoverWindowIsClosed
+
+    /// Pressing the floating window's Return button (checked by hand against the real window) takes the video back inline but leaves `document.pictureInPictureElement` set. Orbit kept reporting a floating window that held nothing, so it never brought the tab back and the window stayed up. A scripted exit cleans itself up and cannot make this state, so the page here reports it directly.
+    func testTheStateTheReturnButtonLeavesIsReportedAsClosedAndTheLeftoverWindowIsClosed() throws {
+        let outcome = try WebKitLiveEngineHost.runLive(timeout: 90) { () -> (exits: Int, reportedActive: Bool, stillPlaying: Bool) in
+            try await self.withPlayingVideoPage { contents, _ in
+                _ = try await contents.evaluateJavaScript("""
+                (function () {
+                  var v = document.getElementById('v');
+                  var leftover = v;
+                  window.__exits = 0;
+                  Object.defineProperty(document, 'pictureInPictureElement', { configurable: true, get: function () { return leftover; } });
+                  Object.defineProperty(v, 'webkitPresentationMode', { configurable: true, get: function () { return 'inline'; } });
+                  document.exitPictureInPicture = function () { window.__exits++; leftover = null; return Promise.resolve(); };
+                  v.dispatchEvent(new Event('webkitpresentationmodechanged'));
+                  return true;
+                })()
+                """)
+                try await Task.sleep(for: .milliseconds(1500))
+                let exits = try await contents.evaluateJavaScript("window.__exits") as? Int ?? -1
+                let playing = try await contents.evaluateJavaScript("!document.getElementById('v').paused") as? Bool ?? false
+                return (exits, contents.mediaState.isPictureInPictureActive, playing)
+            }
+        }
+        XCTAssertEqual(outcome.exits, 1, "the window left behind by the Return button was never closed")
+        XCTAssertFalse(outcome.reportedActive, "Orbit still reports a floating window after the video went back inline")
+        XCTAssertTrue(outcome.stillPlaying, "returning must not pause the video")
+    }
 }

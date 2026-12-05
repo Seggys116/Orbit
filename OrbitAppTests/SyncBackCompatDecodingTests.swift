@@ -182,6 +182,33 @@ final class SyncBackCompatDecodingTests: XCTestCase {
         )
     }
 
+    // MARK: - 4. A document written before devices existed still loads
+
+    func testADocumentWithoutDevicesDecodesWithAnEmptyList() throws {
+        let store = StateStore(rootDirectory: scratch, maxBackups: 1)
+        _ = try store.saveNow(makeDocument().document)
+
+        let raw = try Self.readJSONObject(at: store.stateFileURL)
+        XCTAssertNil(raw["devices"], "An empty device list must not widen the persisted key set.")
+
+        let reloaded = try store.load()
+        XCTAssertEqual(reloaded.devices, [], "A state.json with no devices key no longer decodes to an empty list.")
+    }
+
+    func testDevicesSurviveASaveAndReload() throws {
+        let store = StateStore(rootDirectory: scratch, maxBackups: 1)
+        var document = makeDocument().document
+        let device = DevicePresence(
+            name: "Zak's iPad", platform: .iPad, model: "iPad16,3",
+            activeURL: URL(string: "https://swift.org"), activeTitle: "Swift.org",
+            lastActiveAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        document.devices = [device]
+        _ = try store.saveNow(document)
+
+        XCTAssertEqual(try store.load().devices, [device])
+    }
+
     // MARK: - JSON helpers
 
     private static func readJSONObject(at url: URL) throws -> [String: Any] {

@@ -1,0 +1,286 @@
+import SwiftUI
+import UIKit
+
+// on the iphone duo the system moves bars and the status bar to a vertical rail; this is the edge it chose, if any.
+enum BarRailEdge: Equatable {
+    case none
+    case leading
+    case trailing
+}
+
+// what the window tells us about its shape: the vertical bar edge and the camera or island cut-outs, in window points.
+struct ScreenGeometry: Equatable {
+    var railEdge: BarRailEdge = .none
+    var occlusions: [CGRect] = []
+    // false where the os cannot report cut-outs (before ios 27.1); callers then assume the island sits mid-edge in landscape.
+    var reportsOcclusions = false
+    var windowSize: CGSize = .zero
+    var safeInsets = UIEdgeInsets.zero
+    // the status bar's frame in window points, when the os reports one.
+    var statusBar: CGRect?
+
+    // room for the time and indicators beside a bare camera hole.
+    static let statusClusterAllowance: CGFloat = 72
+    // a reported region at least this wide (or tall, in a vertical bar) already holds the time and indicators.
+    static let statusClusterExtent: CGFloat = 80
+
+    // a cut-out together with the status bar's time and indicators gathered beside it, in window points.
+    func statusCluster(around hole: CGRect) -> CGRect {
+        if let statusBar, statusBar.intersects(hole.insetBy(dx: -16, dy: -16)),
+           statusBar.width < windowSize.width / 2, statusBar.height < windowSize.height / 2 {
+            return hole.union(statusBar)
+        }
+        if railEdge != .none {
+            if max(hole.width, hole.height) >= Self.statusClusterExtent { return hole }
+            return CGRect(x: hole.minX, y: hole.minY, width: hole.width, height: hole.height + Self.statusClusterAllowance)
+        }
+        // only a camera in the status bar's row has the time beside it.
+        if hole.width >= Self.statusClusterExtent || hole.minY >= safeInsets.top { return hole }
+        if hole.midX > windowSize.width / 2 {
+            return CGRect(x: hole.minX - Self.statusClusterAllowance, y: hole.minY, width: hole.width + Self.statusClusterAllowance, height: hole.height)
+        }
+        return CGRect(x: hole.minX, y: hole.minY, width: hole.width + Self.statusClusterAllowance, height: hole.height)
+    }
+
+    var statusClusters: [CGRect] { occlusions.map(statusCluster(around:)) }
+
+    // an iphone's island in landscape, in window points: as the os reports it where it can, else where every island
+    // iphone puts it, centred on the height a few points in from that edge.
+    func landscapeIsland(onLeading: Bool, fallbackHeight: CGFloat) -> CGRect {
+        if let reported = occlusions.first(where: { $0.height > $0.width }) { return reported }
+        let size = CGSize(width: 37, height: 126)
+        let height = windowSize.height > 0 ? windowSize.height : fallbackHeight
+        let x = onLeading ? 11 : max(windowSize.width - 11 - size.width, 0)
+        return CGRect(x: x, y: (height - size.height) / 2, width: size.width, height: size.height)
+    }
+
+    // the clusters that overlap `frame` (window points), in that frame's own coordinates: what a page shown there must
+    // flow around.
+    func cameraExclusions(in frame: CGRect) -> [CGRect] {
+        guard frame.width > 0, frame.height > 0 else { return [] }
+        return statusClusters.compactMap { cluster in
+            let overlap = cluster.intersection(frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return nil }
+            return overlap.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        }
+    }
+
+    // whether a page may run into the side column on the window's right (or left) edge: it has one, the os reports
+    // what sits in it, and every cut-out there keeps to its top or bottom third, where the page flows around it.
+    func pageMayFill(rightColumn: Bool, inset: CGFloat) -> Bool {
+        guard reportsOcclusions, inset > 0, windowSize.width > 0, windowSize.height > 0 else { return false }
+        let column = rightColumn
+            ? CGRect(x: windowSize.width - inset, y: 0, width: inset, height: windowSize.height)
+            : CGRect(x: 0, y: 0, width: inset, height: windowSize.height)
+        let third = windowSize.height / 3
+        return statusClusters
+            .filter { $0.intersects(column) }
+            .allSatisfy { $0.maxY <= third || $0.minY >= windowSize.height - third }
+    }
+
+    func pageMayFill(trailingOf direction: LayoutDirection) -> Bool {
+        direction == .rightToLeft ? pageMayFill(rightColumn: false, inset: safeInsets.left) : pageMayFill(rightColumn: true, inset: safeInsets.right)
+    }
+
+    func pageMayFill(leadingOf direction: LayoutDirection) -> Bool {
+        direction == .rightToLeft ? pageMayFill(rightColumn: true, inset: safeInsets.right) : pageMayFill(rightColumn: false, inset: safeInsets.left)
+    }
+
+    // keeps only what lies inside this window. the trait reports the system's preferred edge for every window, adjacent
+    // or not, so a window against one side of the screen only, as in split view, takes its bar on that outer side,
+    // and a window touching neither side has none.
+    func confined(toScreenFrame frame: CGRect, screenBounds: CGRect, isRightToLeft: Bool) -> ScreenGeometry {
+        var geometry = self
+        let bounds = CGRect(origin: .zero, size: windowSize)
+        func clip(_ rect: CGRect) -> CGRect? {
+            let inside = rect.intersection(bounds)
+            return inside.isNull || inside.width <= 0 || inside.height <= 0 ? nil : inside
+        }
+        geometry.occlusions = occlusions.compactMap(clip)
+        geometry.statusBar = statusBar.flatMap(clip)
+        let touchesLeft = frame.minX <= screenBounds.minX + 1
+        let touchesRight = frame.maxX >= screenBounds.maxX - 1
+        guard railEdge != .none, !(touchesLeft && touchesRight) else { return geometry }
+        if touchesLeft {
+            geometry.railEdge = isRightToLeft ? .trailing : .leading
+        } else if touchesRight {
+            geometry.railEdge = isRightToLeft ? .leading : .trailing
+        } else {
+            geometry.railEdge = .none
+        }
+        return geometry
+    }
+
+    // what a window at `frame` (points in this full-screen geometry) would see: its safe area is the part of the
+    // screen's that reaches into it, and cut-outs and the status bar move into its own coordinates.
+    func cropped(to frame: CGRect, isRightToLeft: Bool) -> ScreenGeometry {
+        let screen = CGRect(origin: .zero, size: windowSize)
+        let frame = frame.intersection(screen)
+        guard !frame.isNull, frame.width > 0, frame.height > 0 else { return ScreenGeometry(reportsOcclusions: reportsOcclusions) }
+        var geometry = self
+        geometry.windowSize = frame.size
+        geometry.safeInsets = UIEdgeInsets(
+            top: max(0, safeInsets.top - frame.minY),
+            left: max(0, safeInsets.left - frame.minX),
+            bottom: max(0, safeInsets.bottom - (screen.maxY - frame.maxY)),
+            right: max(0, safeInsets.right - (screen.maxX - frame.maxX))
+        )
+        geometry.occlusions = occlusions.map { $0.offsetBy(dx: -frame.minX, dy: -frame.minY) }
+        geometry.statusBar = statusBar?.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        return geometry.confined(toScreenFrame: frame, screenBounds: screen, isRightToLeft: isRightToLeft)
+    }
+}
+
+private struct ScreenGeometryKey: EnvironmentKey {
+    static let defaultValue = ScreenGeometry()
+}
+
+extension EnvironmentValues {
+    var screenGeometry: ScreenGeometry {
+        get { self[ScreenGeometryKey.self] }
+        set { self[ScreenGeometryKey.self] = newValue }
+    }
+
+    var barRailEdge: BarRailEdge { screenGeometry.railEdge }
+}
+
+extension View {
+    // reads the window's vertical bar edge, cut-outs and fold posture and publishes them to the subtree.
+    func readsScreenGeometry() -> some View { modifier(ScreenGeometryReader()) }
+}
+
+private struct ScreenGeometryReader: ViewModifier {
+    @State private var geometry = ScreenGeometry()
+    @State private var posture = DuoPosture()
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.screenGeometry, geometry)
+            .environment(\.duoPosture, posture)
+            .background(ScreenGeometryProbe { newGeometry, newPosture in
+                if geometry != newGeometry { geometry = newGeometry }
+                if posture != newPosture { posture = newPosture }
+            })
+    }
+}
+
+private struct ScreenGeometryProbe: UIViewRepresentable {
+    var onChange: (ScreenGeometry, DuoPosture) -> Void
+
+    func makeUIView(context: Context) -> ScreenGeometryProbeView {
+        let view = ScreenGeometryProbeView()
+        view.isUserInteractionEnabled = false
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ uiView: ScreenGeometryProbeView, context: Context) {
+        uiView.onChange = onChange
+        uiView.report()
+    }
+}
+
+final class ScreenGeometryProbeView: UIView {
+    var onChange: ((ScreenGeometry, DuoPosture) -> Void)?
+    private let hingeObserver = DuoHingeObserver()
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        hingeObserver.install(on: self) { [weak self] in self?.report() }
+        report()
+    }
+
+    // folding, rotating and resizing all lay the window out again, so this catches every change.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        report()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        report()
+    }
+
+    func report() {
+        var geometry = ScreenGeometry()
+        var posture = hingeObserver.posture(in: window)
+        if let window {
+            let isRightToLeft = window.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            // a demo window frame: the window sits in part of the screen, and sees the screen as a real window there would.
+            if let screenWindow = DemoScreenWindow.reference(for: window) {
+                geometry = Self.measure(screenWindow).cropped(to: window.frame, isRightToLeft: isRightToLeft)
+                posture = hingeObserver.posture(in: screenWindow).cropped(to: window.frame)
+            } else {
+                geometry = Self.measure(window)
+            }
+        }
+        let callback = onChange
+        DispatchQueue.main.async { callback?(geometry, posture) }
+    }
+
+    static func measure(_ window: UIWindow) -> ScreenGeometry {
+        var geometry = ScreenGeometry()
+        geometry.windowSize = window.bounds.size
+        geometry.safeInsets = window.safeAreaInsets
+        if #available(iOS 27.1, *) {
+            switch window.traitCollection.verticalBarEdge {
+            case .leading: geometry.railEdge = .leading
+            case .trailing: geometry.railEdge = .trailing
+            default: geometry.railEdge = .none
+            }
+            geometry.reportsOcclusions = true
+            geometry.occlusions = window.reservedRegions(kind: .occlusion)
+                .filter(\.isActive)
+                .map(\.frame)
+        }
+        guard let scene = window.windowScene else { return geometry }
+        if let bar = scene.statusBarManager?.statusBarFrame, !bar.isEmpty {
+            geometry.statusBar = window.convert(bar, from: scene.effectiveGeometry.coordinateSpace)
+        }
+        let screen = scene.screen
+        let frame = window.convert(window.bounds, to: screen.coordinateSpace)
+        return geometry.confined(
+            toScreenFrame: frame,
+            screenBounds: screen.bounds,
+            isRightToLeft: window.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        )
+    }
+}
+
+// cut-outs beside a list (the island next to a docked sidebar), in window points. rows that pass beside one step
+// in around it while the rest of the list uses the full width.
+private struct CutoutClearanceKey: EnvironmentKey {
+    static let defaultValue: [CGRect] = []
+}
+
+extension EnvironmentValues {
+    var cutoutClearance: [CGRect] {
+        get { self[CutoutClearanceKey.self] }
+        set { self[CutoutClearanceKey.self] = newValue }
+    }
+}
+
+extension View {
+    func stepsAroundCutouts() -> some View { modifier(StepsAroundCutouts()) }
+}
+
+private struct StepsAroundCutouts: ViewModifier {
+    @Environment(\.cutoutClearance) private var cutouts
+    @State private var frame: CGRect = .zero
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.leading, inset)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .animation(.snappy(duration: 0.2), value: inset)
+    }
+
+    // the outer frame does not move with the padding, so the inset never feeds back into itself.
+    private var inset: CGFloat {
+        guard frame.width > 0 else { return 0 }
+        return cutouts
+            .filter { $0.maxY + 4 > frame.minY && $0.minY - 4 < frame.maxY && $0.maxX > frame.minX }
+            .map { $0.maxX + 8 - frame.minX }
+            .max() ?? 0
+    }
+}

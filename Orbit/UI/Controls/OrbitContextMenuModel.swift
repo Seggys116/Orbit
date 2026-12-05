@@ -84,3 +84,18 @@ extension [OrbitContextMenuEntry] {
         flattenedItems.first { $0.title == title }
     }
 }
+
+extension Array where Element == OrbitContextMenuEntry {
+    /// drops the items with these titles, then any divider left leading, trailing or doubled by it
+    func removingItems(titled titles: Set<String>) -> [OrbitContextMenuEntry] {
+        guard !titles.isEmpty else { return self }
+        var kept: [OrbitContextMenuEntry] = []
+        for entry in self {
+            if case .item(let item) = entry, titles.contains(item.title) { continue }
+            if case .divider = entry, kept.isEmpty || kept.last.map({ if case .divider = $0 { true } else { false } }) == true { continue }
+            kept.append(entry)
+        }
+        while let last = kept.last, case .divider = last { kept.removeLast() }
+        return kept
+    }
+}

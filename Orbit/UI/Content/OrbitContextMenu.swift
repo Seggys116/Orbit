@@ -51,7 +51,7 @@ extension AppEnvironment {
         if let linkURL = context.linkURL {
             entries.append(.item(OrbitContextMenuItem(title: "Open Link in New Tab", systemImage: "arrow.up.forward.square") { [weak self] in
                 guard let self, let tabID = self.tabID(for: contents), let tab = self.state.tabs[tabID] else { return }
-                self.openTab(url: linkURL, in: tab.spaceID, section: .today, activate: false)
+                self.openTab(url: linkURL, in: tab.spaceID, section: .today, activate: false, openedFrom: tabID)
             }))
             if let tabID = tabID(for: contents), LinkDropLogic.splitAllowed(paneCountInGroup: splitGroup(for: tabID)?.tabIDs.count) {
                 entries.append(.item(OrbitContextMenuItem(title: "Open Link in Split View", systemImage: "rectangle.split.2x1") { [weak self] in
@@ -79,7 +79,7 @@ extension AppEnvironment {
         if context.mediaKind == .image, let sourceURL = context.sourceURL {
             entries.append(.item(OrbitContextMenuItem(title: "Open Image in New Tab", systemImage: "photo") { [weak self] in
                 guard let self, let tabID = self.tabID(for: contents), let tab = self.state.tabs[tabID] else { return }
-                self.openTab(url: sourceURL, in: tab.spaceID, section: .today, activate: false)
+                self.openTab(url: sourceURL, in: tab.spaceID, section: .today, activate: false, openedFrom: tabID)
             }))
             entries.append(.divider())
             entries.append(.item(OrbitContextMenuItem(title: "Save Image to Downloads", systemImage: "square.and.arrow.down") { [weak contents] in
@@ -105,7 +105,7 @@ extension AppEnvironment {
             if let sourceURL = context.sourceURL, OrbitContextMenuActions.isDownloadable(sourceURL) {
                 entries.append(.item(OrbitContextMenuItem(title: "Open \(noun) in New Tab", systemImage: context.mediaKind == .video ? "play.rectangle" : "waveform") { [weak self] in
                     guard let self, let tabID = self.tabID(for: contents), let tab = self.state.tabs[tabID] else { return }
-                    self.openTab(url: sourceURL, in: tab.spaceID, section: .today, activate: false)
+                    self.openTab(url: sourceURL, in: tab.spaceID, section: .today, activate: false, openedFrom: tabID)
                 }))
                 entries.append(.item(OrbitContextMenuItem(title: "Save \(noun) to Downloads", systemImage: "square.and.arrow.down") { [weak contents] in
                     contents?.downloadResource(sourceURL)
