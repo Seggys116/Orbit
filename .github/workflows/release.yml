@@ -24,11 +24,13 @@ jobs:
   release:
     name: Build, notarise and publish
     needs: [verify]
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     environment: release
     env:
       NSUnbufferedIO: "YES"
+      # the macos 27 sdk: reader's on-device image description needs foundationmodels' vision api.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

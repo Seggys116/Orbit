@@ -27,12 +27,14 @@ jobs:
   live:
     name: Live engine suites
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'live-engine')
-    runs-on: macos-26
+    runs-on: xcode-27
     # The full live set takes about 25 minutes on a developer Mac; a hosted runner is slower and the build comes first. Scripts/live-engine-tests
     # also applies a 600s per-test timeout, so a hung test fails by name well inside this.
     timeout-minutes: 120
     env:
       NSUnbufferedIO: "YES"
+      # the macos 27 sdk: reader's on-device image description needs foundationmodels' vision api.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
