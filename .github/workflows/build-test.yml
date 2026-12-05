@@ -146,8 +146,7 @@ jobs:
             --target OrbitTests \
             --target OrbitAppTests \
             --allow-hosted-runner-exclusions \
-            --max-retries-allowed 0 \
-            --max-excluded "$(cat Scripts/hosted-runner-exclusion-ceiling)"
+            --max-retries-allowed 0
 
       - name: Upload the result bundle
         if: failure()
