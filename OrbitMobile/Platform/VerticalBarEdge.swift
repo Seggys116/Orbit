@@ -56,9 +56,21 @@ struct ScreenGeometry: Equatable {
         }
     }
 
-    // the resting island of every island iphone, as springboard draws it (portrait 125.33 by 36.67), lying along the
-    // short edge in landscape.
-    static let restingIsland = CGSize(width: 36.67, height: 125.33)
+    // the resting island as springboard draws it, lying along the short edge in landscape: 125.33 by 36.67 up to the
+    // iphone 17 family, 94.67 by 36.67 from the iphone 18 family (model iPhone19,x) on.
+    static let restingIsland = CGSize(width: 36.67, height: islandLength(model: deviceModel))
+
+    static func islandLength(model: String) -> CGFloat {
+        guard model.hasPrefix("iPhone"), let major = Int(model.dropFirst(6).prefix { $0.isNumber }) else { return 125.33 }
+        return major >= 19 ? 94.67 : 125.33
+    }
+
+    static let deviceModel: String = {
+        if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] { return simulated }
+        var system = utsname()
+        uname(&system)
+        return withUnsafeBytes(of: system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }()
     // how far the island sits from the screen's edge, as springboard draws it: 14 pt on the pro and pro max models,
     // 20 on the air (912 pt long). the safe area is no guide, as it moves between os releases.
     static func islandOuterGap(longSide: CGFloat) -> CGFloat {
