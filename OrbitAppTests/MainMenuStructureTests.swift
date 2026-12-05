@@ -376,7 +376,7 @@ final class MainMenuStructureTests: XCTestCase {
                 r("Spelling and Grammar"), r("Substitutions"), r("Transformations"), r("Speech"), r("Format"),
             ],
             "View": [
-                r("Appearance"), r("Show/Hide Sidebar", "s", c), r("<toolbar visibility>", "d", cs),
+                r("Appearance"), r("Show/Hide Sidebar"), r("<toolbar visibility>", "d", cs),
                 r("Expand Pinned Section"), r("Collapse Pinned Section"),
                 r("Stop", ".", c), r("Reload", "r", c), r("Hard Refresh", "r", cs),
                 r("Clear Cookies and Refresh"), r("Clear Cache for This Site and Refresh"),

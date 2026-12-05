@@ -9,6 +9,7 @@ import XCTest
 @MainActor
 // Excluded on GitHub-hosted runners: hosts a real window, which needs the app open.
 final class HoverPanelClickThroughTests: XCTestCase {
+    private lazy var env: AppEnvironment = AppEnvironment.demo
 
     private final class EngineStandInView: NSView {
         var mouseDowns = 0
@@ -132,7 +133,6 @@ final class HoverPanelClickThroughTests: XCTestCase {
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_noPointOfTheRevealedPanelReachesThePageBehindIt
     func test_noPointOfTheRevealedPanelReachesThePageBehindIt() throws {
         let engine = EngineStandInView()
-        let env = AppEnvironment.demo
         let tabID = try XCTUnwrap(env.activeTabID)
         env._test_attachWebContents(StandInWebContents(session: MockEngineSession(), standIn: engine), for: tabID)
 
@@ -168,7 +168,6 @@ final class HoverPanelClickThroughTests: XCTestCase {
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_aTabRowScrolledOutOfViewNeverAnswersForAClickOnTheBottomBar
     func test_aTabRowScrolledOutOfViewNeverAnswersForAClickOnTheBottomBar() throws {
         let engine = EngineStandInView()
-        let env = AppEnvironment.demo
         let profileID = env.createDefaultProfileIfNeeded()
         let tabID = try XCTUnwrap(env.activeTabID)
         let homeID = try XCTUnwrap(env.activeSpace?.id)
