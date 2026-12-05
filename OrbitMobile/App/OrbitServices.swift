@@ -18,6 +18,10 @@ final class OrbitServices {
     let launch: MobileLaunchOptions
     let toasts = MobileToastCenter.shared
     let webViews = WindowWebViewOwnership()
+    let boostStore: BoostStore
+    let contentBlocking: MobileContentBlocking
+    let noteStore: NoteStore
+    let easelStore: EaselStore
 
     // the window last brought forward; page dialogs show there and the page registry reports through it.
     private(set) var frontWindowID: UUID?
@@ -26,6 +30,7 @@ final class OrbitServices {
     @ObservationIgnored private var hasAppliedDemoScene = false
     @ObservationIgnored private var dialogHostByDialog: (dialog: UUID, window: UUID)?
     @ObservationIgnored var pendingTypedVisit: (url: URL, spaceID: SpaceID, profileID: ProfileID)?
+    @ObservationIgnored private var libraryBridge: LibraryStateBridge?
 
     init(launch: MobileLaunchOptions) {
         self.launch = launch
@@ -45,17 +50,34 @@ final class OrbitServices {
             store = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
             history = try? HistoryStore(databaseURL: root.url.appendingPathComponent("History/History.sqlite"))
             sync = nil
-            pages = WebTabRegistry(persistentWebsiteData: false)
+            // filter lists are not user data, but the demo keeps its settings and downloads to itself like the rest.
+            contentBlocking = MobileContentBlocking(directory: root.contentBlocking)
+            pages = WebTabRegistry(persistentWebsiteData: false, contentBlocking: contentBlocking)
+            boostStore = BoostStore(fileURL: root.boostsFile)
+            noteStore = NoteStore(directory: root.notes)
+            easelStore = EaselStore(directory: root.easels)
         } else {
             snapshotFolder = URL.cachesDirectory.appendingPathComponent("TabSnapshots")
             StateStore.shared.temporaryTabRetention = TemporaryTabRetention.current.interval
             store = BrowserStore()
             history = try? HistoryStore()
             sync = CloudSyncEngine(store: nil)
-            pages = WebTabRegistry(persistentWebsiteData: true)
+            contentBlocking = MobileContentBlocking()
+            pages = WebTabRegistry(persistentWebsiteData: true, contentBlocking: contentBlocking)
+            boostStore = BoostStore()
+            noteStore = NoteStore()
+            easelStore = EaselStore()
         }
+        let bridge = LibraryStateBridge(
+            store: store, boosts: boostStore, notes: noteStore, easels: easelStore, deletionSource: sync
+        )
+        bridge.start()
+        libraryBridge = bridge
+        MobileBoostRuntime.shared.configure(store: boostStore)
+        contentBlocking.start()
         TabSnapshots.shared.configure(directory: snapshotFolder, liveTabs: Set(store.state.tabs.keys))
         if let sync {
+            sync.easelImages = easelStore
             sync.attach(store: store)
             if OrbitRuntimeScope.current.isProduction { sync.start() }
         }
@@ -194,6 +216,13 @@ final class OrbitServices {
             try store.saveNow()
         } catch {
             Self.logger.error("background save failed: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
+            try boostStore.saveNow()
+            try noteStore.saveNow()
+            try easelStore.saveNow()
+        } catch {
+            Self.logger.error("background library save failed: \(error.localizedDescription, privacy: .public)")
         }
         sync?.flushPendingCacheWrites()
     }

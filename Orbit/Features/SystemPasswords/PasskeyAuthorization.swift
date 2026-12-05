@@ -22,11 +22,22 @@ enum PasskeyAuthorization {
     nonisolated static let entitlement = "com.apple.developer.web-browser.public-key-credential"
     static let probeHandlerName = "orbitPasskeyProbe"
 
+    nonisolated static let defaultBrowserEntitlement = "com.apple.developer.web-browser"
+
     nonisolated static let hasBrowserEntitlement: Bool = {
+        #if os(macOS)
         guard let task = SecTaskCreateFromSelf(nil) else { return false }
         let value = SecTaskCopyValueForEntitlement(task, entitlement as CFString, nil)
         return (value as? Bool) == true
+        #else
+        return grantsBrowserCredentials(EmbeddedEntitlements.current())
+        #endif
     }()
+
+    /// on ios apple names the default browser entitlement as what opens webauthn in wkwebview to every site, so either key counts there.
+    nonisolated static func grantsBrowserCredentials(_ entitlements: [String: Any]) -> Bool {
+        [entitlement, defaultBrowserEntitlement].contains { (entitlements[$0] as? Bool) == true }
+    }
 
     private static var didRequestThisLaunch = false
 

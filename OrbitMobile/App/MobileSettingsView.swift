@@ -8,9 +8,10 @@ struct MobileSettingsView: View {
     @Environment(MobileBrowser.self) private var browser
     @Environment(\.dismiss) private var dismiss
     @Environment(\.screenGeometry) private var screen
+    @State private var path = NavigationPath()
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 SettingsManagementLinks()
                 if let sync = browser.sync {
@@ -25,6 +26,14 @@ struct MobileSettingsView: View {
                         Label("Fit Pages to This Screen", systemImage: "rectangle.portrait.arrowtriangle.2.inward")
                     }
                     NavigationLink {
+                        ReadingSettingsView()
+                    } label: {
+                        Label("Reading", systemImage: "book")
+                    }
+                    NavigationLink(value: SettingsRoute.voices) {
+                        Label("Voices", systemImage: "waveform")
+                    }
+                    NavigationLink {
                         SearchSettingsPage()
                     } label: {
                         Label("Search", systemImage: "magnifyingglass")
@@ -33,6 +42,16 @@ struct MobileSettingsView: View {
                         PrivacySettingsPage()
                     } label: {
                         Label("Privacy", systemImage: "hand.raised")
+                    }
+                    NavigationLink {
+                        AdBlockerSettingsView()
+                    } label: {
+                        Label("Ad Blocker", systemImage: "shield.lefthalf.filled")
+                    }
+                    NavigationLink {
+                        PasswordsSettingsView()
+                    } label: {
+                        Label("Passwords", systemImage: "key")
                     }
                 }
                 if screen.railEdge != .none {
@@ -44,6 +63,16 @@ struct MobileSettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .voices: VoicesSettingsView()
+                }
+            }
+            .onChange(of: browser.settingsRoute, initial: true) { _, route in
+                guard let route else { return }
+                browser.settingsRoute = nil
+                path.append(route)
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

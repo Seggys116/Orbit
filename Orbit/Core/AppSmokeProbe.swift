@@ -46,6 +46,11 @@ enum AppSmokeProbe {
         case closeOpenedTabs
         case status
         case interact
+        #if DEBUG
+        case perform
+        case capture
+        case key
+        #endif
         case quit
     }
 
@@ -648,9 +653,58 @@ enum AppSmokeProbe {
         case .closeOpenedTabs: return benchCloseOpenedTabs(host: host)
         case .status: return benchStatus(host: host)
         case .interact: return benchInteract(request, host: host, sequence: sequence, directory: directory)
+        #if DEBUG
+        case .perform: return benchPerform(request, host: host)
+        case .capture: return benchCapture(request, directory: directory)
+        case .key: return benchKey(request)
+        #endif
         case .quit: return ["ok": true, "quit": true]
         }
     }
+
+    #if DEBUG
+    private static func benchPerform(_ request: [String: Any], host: AppEnvironment) -> [String: Any] {
+        guard let raw = request["id"] as? String, let id = ShortcutCommandID(rawValue: raw) else {
+            return ["ok": false, "error": "perform needs a known \"id\" (a ShortcutCommandID raw value)"]
+        }
+        return ["ok": true, "handled": host.perform(id)]
+    }
+
+    // the window as it is drawn now, written beside the bench files under the given name.
+    private static func benchCapture(_ request: [String: Any], directory: URL) -> [String: Any] {
+        guard let name = request["name"] as? String, !name.isEmpty, !name.contains("/") else {
+            return ["ok": false, "error": "capture needs a plain file \"name\""]
+        }
+        guard let window = AppInteractionProbe.browserWindow() else {
+            return ["ok": false, "error": "no browser window to capture"]
+        }
+        guard let image = WindowPixelCapture.image(of: window) else {
+            return ["ok": false, "error": "the window could not be captured"]
+        }
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        return ["ok": WindowPixelCapture.write(image, to: url), "path": url.path]
+    }
+
+    // posts a return or escape key into this app's own event queue for its key window, never as system input.
+    private static func benchKey(_ request: [String: Any]) -> [String: Any] {
+        let keys: [String: (code: UInt16, characters: String)] = ["return": (36, "\r"), "escape": (53, "\u{1b}")]
+        guard let name = request["name"] as? String, let key = keys[name] else {
+            return ["ok": false, "error": "key needs a \"name\": return or escape"]
+        }
+        guard let window = NSApp.keyWindow ?? AppInteractionProbe.browserWindow() else {
+            return ["ok": false, "error": "no window to send the key to"]
+        }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            guard let event = NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: key.characters,
+                charactersIgnoringModifiers: key.characters, isARepeat: false, keyCode: key.code
+            ) else { return ["ok": false, "error": "could not make the key event"] }
+            NSApp.postEvent(event, atStart: false)
+        }
+        return ["ok": true, "window": window.title]
+    }
+    #endif
 
     private static func benchInteract(_ request: [String: Any], host: AppEnvironment, sequence: Int, directory: URL) -> [String: Any] {
         guard let window = AppInteractionProbe.browserWindow() else {

@@ -23,7 +23,7 @@ enum CommandBarMode: Equatable {
         }
     }
 
-    /// True when the bar was opened by clicking a tab's own address: the user is rewriting that tab's URL, so what they typed is the answer to Enter. Every other row (an open tab, a favourite, an action) is a suggestion they must arrow or click to, never the default.
+    /// True when the bar was opened by clicking a tab's own address: the user is rewriting that tab's URL, so the row for what they typed leads the list unconditionally.
     var editsCurrentPage: Bool {
         if case .editURL = self { return true }
         return false
@@ -35,8 +35,6 @@ nonisolated enum CommandResultKind {
     case typedURL(URL)
     case searchSuggestion(String)
     case openTab(TabID)
-    // A tab in a Space the user is not in — the only row kind allowed to move them.
-    case tabInOtherSpace(TabID, spaceID: SpaceID)
     case pinnedTab(TabID)
     case favorite(Favorite)
     case history(HistoryEntry)
@@ -50,7 +48,6 @@ nonisolated extension CommandResultKind {
         case navigate(URL)
         case searchGoogle(String)
         case switchToTab(TabID)
-        case switchToSpaceAndTab(spaceID: SpaceID, tabID: TabID)
         case activateFavoriteResult(Favorite)
         case runAction(id: String)
     }
@@ -63,8 +60,6 @@ nonisolated extension CommandResultKind {
             return .searchGoogle(text)
         case .openTab(let tabID), .pinnedTab(let tabID):
             return .switchToTab(tabID)
-        case .tabInOtherSpace(let tabID, let spaceID):
-            return .switchToSpaceAndTab(spaceID: spaceID, tabID: tabID)
         case .favorite(let favorite):
             return .activateFavoriteResult(favorite)
         case .history(let entry):
@@ -338,11 +333,11 @@ nonisolated enum CommandBarEngine {
         var query: FuzzyMatcher.PreparedQuery
         var typedURL: URL?
         var excludedTabID: TabID?
+        /// The Space the bar acts on. Only its tabs are offered: a tab in any other Space is never a suggestion.
         var currentSpaceID: SpaceID?
         /// A copy-on-write handle on the environment's tab table: O(1) to take, filtered by the scoring pass.
         var tabs: [TabID: Tab]
-        var spaceNames: [SpaceID: String]
-        /// Every Space's favourites, active Space first; de-duplicated by the scoring pass.
+        /// The current Space's favourites only.
         var favorites: [FavoriteSource]
         /// History in blend order: `historyIndexed` (the store's FTS hits for this query) then `historyCached` (the recency cache).
         var historyIndexed: [PreparedHistoryEntry]
@@ -350,7 +345,7 @@ nonisolated enum CommandBarEngine {
         var now: Date
     }
 
-    /// The tab, favourite and history rows, ranked and capped, with the cross-Space clamp applied.
+    /// The tab, favourite and history rows, ranked and capped.
     // @unchecked: CommandResult can carry a CommandAction closure, but no row built here ever does (actions are added by `assemble` on the main actor).
     nonisolated struct ScoredSources: @unchecked Sendable {
         var rows: [CommandResult]
@@ -412,26 +407,17 @@ nonisolated enum CommandBarEngine {
             return mode.targetTabID
         }()
 
-        let activeSpaceID = env.activeSpace?.id
-        let spaces = env.spaces
-        var spaceNames: [SpaceID: String] = [:]
-        for space in spaces where spaceNames[space.id] == nil { spaceNames[space.id] = space.name }
-
-        // The active Space's favourites lead, so the mirror of a favourite that lives in every Space is kept from the Space the user is in.
-        var favorites: [FavoriteSource] = []
-        for space in spaces.sorted(by: { lhs, _ in lhs.id == activeSpaceID }) {
-            for favorite in space.favorites {
-                favorites.append(FavoriteSource(favorite: favorite, liveFaviconURL: liveFaviconURL(for: favorite, env: env)))
-            }
+        let activeSpace = env.activeSpace
+        let favorites = (activeSpace?.favorites ?? []).map {
+            FavoriteSource(favorite: $0, liveFaviconURL: liveFaviconURL(for: $0, env: env))
         }
 
         let request = SourceRequest(
             query: FuzzyMatcher.PreparedQuery(trimmed),
             typedURL: typedURL,
             excludedTabID: excludedTabID,
-            currentSpaceID: activeSpaceID,
+            currentSpaceID: activeSpace?.id,
             tabs: env.state.tabs,
-            spaceNames: spaceNames,
             favorites: favorites,
             historyIndexed: historyIndexed,
             historyCached: historyCached,
@@ -443,31 +429,24 @@ nonisolated enum CommandBarEngine {
     /// Scores open tabs, favourites and history. Pure over `request`, so it can run on any thread; `cancellable` makes it stop early when the surrounding task is cancelled.
     static func scoreSources(_ request: SourceRequest, cancellable: Bool = false) -> ScoredSources {
         let query = request.query
-        let loweredQuery = query.phrase
         var items: [CommandResult] = []
         var claimedDestinations = Set<String>()
-        var crossSpaceTabIDs = Set<String>()
 
-        for tab in request.tabs.values where tab.section != .archived && tab.id != request.excludedTabID {
+        for tab in request.tabs.values where tab.spaceID == request.currentSpaceID && tab.section != .archived && tab.id != request.excludedTabID {
             if cancellable && Task.isCancelled { return ScoredSources(rows: [], wasCancelled: true) }
             let title = tab.displayTitle
             let fields = preparedFields(title: title, url: tab.url).search
             guard let score = FuzzyMatcher.matchQuery(query, in: fields, strictness: .substring) else { continue }
-            let isElsewhere = request.currentSpaceID != nil && tab.spaceID != request.currentSpaceID
-            // Another Space's tab must not claim its address, or the history row for a page visited before is dropped in favour of a Space switch.
-            if !isElsewhere { claimedDestinations.insert(dedupeKey(for: tab.url)) }
+            claimedDestinations.insert(dedupeKey(for: tab.url))
             let host = tab.url.host() ?? tab.url.absoluteString
-            let spaceName = isElsewhere ? request.spaceNames[tab.spaceID] : nil
-            let namesSpaceExactly = spaceName.map { $0.lowercased() == loweredQuery } ?? false
-            if isElsewhere && !namesSpaceExactly { crossSpaceTabIDs.insert("tab-\(tab.id)") }
             items.append(CommandResult(
                 id: "tab-\(tab.id)",
-                kind: isElsewhere ? .tabInOtherSpace(tab.id, spaceID: tab.spaceID) : .openTab(tab.id),
+                kind: .openTab(tab.id),
                 title: title,
-                subtitle: spaceName.map { "\($0) · \(host)" } ?? host,
+                subtitle: host,
                 symbolName: "square.on.square",
-                // +30 lets an open tab outrank suggestions and actions; history and favourites still lead it (see the clamp below), and another Space's tab earns the boost only when the query is exactly that Space's name.
-                score: !isElsewhere || namesSpaceExactly ? score + 30 : score,
+                // +30 lets an open tab outrank suggestions and actions; history and favourites still lead it (see the clamp below).
+                score: score + 30,
                 faviconURL: tab.faviconURL ?? faviconGuessURL(for: tab.url),
                 faviconHost: host
             ))
@@ -523,10 +502,9 @@ nonisolated enum CommandBarEngine {
         let keptHistory = rankedHistory.filter { !siteRoots.absorbedIDs.contains($0.entry.entry.id) }.prefix(max(historyRowBudget - siteRoots.rows.count, 0))
         items.append(contentsOf: keptHistory.map { historyRow($0.entry, score: $0.score) })
 
-        // An address the user has been to (a site root, a visited page or a favourite) always leads a tab row: typing a site means going to it, and a tab that merely matches is the second answer. A tab in another Space sits below every such row, so Enter can never move the user between Spaces while a page they have visited is on offer. Only a query that is exactly a Space's name lets that Space's tab lead.
+        // An address the user has been to (a site root, a visited page or a favourite) always leads a tab row: typing a site means going to it, and a tab that merely matches is the second answer.
         var bestHistoryScore: Double?
         var bestFavoriteScore: Double?
-        var lowestAddressScore: Double?
         for item in items {
             switch item.kind {
             case .history:
@@ -536,16 +514,12 @@ nonisolated enum CommandBarEngine {
             default:
                 continue
             }
-            lowestAddressScore = min(lowestAddressScore ?? item.score, item.score)
         }
-        let sameSpaceCeiling = [bestHistoryScore, bestFavoriteScore].compactMap { $0 }.min()
-        if let sameSpaceCeiling, let lowestAddressScore {
+        if let tabCeiling = [bestHistoryScore, bestFavoriteScore].compactMap({ $0 }).min() {
             for index in items.indices {
                 switch items[index].kind {
                 case .openTab, .pinnedTab:
-                    items[index].score = min(items[index].score, sameSpaceCeiling - 0.001)
-                case .tabInOtherSpace where crossSpaceTabIDs.contains(items[index].id):
-                    items[index].score = min(items[index].score, lowestAddressScore - 0.001)
+                    items[index].score = min(items[index].score, tabCeiling - 0.001)
                 default:
                     break
                 }
@@ -661,7 +635,7 @@ nonisolated enum CommandBarEngine {
 
     private static func isOpenTabRow(_ result: CommandResult) -> Bool {
         switch result.kind {
-        case .openTab, .pinnedTab, .tabInOtherSpace: return true
+        case .openTab, .pinnedTab: return true
         default: return false
         }
     }
@@ -678,7 +652,7 @@ nonisolated enum CommandBarEngine {
         case .history(let entry): host = entry.url.host()
         case .favorite(let favorite): host = favorite.url.host()
         // A tab row carries its host as the faviconHost it was built with.
-        case .openTab, .pinnedTab, .tabInOtherSpace: host = result.faviconHost
+        case .openTab, .pinnedTab: host = result.faviconHost
         default: return nil
         }
         guard let host else { return nil }
@@ -741,6 +715,42 @@ nonisolated enum CommandBarEngine {
         return labels.count > 1 && labels.first.map(String.init) == loweredQuery
     }
 
+    // MARK: Return
+
+    nonisolated enum ReturnAction {
+        /// Runs a row the user chose with the arrow keys or the pointer.
+        case activate(CommandResult, instant: Bool)
+        /// Goes to the typed text: an address when it is one, otherwise a search.
+        case submitTypedText
+    }
+
+    /// What Return does. Ranking never decides it: unless the user chose a row, Return submits exactly what they typed, so an open tab, a favourite or a history row that merely matches is never opened in its place.
+    static func returnAction(results: [CommandResult], chosenRowID: String?, query: String, instant: Bool) -> ReturnAction {
+        if let chosenRowID, let row = results.first(where: { $0.id == chosenRowID }) {
+            return .activate(row, instant: instant)
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // shift-return's instant open belongs to the typed text's own row, so it still runs
+        if instant, let verbatim = results.first(where: { isVerbatimRow($0, query: trimmed) }), verbatim.instantOpenURL != nil {
+            return .activate(verbatim, instant: true)
+        }
+        return .submitTypedText
+    }
+
+    /// The row Return acts on when the user has chosen none: the one standing for the typed text, wherever ranking put it.
+    static func defaultRowIndex(in results: [CommandResult], query: String) -> Int {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return results.firstIndex { isVerbatimRow($0, query: trimmed) } ?? 0
+    }
+
+    /// Where submitted text goes outside Site Search: the address when the text is one, otherwise a search with the configured engine.
+    @MainActor
+    static func typedTextDestination(_ text: String, searchEngine: SearchEngine) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return detectTypedURL(trimmed) ?? searchEngine.searchURL(for: trimmed)
+    }
+
     // MARK: The verbatim row
 
     private static func isVerbatimRow(_ result: CommandResult, query: String) -> Bool {
@@ -764,8 +774,6 @@ nonisolated enum CommandBarEngine {
         if let askIndex = remaining.firstIndex(where: { if case .chatGPTAsk = $0.kind { return true }; return false }) {
             block.append(remaining.remove(at: askIndex))
         }
-        // A cross-Space row must never hold the default selection, or Enter on typed text would move the user Spaces.
-        let leadsWithCrossSpaceRow = remaining.first.map { if case .tabInOtherSpace = $0.kind { return true } else { return false } } ?? false
         // A page that matched only because the text appears somewhere in its address ("x" in github.com/x/a) is not what the user named, so Enter on typed text must not open it.
         let leadsWithPathOnlyMatch = remaining.first.map { first in
             if case .history(let entry) = first.kind { return !namesTheEntry(entry, query: query) }
@@ -776,7 +784,7 @@ nonisolated enum CommandBarEngine {
             guard case .typedURL = results[verbatimIndex].kind, let typedURL else { return false }
             return !remaining.contains { continuesTypedHost(typedURL, by: $0) }
         }()
-        remaining.insert(contentsOf: block, at: atTop || typedAddressLeads || leadsWithCrossSpaceRow || leadsWithPathOnlyMatch ? 0 : min(verbatimIndex, 1))
+        remaining.insert(contentsOf: block, at: atTop || typedAddressLeads || leadsWithPathOnlyMatch ? 0 : min(verbatimIndex, 1))
         return remaining
     }
 
@@ -794,7 +802,7 @@ nonisolated enum CommandBarEngine {
         switch result.kind {
         case .history(let entry): otherKey = hostKey(entry.url)
         case .favorite(let favorite): otherKey = hostKey(favorite.url)
-        case .openTab, .pinnedTab, .tabInOtherSpace: otherKey = result.faviconHost.map { $0.lowercased().hasPrefix("www.") ? String($0.lowercased().dropFirst(4)) : $0.lowercased() }
+        case .openTab, .pinnedTab: otherKey = result.faviconHost.map { $0.lowercased().hasPrefix("www.") ? String($0.lowercased().dropFirst(4)) : $0.lowercased() }
         default: otherKey = nil
         }
         guard let otherKey else { return false }

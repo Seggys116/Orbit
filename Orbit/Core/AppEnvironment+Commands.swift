@@ -211,7 +211,15 @@ extension AppEnvironment {
                 return false
             }
         case .readerMode:
-            if let activeTabID { Task { await enterReaderMode(activeTabID) } }
+            guard let tabID = readerTargetTabID else { return false }
+            ReaderCoordinator.shared.toggle(tabID: tabID, env: self)
+        case .readAloud:
+            guard let tabID = readerTargetTabID else { return false }
+            ReaderCoordinator.shared.toggleReadAloud(tabID: tabID, env: self)
+        case .toggleSiteDarkMode:
+            guard let tabID = readerTargetTabID, let url = tab(tabID)?.url,
+                  SiteDarkModeStore.hostKey(for: url) != nil, webContents[tabID] != nil else { return false }
+            DarkModeRevealCenter.shared.toggle(tabID: tabID, env: self, origin: .center)
 
         case .addSplit: addSplitToActiveTab()
         case .closeSplit:
@@ -581,42 +589,8 @@ extension AppEnvironment {
 
     // MARK: - Reader mode
 
-    private func enterReaderMode(_ tabID: TabID) async {
-        guard let contents = webContents[tabID] else { return }
-        let extractionScript = """
-        (function() {
-          function textDensity(el) {
-            const text = el.innerText || '';
-            const tagCount = el.getElementsByTagName('*').length || 1;
-            return text.length / tagCount;
-          }
-          const candidates = Array.from(document.querySelectorAll('article, main, [role=main], body *'));
-          let best = document.body, bestScore = 0;
-          for (const el of candidates) {
-            if (!el || !el.innerText || el.innerText.length < 200) continue;
-            const score = textDensity(el);
-            if (score > bestScore) { bestScore = score; best = el; }
-          }
-          const title = document.title || '';
-          return JSON.stringify({ title: title, html: best ? best.innerHTML : '' });
-        })();
-        """
-        guard let raw = try? await contents.evaluateJavaScript(extractionScript) as? String,
-              let data = raw.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
-        let title = parsed["title"] ?? ""
-        let bodyHTML = parsed["html"] ?? "<p>Reader mode couldn't find readable content on this page.</p>"
-        let styledHTML = """
-        <html><head><meta charset="utf-8">
-        <style>
-          body { font: 19px/1.6 -apple-system, 'SF Pro Text', sans-serif; max-width: 680px; margin: 64px auto; padding: 0 24px; color: #1c1c1e; }
-          img { max-width: 100%; height: auto; border-radius: 8px; }
-          h1 { font-size: 30px; margin-bottom: 24px; }
-          a { color: #3b6ff2; }
-          @media (prefers-color-scheme: dark) { body { color: #f2f2f7; background: #1c1c1e; } a { color: #7aa2ff; } }
-        </style></head>
-        <body><h1>\(title)</h1>\(bodyHTML)</body></html>
-        """
-        contents.loadHTML(styledHTML, baseURL: activeTab?.url)
+    // A Little Orbit tab is never any Space's activeTabID, so it is named first.
+    var readerTargetTabID: TabID? {
+        LittleOrbitWindowController.frontmostController?.tabID ?? activeTabID
     }
 }

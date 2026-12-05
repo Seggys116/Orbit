@@ -112,6 +112,8 @@ enum ShortcutCommandID: String, CaseIterable, Codable, Sendable {
     // Raw value stays "extensionsPopover": the remap store persists it as a JSON key, and renaming drops saved bindings.
     case siteControls = "extensionsPopover"
     case readerMode
+    case readAloud
+    case toggleSiteDarkMode
     case mediaLibrary
     case easelsAndNotesLibrary
     case boostsLibrary
@@ -598,7 +600,9 @@ final class ShortcutRegistry {
             .init(id: .archivedTabs, title: "Show Archived Tabs", category: .library, defaultBinding: nil),
             .init(id: .history, title: "History", category: .library, defaultBinding: .cmd("y")),
             .init(id: .siteControls, title: "Site Controls", category: .library, defaultBinding: .cmd("e")),
-            .init(id: .readerMode, title: "Reader Mode", category: .library, defaultBinding: nil),
+            .init(id: .readerMode, title: "Show/Hide Reader", category: .findAndTools, defaultBinding: .cmdOption("r")),
+            .init(id: .readAloud, title: "Read Aloud", category: .findAndTools, defaultBinding: nil),
+            .init(id: .toggleSiteDarkMode, title: "Toggle Dark Mode for This Site", category: .findAndTools, defaultBinding: nil),
             .init(id: .mediaLibrary, title: "Media", category: .library, defaultBinding: nil),
             .init(id: .easelsAndNotesLibrary, title: "Easels & Notes", category: .library, defaultBinding: nil),
             .init(id: .boostsLibrary, title: "Boosts", category: .library, defaultBinding: nil),

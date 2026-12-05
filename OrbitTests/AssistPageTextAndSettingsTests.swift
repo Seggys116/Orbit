@@ -119,6 +119,8 @@ final class AssistSettingsDefaultsTests: XCTestCase {
         XCTAssertFalse(AssistSettings.isFiveSecondPreviewsEnabled)
         XCTAssertFalse(AssistSettings.isChatGPTCommandBarEnabled)
         XCTAssertFalse(AssistSettings.isInstantLinksEnabled)
+        XCTAssertFalse(AssistSettings.isDarkModeRefinementEnabled)
+        XCTAssertFalse(AssistSettings.isReaderEnabled)
     }
 
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_theProviderDefaultsToAnthropicOutOfTheBox
@@ -146,7 +148,11 @@ final class AssistSettingsDefaultsTests: XCTestCase {
         AssistSettings.isFiveSecondPreviewsEnabled = true
         AssistSettings.isChatGPTCommandBarEnabled = true
         AssistSettings.isInstantLinksEnabled = true
+        AssistSettings.isDarkModeRefinementEnabled = true
+        AssistSettings.isReaderEnabled = true
 
+        XCTAssertFalse(AssistSettings.isDarkModeRefinementEnabled)
+        XCTAssertFalse(AssistSettings.isReaderEnabled)
         XCTAssertFalse(AssistSettings.isAskOnPageEnabled)
         XCTAssertFalse(AssistSettings.isTidyTabsEnabled)
         XCTAssertFalse(AssistSettings.isTidyTabTitlesEnabled)

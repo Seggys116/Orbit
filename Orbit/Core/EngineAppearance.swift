@@ -28,9 +28,8 @@ enum EngineAppearance {
     /// to track whether anything changed.
     static func apply() {
         AppEnvironment.applyContentAppearanceEverywhere()
-        let scheme = AppearanceSettings.shared.engineColorScheme
         for contents in WebKitLiveContents.all {
-            contents.setPreferredColorScheme(scheme)
+            contents.setPreferredColorScheme(AppEnvironment.contentColorScheme(for: contents))
         }
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         for window in NSApp.windows where window.title.hasPrefix("Web Inspector") {
@@ -46,8 +45,14 @@ enum EngineAppearance {
         observation = app.observe(\.effectiveAppearance, options: [.new]) { _, _ in
             MainActor.assumeIsolated { apply() }
         }
+        siteDarkModeObserver = NotificationCenter.default.addObserver(
+            forName: SiteDarkModeStore.didChangeNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { apply() }
+        }
         apply()
     }
 
     private static var observation: NSKeyValueObservation?
+    private static var siteDarkModeObserver: (any NSObjectProtocol)?
 }

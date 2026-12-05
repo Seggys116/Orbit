@@ -18,6 +18,8 @@ struct AssistSettingsPane: View {
     @State private var fiveSecondPreviews = AssistSettings.storedFlag(AssistSettings.fiveSecondPreviewsEnabledKey)
     @State private var chatGPTCommandBar = AssistSettings.storedFlag(AssistSettings.chatGPTCommandBarEnabledKey)
     @State private var instantLinks = AssistSettings.storedFlag(AssistSettings.instantLinksEnabledKey)
+    @State private var darkModeRefinement = AssistSettings.storedFlag(AssistSettings.darkModeRefinementEnabledKey)
+    @State private var reader = AssistSettings.storedFlag(AssistSettings.readerEnabledKey)
 
     @State private var connectionResult: String?
     @State private var isTesting = false
@@ -220,6 +222,28 @@ struct AssistSettingsPane: View {
                 }
 
                 OrbitSettingsRow(
+                    title: "Dark Mode refinement",
+                    description: "Without Apple Intelligence, your provider corrects logos and brand colours once per Dark Mode site."
+                ) {
+                    OrbitToggle(accessibilityLabel: "Dark Mode refinement", isOn: $darkModeRefinement, accentColor: SettingsPalette.accent)
+                }
+                .onChange(of: darkModeRefinement) { _, newValue in
+                    AssistSettings.isDarkModeRefinementEnabled = newValue
+                    syncProviderFlag()
+                }
+
+                OrbitSettingsRow(
+                    title: "Reader summaries",
+                    description: "Without Apple Intelligence, your provider builds Reader summaries and spots filler."
+                ) {
+                    OrbitToggle(accessibilityLabel: "Reader summaries", isOn: $reader, accentColor: SettingsPalette.accent)
+                }
+                .onChange(of: reader) { _, newValue in
+                    AssistSettings.isReaderEnabled = newValue
+                    syncProviderFlag()
+                }
+
+                OrbitSettingsRow(
                     title: "ChatGPT in the Command Bar",
                     description: "Press ⌥⌘G to ask ChatGPT. Needs no provider."
                 ) {
@@ -231,6 +255,19 @@ struct AssistSettingsPane: View {
             }
             .disabled(!assistEnabled)
             .opacity(assistEnabled ? 1 : Self.disabledOpacity)
+
+            OrbitSettingsSection(title: "Voices") {
+                OrbitSettingsActionRow {
+                    Text("Choose how Read Aloud sounds: Kokoro on this Mac, OpenAI or system voices.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    OrbitButton(title: "Manage Voices…", kind: .secondary, isCompact: true) {
+                        SettingsWindowController.show(pane: .voices)
+                    }
+                }
+            }
 
             OrbitSettingsSection(title: "What Leaves This Machine") {
                 Text(privacyCopy)
@@ -257,6 +294,8 @@ struct AssistSettingsPane: View {
         fiveSecondPreviews = AssistSettings.storedFlag(AssistSettings.fiveSecondPreviewsEnabledKey)
         chatGPTCommandBar = AssistSettings.storedFlag(AssistSettings.chatGPTCommandBarEnabledKey)
         instantLinks = AssistSettings.storedFlag(AssistSettings.instantLinksEnabledKey)
+        darkModeRefinement = AssistSettings.storedFlag(AssistSettings.darkModeRefinementEnabledKey)
+        reader = AssistSettings.storedFlag(AssistSettings.readerEnabledKey)
     }
 
     private var resolvedEndpointDescription: String {
@@ -272,6 +311,10 @@ struct AssistSettingsPane: View {
         fiveSecondPreviews = true
         chatGPTCommandBar = true
         instantLinks = true
+        darkModeRefinement = true
+        reader = true
+        AssistSettings.isDarkModeRefinementEnabled = true
+        AssistSettings.isReaderEnabled = true
         AssistSettings.isAskOnPageEnabled = true
         AssistSettings.isTidyTabsEnabled = true
         AssistSettings.isTidyTabTitlesEnabled = true
@@ -300,7 +343,9 @@ struct AssistSettingsPane: View {
                 tidyTabTitles: assistEnabled && tidyTabTitles,
                 tidyDownloads: assistEnabled && tidyDownloads,
                 chatGPTCommandBar: assistEnabled && chatGPTCommandBar,
-                instantLinks: assistEnabled && instantLinks
+                instantLinks: assistEnabled && instantLinks,
+                darkModeRefinement: assistEnabled && darkModeRefinement,
+                reader: assistEnabled && reader
             ),
             providerHost: AssistSettings.providerConfig.destinationDescription,
             pageCharacterBudget: PageTextExtractor.characterBudget

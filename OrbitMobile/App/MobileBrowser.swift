@@ -69,6 +69,8 @@ final class MobileBrowser {
         }
     }
     var isSettingsPresented = false
+    // a screen the settings open straight onto, set along with isSettingsPresented and cleared once shown.
+    var settingsRoute: SettingsRoute?
     var overviewSpaceID: SpaceID?
 
     // gesture progress. gestures and the journey harness write these like a finger; the commit and cancel functions
@@ -192,6 +194,17 @@ final class MobileBrowser {
         toasts.show(wantsDesktop ? "Desktop Website" : "Mobile Website", symbol: wantsDesktop ? "desktopcomputer" : "iphone")
     }
 
+    // opens the reader once the page has loaded and has enough text to extract; a page still building itself is tried again.
+    func openReaderWhenReady(_ tabID: TabID) async {
+        for _ in 0..<40 {
+            if let live = pages.existing(tabID), !live.state.isLoading, live.state.hasDrawnFirstFrame,
+               await live.reader.open(quiet: true, windowID: id) {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(1500))
+        }
+    }
+
     func pageState(for tabID: TabID?) -> WebPageState? {
         tabID.flatMap { pages.state(for: $0) }
     }
@@ -207,7 +220,17 @@ final class MobileBrowser {
         let fromOverview = presentation == .tabOverview
         captureActiveSnapshot()
         noteColdStart(tabID)
-        withAnimation(fromOverview ? MobileMotion.zoom : MobileMotion.standard) {
+        // a card from another space of the overview switches space in the same update, so nothing animates toward
+        // that space's own active tab first.
+        let spaceID = store.tab(tabID)?.spaceID
+        let switchesSpace = fromOverview && spaceID != nil && spaceID != activeSpace?.id
+        var transaction = Transaction(animation: fromOverview ? MobileMotion.zoom : MobileMotion.standard)
+        transaction.growsPageFromCard = fromOverview
+        withTransaction(transaction) {
+            if switchesSpace, let spaceID {
+                showSpace(spaceID)
+                overviewSpaceID = spaceID
+            }
             selectInWindow(tabID)
             presentation = .page
             isSidebarPresented = false

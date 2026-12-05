@@ -5,10 +5,17 @@ final class CommandMenuItem: NSMenuItem, NSMenuItemValidation {
 
     let command: ShortcutCommandID
     private let isAvailable: () -> Bool
+    private let dynamicTitle: (() -> String)?
 
-    init(title: String, command: ShortcutCommandID, isAvailable: @escaping () -> Bool = { true }) {
+    init(
+        title: String,
+        command: ShortcutCommandID,
+        isAvailable: @escaping () -> Bool = { true },
+        dynamicTitle: (() -> String)? = nil
+    ) {
         self.command = command
         self.isAvailable = isAvailable
+        self.dynamicTitle = dynamicTitle
         super.init(title: title, action: #selector(invoke), keyEquivalent: "")
         self.target = self
         applyBinding()
@@ -24,6 +31,7 @@ final class CommandMenuItem: NSMenuItem, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         applyBinding()
+        if let wanted = dynamicTitle?(), title != wanted { title = wanted }
         return isAvailable()
     }
 

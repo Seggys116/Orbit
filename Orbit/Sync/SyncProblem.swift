@@ -11,6 +11,7 @@ nonisolated public struct SyncProblem: Equatable, Sendable {
         case zoneMissing
         case unreadableRemoteData(count: Int)
         case batchTooLarge
+        case recordTooLarge(recordType: String)
         case permissionDenied
         case conflict
         case rateLimited(retryAfter: TimeInterval?)
@@ -37,7 +38,7 @@ nonisolated public struct SyncProblem: Equatable, Sendable {
 
     public var isPermanent: Bool {
         switch kind {
-        case .schemaNotDeployed, .permissionDenied, .unknown: return true
+        case .schemaNotDeployed, .permissionDenied, .recordTooLarge, .unknown: return true
         default: return false
         }
     }
@@ -87,6 +88,23 @@ nonisolated public struct SyncProblem: Equatable, Sendable {
             message: "\(items) Orbit has stored in iCloud (\(kinds)) can't be read, so iCloud's copy needs to be reset.",
             recoveryHint: "Wiping Orbit's iCloud data deletes only what Orbit stores in your iCloud account and uploads what is on this Mac in its place. Nothing else in iCloud is touched, and nothing on this Mac is deleted."
         )
+    }
+
+    nonisolated public static func recordTooLarge(recordType: String) -> SyncProblem {
+        SyncProblem(
+            kind: .recordTooLarge(recordType: recordType),
+            message: "One \(itemName(forRecordType: recordType)) is too large for iCloud, so it stays on this device and isn't synced.",
+            recoveryHint: "Everything else keeps syncing. Make the item smaller, for example by removing large drawings or text, and it goes up with its next change."
+        )
+    }
+
+    private nonisolated static func itemName(forRecordType recordType: String) -> String {
+        switch recordType {
+        case SyncRecordType.easel: return "Easel"
+        case SyncRecordType.note: return "Note"
+        case SyncRecordType.boost: return "Boost"
+        default: return "item (\(recordType))"
+        }
     }
 
     nonisolated public static func rereadingICloud() -> SyncProblem {
@@ -204,6 +222,7 @@ nonisolated public struct SyncProblem: Equatable, Sendable {
         case .zoneMissing: return 4
         case .unreadableRemoteData: return 4
         case .batchTooLarge: return 5
+        case .recordTooLarge: return 5
         case .unknown: return 6
         case .conflict: return 7
         case .network: return 8

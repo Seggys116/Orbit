@@ -5,6 +5,8 @@ nonisolated struct PageFitCSS: Equatable, Sendable {
     var ruleCount: Int
     // also lay the page out at the device width by giving it the viewport tag it lacks.
     var reflows = false
+    // the viewport tag is there to reflow a desktop page's text, not only to scale the page to the view.
+    var reflowsText = false
 
     static let empty = PageFitCSS(text: "", ruleCount: 0)
 
@@ -14,6 +16,7 @@ nonisolated struct PageFitCSS: Equatable, Sendable {
         text += other.text
         ruleCount += other.ruleCount
         reflows = reflows || other.reflows
+        reflowsText = reflowsText || other.reflowsText
     }
 }
 
@@ -33,11 +36,14 @@ nonisolated enum PageFitFixer {
         if result.wantsReflow {
             // a page built for 980 px keeps fixed widths, wide images and nowrap tables that only reflow with help.
             out.reflows = true
+            out.reflowsText = true
             out.text += "img,video,iframe,embed,object{max-width:100% !important;height:auto !important}"
                 + "table,td,th,div,center{max-width:100% !important;box-sizing:border-box !important}"
                 + "table[width],td[width],th[width]{width:auto !important}"
                 + "body{overflow-wrap:break-word !important;margin-left:12px !important;margin-right:12px !important}"
             out.ruleCount += 4
+        } else if result.wantsDeviceWidth {
+            out.reflows = true
         }
         if result.overflowsHorizontally {
             out.text += "html,body{overflow-x:hidden !important}"

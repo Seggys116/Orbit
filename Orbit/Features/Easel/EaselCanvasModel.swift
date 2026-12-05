@@ -1,4 +1,7 @@
+#if os(macOS)
 import AppKit
+#endif
+import CoreGraphics
 import Foundation
 import OSLog
 
@@ -27,6 +30,9 @@ final class EaselCanvasModel {
     var title: String
 
     private(set) var isOrphanedFromStore: Bool
+
+    // the items the store held when this model last read or wrote them; anything else there since came from sync
+    @ObservationIgnored private var storedItems: [EaselItem]
 
     var viewportOrigin: CGPoint {
         didSet {
@@ -69,6 +75,7 @@ final class EaselCanvasModel {
         let loaded = store.easel(easelID)
         let easel = loaded ?? Easel(id: easelID)
         self.items = easel.items
+        self.storedItems = easel.items
         self.title = easel.title
         self.viewportOrigin = easel.viewportOrigin
         self.viewportZoom = easel.viewportZoom
@@ -307,25 +314,87 @@ final class EaselCanvasModel {
         commitTitle()
     }
 
+    // MARK: - Changes from another device
+
+    // takes what sync wrote to the store, unless a drag or a title edit here is still part-way through. items are
+    // merged one at a time, so an item changed here and not yet written keeps its change.
+    func adoptStoreChanges() {
+        guard dragBaseline == nil, let stored = store.easel(easelID) else { return }
+        takeStoredItems(stored.items)
+        if titleDebounceTask == nil, stored.title != title {
+            title = stored.title
+        }
+    }
+
+    // the history is rebased onto the change too, so an undo afterwards takes back only what was done here
+    private func takeStoredItems(_ stored: [EaselItem]) {
+        guard stored != storedItems else { return }
+        let base = storedItems
+        let merged = Self.mergedItems(base: base, local: items, remote: stored)
+        undoStack = undoStack.map { Self.mergedItems(base: base, local: $0, remote: stored) }
+        redoStack = redoStack.map { Self.mergedItems(base: base, local: $0, remote: stored) }
+        if let baseline = dragBaseline { dragBaseline = Self.mergedItems(base: base, local: baseline, remote: stored) }
+        storedItems = stored
+        guard merged != items else { return }
+        items = merged
+        let live = Set(items.map(\.id))
+        selection = selection.filter { live.contains($0) }
+    }
+
+    // per item, against what both started from: a side that left an item alone takes the other's change, an item
+    // changed on both keeps this device's, and an edit on one side outlasts a delete on the other.
+    nonisolated static func mergedItems(base: [EaselItem], local: [EaselItem], remote: [EaselItem]) -> [EaselItem] {
+        let baseByID = Dictionary(base.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let localIDs = Set(local.map(\.id))
+        let remoteByID = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var result: [EaselItem] = []
+        var placed = Set<UUID>()
+        for item in local where placed.insert(item.id).inserted {
+            guard let original = baseByID[item.id] else {
+                result.append(item)
+                continue
+            }
+            if let theirs = remoteByID[item.id] {
+                result.append(item == original ? theirs : item)
+            } else if item != original {
+                result.append(item)
+            }
+        }
+        for item in remote where placed.insert(item.id).inserted {
+            guard let original = baseByID[item.id] else {
+                result.append(item)
+                continue
+            }
+            if !localIDs.contains(item.id), item != original {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
     // MARK: - Persistence
 
+    // what sync wrote since this model last looked is merged in first, so a write here never puts back stale items
     private func persist() {
+        if let stored = store.easel(easelID) { takeStoredItems(stored.items) }
+        let written = items
         store.updateEasel(easelID) { easel in
-            easel.items = self.items
+            easel.items = written
             easel.viewportOrigin = self.viewportOrigin
             easel.viewportZoom = self.viewportZoom
         }
+        storedItems = written
         reportIfWriteWasDropped(context: "persist")
     }
 
     func persistViewport() {
         viewportDebounceTask?.cancel()
         viewportDebounceTask = nil
-        store.updateEasel(easelID) { easel in
+        // where the canvas was scrolled is not worth keeping an easel sync deleted, so a dropped write here is expected
+        store.updateEasel(easelID, restoringIfRemoved: false) { easel in
             easel.viewportOrigin = self.viewportOrigin
             easel.viewportZoom = self.viewportZoom
         }
-        reportIfWriteWasDropped(context: "persistViewport")
     }
 
     private func scheduleViewportPersist() {
@@ -338,7 +407,10 @@ final class EaselCanvasModel {
     }
 
     private func reportIfWriteWasDropped(context: StaticString) {
-        guard store.easel(easelID) == nil else { return }
+        guard store.easel(easelID) == nil else {
+            if isOrphanedFromStore { isOrphanedFromStore = false }
+            return
+        }
         isOrphanedFromStore = true
         EaselCanvasModel.logger.fault(
             "\(context, privacy: .public): write to easel \(self.easelID.uuidString, privacy: .public) was silently dropped by EaselStore — this id is still not present in its index. Edits are being kept in memory only and will be lost when this model is discarded."
@@ -357,15 +429,24 @@ final class EaselCanvasModel {
 
     // MARK: - Live web-region capture cache
 
+    #if os(macOS)
     func cacheWebRegionSnapshot(itemID: UUID, image: NSImage) {
         guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { return }
-        _ = try? store.storeImage(png, forEasel: easelID, preferredFileName: webRegionCacheFileName(itemID))
+        cacheWebRegionSnapshot(itemID: itemID, pngData: png)
     }
 
     func cachedWebRegionSnapshot(itemID: UUID) -> NSImage? {
-        guard let data = store.loadImageData(fileName: webRegionCacheFileName(itemID), forEasel: easelID) else { return nil }
-        return NSImage(data: data)
+        cachedWebRegionSnapshotData(itemID: itemID).flatMap(NSImage.init(data:))
+    }
+    #endif
+
+    func cacheWebRegionSnapshot(itemID: UUID, pngData: Data) {
+        _ = try? store.storeImage(pngData, forEasel: easelID, preferredFileName: webRegionCacheFileName(itemID))
+    }
+
+    func cachedWebRegionSnapshotData(itemID: UUID) -> Data? {
+        store.loadImageData(fileName: webRegionCacheFileName(itemID), forEasel: easelID)
     }
 
     private func webRegionCacheFileName(_ itemID: UUID) -> String {

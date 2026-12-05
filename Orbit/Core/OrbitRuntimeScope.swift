@@ -11,8 +11,6 @@ enum OrbitRuntimeScope: String, Sendable {
 
     static let productionBundleIdentifier = "com.zak-noble-clarke.Orbit"
 
-    static let mobileProductionBundleIdentifier = "com.zak-noble-clarke.OrbitMobile"
-
     static let overrideEnvironmentName = "ORBIT_DATA_SCOPE"
 
     private static let logger = Logger(subsystem: "com.orbit.browser", category: "OrbitRuntimeScope")
@@ -47,7 +45,7 @@ enum OrbitRuntimeScope: String, Sendable {
 
         #if os(iOS)
         // an ios app only ever sees its own sandbox container, so an installed or xcode-run build is the real browser.
-        guard bundleIdentifier == mobileProductionBundleIdentifier else { return .development }
+        guard bundleIdentifier == productionBundleIdentifier else { return .development }
         switch environment[overrideEnvironmentName]?.trimmingCharacters(in: .whitespaces).lowercased() {
         case "development", "dev": return .development
         case "test", "scratch": return .test

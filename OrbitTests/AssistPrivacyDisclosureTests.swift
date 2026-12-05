@@ -90,6 +90,8 @@ final class AssistPrivacyDisclosureTests: XCTestCase {
             ("Tidy Downloads", .init(tidyDownloads: true), "Tidy Downloads"),
             ("ChatGPT in the Command Bar", .init(chatGPTCommandBar: true), "ChatGPT in the Command Bar"),
             ("Instant Links", .init(instantLinks: true), "Instant Links"),
+            ("Dark Mode refinement", .init(darkModeRefinement: true), "Dark Mode refinement"),
+            ("Reader", .init(reader: true), "Reader sends"),
         ]
 
         for subject in cases {
@@ -115,7 +117,7 @@ final class AssistPrivacyDisclosureTests: XCTestCase {
     // MARK: - The incognito assurance is unconditional
 
     func test_incognitoAssuranceAppearsWheneverAnyFeatureIsOn() {
-        for mask in 1..<128 {
+        for mask in 1..<512 {
             let switches = Self.switches(forMask: mask)
             XCTAssertTrue(
                 copy(switches).contains(AssistPrivacyDisclosure.incognitoAssurance),
@@ -127,7 +129,7 @@ final class AssistPrivacyDisclosureTests: XCTestCase {
     // MARK: - The switches agree with themselves
 
     func test_callsProviderAndCallsThirdParty_classifyEveryFeatureConsistentlyWithTheCopy() {
-        for mask in 0..<128 {
+        for mask in 0..<512 {
             let switches = Self.switches(forMask: mask)
             XCTAssertEqual(
                 AssistPrivacyDisclosure.namesProvider(copy(switches), host: host),
@@ -147,7 +149,9 @@ final class AssistPrivacyDisclosureTests: XCTestCase {
             tidyTabTitles: mask & 4 != 0,
             tidyDownloads: mask & 8 != 0,
             chatGPTCommandBar: mask & 16 != 0,
-            instantLinks: mask & 32 != 0
+            instantLinks: mask & 32 != 0,
+            darkModeRefinement: mask & 128 != 0,
+            reader: mask & 256 != 0
         )
     }
 

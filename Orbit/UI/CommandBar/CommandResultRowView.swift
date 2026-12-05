@@ -72,7 +72,6 @@ struct CommandResultRow: View {
     private var switchHintLabel: String? {
         switch result.kind {
         case .openTab, .pinnedTab: return "Switch to Tab"
-        case .tabInOtherSpace: return "Switch to Space"
         default: return nil
         }
     }

@@ -45,6 +45,19 @@ struct ScreenGeometry: Equatable {
 
     var statusClusters: [CGRect] { occlusions.map(statusCluster(around:)) }
 
+    // an ipad reports a band along the device's portrait top edge in every orientation, so in landscape a full-height
+    // strip down one side where nothing is drawn. a band along an edge the safe area leaves open holds nothing.
+    func isUnreservedEdgeBand(_ region: CGRect) -> Bool {
+        guard windowSize.width > 0, windowSize.height > 0 else { return false }
+        let runsDown = region.height >= windowSize.height / 2
+        let runsAcross = region.width >= windowSize.width / 2
+        if runsDown, region.minX <= 1 { return safeInsets.left == 0 }
+        if runsDown, region.maxX >= windowSize.width - 1 { return safeInsets.right == 0 }
+        if runsAcross, region.minY <= 1 { return safeInsets.top == 0 }
+        if runsAcross, region.maxY >= windowSize.height - 1 { return safeInsets.bottom == 0 }
+        return false
+    }
+
     // whether a landscape iphone's island is on the window's left, from what the os reports or else from which way
     // the phone is turned: the island is at the phone's top, on the left when the interface is landscape right.
     var landscapeIslandIsOnLeft: Bool? {
@@ -305,6 +318,7 @@ final class ScreenGeometryProbeView: UIView {
             geometry.occlusions = window.reservedRegions(kind: .occlusion)
                 .filter(\.isActive)
                 .map(\.frame)
+                .filter { !geometry.isUnreservedEdgeBand($0) }
         }
         guard let scene = window.windowScene else { return geometry }
         if let bar = scene.statusBarManager?.statusBarFrame, !bar.isEmpty {

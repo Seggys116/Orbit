@@ -205,61 +205,63 @@ private struct SpaceOverviewPage: View {
     @Environment(MobileBrowser.self) private var browser
     @Environment(\.colorScheme) private var colorScheme
     var space: Space
+    // bound to this page's own scroll view: a scroll view reader's scroll to the active card also left the cards
+    // shifted sideways, so a chosen card's page grew out of the wrong place.
+    @State private var position = ScrollPosition(idType: TabID.self)
 
     var body: some View {
         let chrome = space.presentedChrome(for: colorScheme)
         let today = browser.todayTabs(in: space)
         let activeID = browser.activeTabID(in: space.id)
-        ScrollViewReader { reader in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    FirstSyncCard(chrome: chrome)
-                    HStack(alignment: .top) {
-                        SpaceHeader(space: space, chrome: chrome, size: .large)
-                        Spacer(minLength: 8)
-                        if !space.isTemporary, let profile = browser.profile(for: space), browser.store.profiles.count > 1 {
-                            Label(profile.name, systemImage: profile.symbolName)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(chrome.secondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(chrome.rowFill, in: .capsule)
-                        }
-                    }
-                    if !space.isTemporary, !space.favorites.isEmpty {
-                        FavoritesGrid(space: space, chrome: chrome, columns: 4)
-                    }
-                    if !space.isTemporary, !space.pinned.isEmpty {
-                        SectionLabel(title: "Pinned", chrome: chrome)
-                        PinnedList(space: space, chrome: chrome, style: .cards)
-                    }
-                    if space.isTemporary, today.isEmpty {
-                        // the empty temporary space is its new tab page here too, the same home it opens on.
-                        HandoffStrip(chrome: chrome)
-                    } else {
-                        TodaySection(space: space, today: today, chrome: chrome, columns: 2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                FirstSyncCard(chrome: chrome)
+                HStack(alignment: .top) {
+                    SpaceHeader(space: space, chrome: chrome, size: .large)
+                    Spacer(minLength: 8)
+                    if !space.isTemporary, let profile = browser.profile(for: space), browser.store.profiles.count > 1 {
+                        Label(profile.name, systemImage: profile.symbolName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(chrome.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(chrome.rowFill, in: .capsule)
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
-                .padding(.bottom, 120)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
-                .animation(MobileMotion.standard, value: FirstSyncCard.isShowing(in: browser))
+                if !space.isTemporary, !space.favorites.isEmpty {
+                    FavoritesGrid(space: space, chrome: chrome, columns: 4)
+                }
+                if !space.isTemporary, !space.pinned.isEmpty {
+                    SectionLabel(title: "Pinned", chrome: chrome)
+                    PinnedList(space: space, chrome: chrome, style: .cards)
+                }
+                if space.isTemporary, today.isEmpty {
+                    // the empty temporary space is its new tab page here too, the same home it opens on.
+                    HandoffStrip(chrome: chrome)
+                } else {
+                    TodaySection(space: space, today: today, chrome: chrome, columns: 2)
+                }
             }
-            .scrollIndicators(.hidden)
-            .safeAreaPadding(.top, 8)
-            // while the overview is out of sight, it keeps the active card in view so the page always has a card to
-            // shrink into.
-            .onChange(of: activeID, initial: true) { _, id in
-                guard let id, browser.presentation == .page, today.contains(where: { $0.id == id }) else { return }
-                reader.scrollTo(id)
-            }
-            .onChange(of: browser.isOverviewRevealing) { _, revealing in
-                guard revealing, browser.presentation == .page, let id = activeID, today.contains(where: { $0.id == id }) else { return }
-                reader.scrollTo(id)
-            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 120)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+            .animation(MobileMotion.standard, value: FirstSyncCard.isShowing(in: browser))
+        }
+        .scrollPosition($position)
+        .scrollIndicators(.hidden)
+        .safeAreaPadding(.top, 8)
+        // while the overview is out of sight, it keeps the active card in view so the page always has a card to
+        // shrink into.
+        .onChange(of: activeID, initial: true) { _, id in
+            guard let id, browser.presentation == .page, today.contains(where: { $0.id == id }) else { return }
+            position.scrollTo(id: id)
+        }
+        .onChange(of: browser.isOverviewRevealing) { _, revealing in
+            guard revealing, browser.presentation == .page, let id = activeID, today.contains(where: { $0.id == id }) else { return }
+            position.scrollTo(id: id)
         }
     }
 }
@@ -389,7 +391,6 @@ private struct TabCard: View {
         let title = live?.title.isEmpty == false ? live!.title : tab.displayTitle
         VStack(spacing: 7) {
             Button {
-                if tab.spaceID != browser.activeSpace?.id { browser.switchSpace(tab.spaceID) }
                 browser.select(tab.id)
             } label: {
                 TabPlaceholder(tab: tab, space: space, style: .card)
@@ -406,6 +407,7 @@ private struct TabCard: View {
             .buttonStyle(PressableStyle())
             .accessibilityLabel(title)
             .accessibilityAddTraits(isActive ? .isSelected : [])
+            .accessibilityIdentifier("TabCard")
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in

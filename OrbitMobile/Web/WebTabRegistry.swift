@@ -19,11 +19,25 @@ final class WebPageState {
     // the colour painted at the top edge of the page right now, sampled from the page itself.
     var topColor: UIColor?
     var underPageColor: UIColor?
+    // the reader's background while it covers the page, so the status bar strip and the bar around it match it.
+    var readerColor: UIColor?
+    // set for the moment of a Dark Mode toggle on this tab; the page pane draws the wipe over the page while it is set.
+    var darkReveal: DarkModeReveal?
+    // the colour the chrome is tinted for this page. it holds the previous page's colour across a navigation until
+    // the new page reports one, so the chrome never passes through a default on the way.
+    var pageColor: UIColor?
+    // an edge swipe back or forward under way: the colour of the page it leads to, and how far it has come (0 to 1).
+    var historySwipeColor: UIColor?
+    var historySwipeProgress: CGFloat = 0
     var lastError: String?
     // drives the address bar: true while the reader scrolls down into the page.
     var isScrolledIntoContent = false
     // false until this web view has put the first page on screen; until then the tab shows its snapshot or stand-in.
     var hasDrawnFirstFrame = false
+    // true from when the web view leaves the window until webkit has painted it again after it returns; a web view
+    // put back in a window shows nothing until then, so the tab keeps its cover.
+    var needsRepaint = false
+    @ObservationIgnored var repaintGeneration = 0
 }
 
 @MainActor
@@ -36,7 +50,15 @@ final class WebTab: NSObject {
     private var lastSampledY: CGFloat = -1000
     private var sampling = false
     private var hasCommitted = false
+    // true from the start of a navigation until the new page reports a colour, or finishes without one.
+    private var awaitingPageColor = true
+    private var settleAfterSample = false
+    // bumps on every commit, so a sample taken of the page before does not land on the new one.
+    private var pageGeneration = 0
+    private var historySwipeToken = 0
+    private let historyColors = NSMapTable<WKBackForwardListItem, UIColor>.weakToStrongObjects()
     weak var registry: WebTabRegistry?
+    private(set) lazy var reader = ReaderSession(webTab: self)
     // the insets the layout asks for, and the extra top a camera cut-out needs when the page is pushed below it.
     private var baseContentInsets = UIEdgeInsets.zero
     private(set) var cameraTopInset: CGFloat = 0
@@ -47,10 +69,13 @@ final class WebTab: NSObject {
         super.init()
         // orbit runs the edge swipes itself (WebContainerView), so both edges behave the same on every layout.
         webView.allowsBackForwardNavigationGestures = false
-        // a page that has not painted yet shows the system background, not black, while it loads.
-        webView.isOpaque = false
-        webView.backgroundColor = .systemBackground
-        webView.scrollView.backgroundColor = .systemBackground
+        // opaque, so webkit paints the page's own canvas: a transparent one showed the app's dark background through
+        // a light page. until it paints, the colour the page had last time, else the system background, stands in;
+        // then everything around and beyond the content takes the page's colour (fillBeyondContent).
+        webView.isOpaque = true
+        let loadingColor = TabSnapshots.shared.color(for: id) ?? .systemBackground
+        webView.backgroundColor = loadingColor
+        webView.scrollView.backgroundColor = loadingColor
         webView.allowsLinkPreview = true
         webView.isFindInteractionEnabled = true
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -61,6 +86,7 @@ final class WebTab: NSObject {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.scrollView.delegate = self
+        state.pageColor = TabSnapshots.shared.color(for: id)
         observe()
     }
 
@@ -76,6 +102,7 @@ final class WebTab: NSObject {
         }
         watch(\.url) { tab, url in
             tab.state.url = url
+            tab.updatePageAppearance(for: url)
             tab.registry?.pageDidChange(tab)
         }
         watch(\.title) { tab, title in
@@ -90,8 +117,35 @@ final class WebTab: NSObject {
         watch(\.canGoBack) { tab, value in tab.state.canGoBack = value }
         watch(\.canGoForward) { tab, value in tab.state.canGoForward = value }
         watch(\.hasOnlySecureContent) { tab, value in tab.state.hasOnlySecureContent = value }
-        watch(\.themeColor) { tab, color in tab.state.themeColor = color }
-        watch(\.underPageBackgroundColor) { tab, color in tab.state.underPageColor = color }
+        watch(\.themeColor) { tab, color in
+            tab.state.themeColor = color
+            tab.resolvePageColor()
+        }
+        watch(\.underPageBackgroundColor) { tab, color in
+            tab.state.underPageColor = color
+            tab.fillBeyondContent(with: color)
+            tab.resolvePageColor()
+        }
+    }
+
+    private func fillBeyondContent(with color: UIColor?) {
+        guard let color else { return }
+        webView.backgroundColor = color
+        webView.scrollView.backgroundColor = color
+    }
+
+    // web content takes its colour scheme from orbit's per-site dark mode alone, never from the app or the system,
+    // so a page only sees prefers-color-scheme: dark where the reader turned dark mode on for it.
+    func updatePageAppearance(for url: URL? = nil) {
+        let url = url ?? webView.url
+        let isDark = url.flatMap(SiteDarkModeStore.hostKey(for:)).map {
+            SiteDarkModeStore.isEnabled(forHost: $0, privateSession: SiteDarkModeCoordinator.isPrivate(self))
+        } ?? false
+        let style: UIUserInterfaceStyle = isDark ? .dark : .light
+        guard webView.overrideUserInterfaceStyle != style else { return }
+        webView.overrideUserInterfaceStyle = style
+        // the new trait reaches the web process now, ahead of any script the dark mode engine runs next.
+        webView.layoutIfNeeded()
     }
 
     // webkit has no first-paint callback; content it has committed and laid out most of has reached the screen.
@@ -115,8 +169,14 @@ final class WebTab: NSObject {
     }
 
     // walks down from the element at the top centre of the viewport to the first one that paints a background,
-    // in an isolated world so the page can neither see nor spoof it.
+    // in an isolated world so the page can neither see nor spoof it. it waits for the page to be parsed and drawn
+    // once, so a page still without its styles never tints the chrome.
     private static let topColorScript = """
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    if (document.readyState === 'loading') {
+      await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true })), wait(4000)]);
+    }
+    await Promise.race([new Promise(r => requestAnimationFrame(() => r())), wait(100)]);
     const pick = (x, y) => {
       let el = document.elementFromPoint(x, y);
       while (el && el !== document.documentElement) {
@@ -135,22 +195,110 @@ final class WebTab: NSObject {
 
     private static let chromeWorld = WKContentWorld.world(name: "OrbitChrome")
 
-    func sampleTopColor() {
-        guard !sampling, webView.window != nil, let scheme = webView.url?.scheme, ["http", "https", "file"].contains(scheme) else { return }
+    // settling: the page has finished, so if this sample finds nothing either, the chrome takes the fallback.
+    func sampleTopColor(settling: Bool = false) {
+        if settling { settleAfterSample = true }
+        guard !sampling else { return }
+        guard webView.window != nil, let scheme = webView.url?.scheme, ["http", "https", "file"].contains(scheme) else {
+            if settleAfterSample {
+                settleAfterSample = false
+                resolvePageColor(settling: true)
+            }
+            return
+        }
         sampling = true
         lastSampledY = lastScrollY
+        let generation = pageGeneration
         Task {
-            defer { sampling = false }
-            guard let value = try? await webView.callAsyncJavaScript(Self.topColorScript, contentWorld: Self.chromeWorld),
-                  let samples = value as? [String] else { return }
-            // the colour most of the top edge agrees on, so a logo or button at the centre does not tint the bar.
-            let colors = samples.compactMap(CSSColor.parse)
-            let counts = Dictionary(grouping: colors, by: { $0.key }).mapValues(\.count)
-            guard let winner = colors.max(by: { counts[$0.key, default: 0] < counts[$1.key, default: 0] }) else { return }
-            let color = winner.uiColor
-            if state.topColor.map({ !CSSColor.same($0, color) }) ?? true {
-                withAnimation(.easeOut(duration: 0.25)) { state.topColor = color }
+            let value = try? await webView.callAsyncJavaScript(Self.topColorScript, contentWorld: Self.chromeWorld)
+            sampling = false
+            guard generation == pageGeneration else {
+                if settleAfterSample || awaitingPageColor { sampleTopColor() }
+                return
             }
+            if let samples = value as? [String] {
+                // the colour most of the top edge agrees on, so a logo or button at the centre does not tint the bar.
+                let colors = samples.compactMap(CSSColor.parse)
+                let counts = Dictionary(grouping: colors, by: { $0.key }).mapValues(\.count)
+                if let winner = colors.max(by: { counts[$0.key, default: 0] < counts[$1.key, default: 0] }) {
+                    let color = winner.uiColor
+                    if state.topColor.map({ !CSSColor.same($0, color) }) ?? true { state.topColor = color }
+                }
+            }
+            let settling = settleAfterSample
+            settleAfterSample = false
+            resolvePageColor(settling: settling)
+        }
+    }
+
+    // the declared theme colour, else what the page paints at its top. while a new page has reported neither, the
+    // previous colour holds; only once it settles without one does the under-page colour stand in.
+    fileprivate func resolvePageColor(settling: Bool = false) {
+        let reported = state.themeColor ?? state.topColor
+        if reported == nil, awaitingPageColor, !settling { return }
+        awaitingPageColor = false
+        guard let color = reported ?? state.underPageColor else { return }
+        showPageColor(color)
+        if let item = webView.backForwardList.currentItem { historyColors.setObject(color, forKey: item) }
+        TabSnapshots.shared.setColor(color, for: id)
+    }
+
+    private func showPageColor(_ color: UIColor) {
+        if let current = state.pageColor, CSSColor.same(current, color) { return }
+        state.pageColor = color
+    }
+
+    fileprivate func navigationWillStart() {
+        awaitingPageColor = true
+    }
+
+    fileprivate func navigationDidCommit() {
+        pageGeneration += 1
+        state.topColor = nil
+        // a page returned to from history is shown in the colour it had, until it reports its own.
+        if awaitingPageColor, let item = webView.backForwardList.currentItem, let known = historyColors.object(forKey: item) {
+            showPageColor(known)
+        }
+        sampleTopColor()
+    }
+
+    // MARK: edge swipe through history
+
+    // returns a token for this swipe; a release still running from the one before does not clear it when it lands.
+    @discardableResult
+    func beginHistorySwipe(back: Bool) -> Int {
+        historySwipeToken += 1
+        let list = webView.backForwardList
+        let item = back ? list.backItem : list.forwardItem
+        state.historySwipeColor = item.flatMap { historyColors.object(forKey: $0) }
+        state.historySwipeProgress = 0
+        return historySwipeToken
+    }
+
+    func moveHistorySwipe(_ progress: CGFloat) {
+        let progress = min(max(progress, 0), 1)
+        guard state.historySwipeColor != nil, progress != state.historySwipeProgress else { return }
+        state.historySwipeProgress = progress
+    }
+
+    func releaseHistorySwipe(committed: Bool, duration: TimeInterval) {
+        guard state.historySwipeColor != nil else { return }
+        let animation: Animation = committed ? .easeOut(duration: duration) : .spring(response: duration, dampingFraction: 0.85)
+        withAnimation(animation) { state.historySwipeProgress = committed ? 1 : 0 }
+    }
+
+    // the page has slid away and the history step is about to run: the colour it slid to becomes the page's own.
+    func landHistorySwipe(committed: Bool, token: Int) {
+        guard token == historySwipeToken else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if committed {
+                awaitingPageColor = true
+                if let target = state.historySwipeColor { showPageColor(target) }
+            }
+            state.historySwipeColor = nil
+            state.historySwipeProgress = 0
         }
     }
 
@@ -181,6 +329,7 @@ final class WebTab: NSObject {
     }
 
     func tearDown() {
+        reader.shutdown()
         observations.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -193,6 +342,10 @@ final class WebTab: NSObject {
 extension WebTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         if navigationAction.shouldPerformDownload { return .download }
+        if navigationAction.targetFrame?.isMainFrame == true {
+            updatePageAppearance(for: navigationAction.request.url)
+            registry?.darkMode.prepare(self, for: navigationAction.request.url)
+        }
         guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else { return .allow }
         if ["http", "https", "about", "data", "blob", "file", "javascript"].contains(scheme) { return .allow }
         // links for other apps (mailto:, tel:, maps:, app schemes) go to the app that owns them.
@@ -202,23 +355,34 @@ extension WebTab: WKNavigationDelegate {
         return .cancel
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navigationWillStart()
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         hasCommitted = true
+        registry?.contentBlocking.pageDidCommit()
+        navigationDidCommit()
+        reader.pageDidCommit()
+        MobilePasswords.shared.pageDidCommit(self)
         noteDrawnIfReady()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         markDrawn()
         state.lastError = nil
-        sampleTopColor()
+        sampleTopColor(settling: true)
         registry?.pageDidFinish(self)
+        MobilePasswords.shared.pageDidFinish(self)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        sampleTopColor(settling: true)
         record(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        resolvePageColor(settling: true)
         record(error)
     }
 
@@ -298,6 +462,14 @@ extension WebTab: UIScrollViewDelegate {
         }
     }
 
+
+    // pinching out stops hard where the page fits the width, so nothing beyond the page ever opens up at the sides;
+    // pinching in past the maximum still springs back.
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard scrollView.zoomScale < scrollView.minimumZoomScale else { return }
+        scrollView.zoomScale = scrollView.minimumZoomScale
+    }
+
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         setScrolledIntoContent(false)
         return true
@@ -329,7 +501,7 @@ struct PendingPageDialog: Identifiable {
 
 extension WebPageState {
     // what the chrome around the page should be tinted: the site's declared theme colour, else what it paints at the top.
-    var chromeColor: UIColor? { themeColor ?? topColor ?? underPageColor }
+    var chromeColor: UIColor? { readerColor ?? pageColor }
 }
 
 // owns every live WKWebView. tabs load lazily, the first time they are shown, like the mac app.
@@ -341,18 +513,24 @@ final class WebTabRegistry {
     @ObservationIgnored private var tabs: [TabID: WebTab] = [:]
     @ObservationIgnored private var dataStores: [ProfileID: WKWebsiteDataStore] = [:]
     @ObservationIgnored weak var browser: MobileBrowser?
+    @ObservationIgnored let darkMode = SiteDarkModeCoordinator()
     private(set) var liveTabIDs: Set<TabID> = []
     var pendingDialog: PendingPageDialog?
 
     let persistentWebsiteData: Bool
     let liveTabLimit: Int
+    let contentBlocking: MobileContentBlocking
 
-    init(persistentWebsiteData: Bool, liveTabLimit: Int = 8) {
+    init(persistentWebsiteData: Bool, liveTabLimit: Int = 8, contentBlocking: MobileContentBlocking) {
         self.persistentWebsiteData = persistentWebsiteData
         self.liveTabLimit = liveTabLimit
+        self.contentBlocking = contentBlocking
+        darkMode.registry = self
     }
 
     func existing(_ id: TabID) -> WebTab? { tabs[id] }
+
+    var liveTabs: [WebTab] { Array(tabs.values) }
 
     func state(for id: TabID) -> WebPageState? { tabs[id]?.state }
 
@@ -366,12 +544,25 @@ final class WebTabRegistry {
         configuration.defaultWebpagePreferences.preferredContentMode = .recommended
         configuration.preferences.isElementFullscreenEnabled = true
         configuration.dataDetectorTypes = [.phoneNumber, .link, .address, .calendarEvent]
+        contentBlocking.install(on: configuration.userContentController)
+        darkMode.prepare(
+            configuration.userContentController,
+            tabID: tab.id,
+            url: Self.loadableURL(for: tab),
+            isPrivate: !configuration.websiteDataStore.isPersistent
+        )
         let live = WebTab(id: tab.id, configuration: configuration)
         live.registry = self
+        MobilePasswords.shared.attach(live)
+        MobileBoostRuntime.shared.attach(live)
         tabs[tab.id] = live
         liveTabIDs.insert(tab.id)
         if let startURL = Self.loadableURL(for: tab) {
-            live.load(startURL)
+            contentBlocking.performWhenRulesAreInstalled { [weak self, weak live] in
+                // a page the person opened in the meantime has already started loading.
+                guard let live, self?.tabs[tab.id] === live, live.webView.url == nil, !live.webView.isLoading else { return }
+                live.load(startURL)
+            }
         }
         evictIfNeeded(keeping: tab.id)
         return live
@@ -392,8 +583,16 @@ final class WebTabRegistry {
     func discard(_ id: TabID) {
         PageFitCoordinator.shared.forget(id)
         if let tab = tabs[id] { CameraWrapCoordinator.shared.forget(tab) }
+        darkMode.forget(id)
+        MobilePasswords.shared.forget(id)
+        MobileBoostRuntime.shared.forget(id)
+        let wasPrivate = tabs[id].map(SiteDarkModeCoordinator.isPrivate) ?? false
         tabs.removeValue(forKey: id)?.tearDown()
         liveTabIDs.remove(id)
+        // a private session's Dark Mode choices end with its last tab.
+        if wasPrivate, !tabs.values.contains(where: SiteDarkModeCoordinator.isPrivate) {
+            SiteDarkModeStore.endPrivateSession()
+        }
     }
 
     func discardAll(except keep: Set<TabID>) {
@@ -404,22 +603,27 @@ final class WebTabRegistry {
     private func evictIfNeeded(keeping current: TabID) {
         guard tabs.count > liveTabLimit, let browser else { return }
         let ranked = tabs.keys
-            .filter { $0 != current }
+            .filter { $0 != current && !ReaderCenter.shared.isReading(tabID: $0) }
             .sorted { (browser.store.tab($0)?.lastAccessedAt ?? .distantPast) < (browser.store.tab($1)?.lastAccessedAt ?? .distantPast) }
         for id in ranked.prefix(tabs.count - liveTabLimit) { discard(id) }
     }
 
     func handleMemoryWarning(active: TabID?) {
-        discardAll(except: active.map { [$0] } ?? [])
+        var keep: Set<TabID> = active.map { [$0] } ?? []
+        if let reading = ReaderCenter.shared.activeTabID { keep.insert(reading) }
+        discardAll(except: keep)
     }
 
     // MARK: page callbacks
 
     func pageDidChange(_ tab: WebTab) {
+        tab.reader.pageURLDidChange()
         browser?.applyNavigation(tabID: tab.id, url: tab.state.url, title: tab.state.title)
     }
 
     func pageDidFinish(_ tab: WebTab) {
+        darkMode.pageDidFinish(tab)
+        tab.reader.pageDidFinish()
         PageFitCoordinator.shared.pageDidFinish(tab)
         browser?.recordVisit(tabID: tab.id, url: tab.state.url, title: tab.state.title)
     }

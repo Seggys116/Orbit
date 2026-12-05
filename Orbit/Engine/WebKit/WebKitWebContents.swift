@@ -406,6 +406,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         if session.isPersistent { WebKitPasswordAutofill.install(on: configuration.userContentController) }
         WebKitContextMenuProbe.install(on: configuration.userContentController)
         Self.installIsolatedWorld(on: configuration.userContentController)
+        Self.installFeatureWorlds(on: configuration.userContentController)
         OrbitInspectAgent.install(on: configuration.userContentController)
         observeWebView()
         WebKitLiveContents.track(self)
@@ -417,8 +418,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     func reinstallScripts() {
         let controller = webView.configuration.userContentController
-        engine.installScripts(on: controller)
+        engine.installScripts(on: controller, persistentSession: session.isPersistent)
         Self.installIsolatedWorld(on: controller)
+        Self.installFeatureWorlds(on: controller)
         WebKitCosmeticScripts.reset(controller)
         contentSizing?.addScript(to: controller)
         if !isExtensionPage, session.isPersistent { WebKitPasswordAutofill.install(on: controller) }
@@ -669,6 +671,36 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     func evaluateJavaScript(_ script: String, userGesture: Bool) async throws -> Any? {
         try await Self.scriptResult { try await webView.evaluateJavaScript(script, withUserGesture: userGesture) }
+    }
+
+    func evaluateJavaScript(_ script: String, inWorld name: String?) async throws -> Any? {
+        guard let name else { return try await evaluateJavaScript(script) }
+        return try await Self.scriptResult {
+            try await webView.evaluateJavaScript(script, in: nil, contentWorld: WKContentWorld.world(name: name))
+        }
+    }
+
+    func evaluateAsyncJavaScript(_ body: String, inWorld name: String?) async throws -> Any? {
+        let world = name.map { WKContentWorld.world(name: $0) } ?? WKContentWorld.page
+        return try await Self.scriptResult {
+            try await webView.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: world)
+        }
+    }
+
+    /// Worlds the browser runs its own features in. Like the one below, a named world shares one global per frame only once a script is installed in it.
+    static let featureWorldNames = ["OrbitDarkMode", "OrbitReader"]
+
+    static func installFeatureWorlds(on controller: WKUserContentController) {
+        for name in featureWorldNames {
+            let marker = "/* orbit-world \(name) */"
+            guard !controller.userScripts.contains(where: { $0.source == marker && $0.injectionTime == .atDocumentStart }) else { continue }
+            controller.addUserScript(WKUserScript(
+                source: marker,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false,
+                in: WKContentWorld.world(name: name)
+            ))
+        }
     }
 
     /// A named world stays empty until a script is installed in it; otherwise evaluations do not share a global.

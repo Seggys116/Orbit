@@ -25,9 +25,15 @@ struct EaselCanvasView: View {
             }
         }
         .onChange(of: easelID) { _, _ in rebuildModelIfNeeded() }
+        .onChange(of: storedUpdatedAt) { _, _ in model?.adoptStoreChanges() }
         .onAppear { registerFlush() }
         .onDisappear { DocumentEditorFlushRegistry.shared.deregister(flushToken) }
         .orbitDocumentAppearance()
+    }
+
+    // moves whenever the store takes a change, this device's own or one from sync
+    private var storedUpdatedAt: Date? {
+        env.easelStore.index.first { $0.id == easelID }?.updatedAt
     }
 
     // SwiftUI can mistake two easels at the same tree position for one view updating; rebuild model whenever easelID disagrees with it.

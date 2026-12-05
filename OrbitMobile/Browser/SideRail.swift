@@ -375,7 +375,7 @@ struct PhoneRail: View {
     var showsScrubber = true
 
     private var fillScheme: ColorScheme {
-        if let color = browser.pageState(for: tab?.id)?.chromeColor {
+        if let color = browser.topTint(followingBarSwipe: false).dominant {
             return ThemeColor(color).luminance <= 0.55 ? .dark : .light
         }
         return space.presentedTheme(for: colorScheme).isDarkSurface(for: colorScheme) ? .dark : .light

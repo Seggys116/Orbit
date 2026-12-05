@@ -21,12 +21,16 @@ final class EdgeSwipeTests: XCTestCase {
         app.launchArguments = ["-OrbitDemo", "YES", "-OrbitAppearance", "light", "-OrbitScene", "page", "-OrbitPage", "https://news.ycombinator.com/"]
         app.launch()
         XCTAssertTrue(address(in: app, showing: "news.ycombinator.com").waitForExistence(timeout: 30), "the first page never loaded")
+        // the address shows the tab's url before the page commits; a second page typed before then replaces the first
+        // in history, leaving nothing to go back to.
+        XCTAssertTrue(app.webViews.firstMatch.links["Hacker News"].waitForExistence(timeout: 30), "the first page never drew")
 
         address(in: app, showing: "news.ycombinator.com").tap()
         sleep(1)
         app.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 60))
         app.typeText("example.com\n")
         XCTAssertTrue(address(in: app, showing: "example.com").waitForExistence(timeout: 30), "the second page never loaded")
+        XCTAssertTrue(app.webViews.firstMatch.links["Hacker News"].waitForNonExistence(timeout: 30), "the second page never replaced the first")
         sleep(2)
 
         edgeSwipe(in: app, fromLeft: true)

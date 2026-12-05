@@ -669,6 +669,24 @@ nonisolated public struct UserScript: Identifiable, Codable, Sendable, Hashable 
     public var injectionTime: InjectionTime
     public var matchPatterns: [String]
     public var allFrames: Bool
+    /// Name of the isolated JavaScript world the script runs in; nil is the page's own world.
+    public var contentWorld: String?
+    /// Which kinds of session the script is installed in; every session by default.
+    public var sessionScope: SessionScope
+
+    public enum SessionScope: String, Codable, Sendable {
+        case all
+        case persistent
+        case nonPersistent
+
+        public func includes(persistent: Bool) -> Bool {
+            switch self {
+            case .all: return true
+            case .persistent: return persistent
+            case .nonPersistent: return !persistent
+            }
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -676,7 +694,9 @@ nonisolated public struct UserScript: Identifiable, Codable, Sendable, Hashable 
         source: String,
         injectionTime: InjectionTime = .documentEnd,
         matchPatterns: [String] = ["<all_urls>"],
-        allFrames: Bool = false
+        allFrames: Bool = false,
+        contentWorld: String? = nil,
+        sessionScope: SessionScope = .all
     ) {
         self.id = id
         self.kind = kind
@@ -684,6 +704,8 @@ nonisolated public struct UserScript: Identifiable, Codable, Sendable, Hashable 
         self.injectionTime = injectionTime
         self.matchPatterns = matchPatterns
         self.allFrames = allFrames
+        self.contentWorld = contentWorld
+        self.sessionScope = sessionScope
     }
 }
 

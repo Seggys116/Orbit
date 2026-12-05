@@ -48,6 +48,9 @@ final class AppEnvironment {
     // Non-nil for exactly one environment in the process (production shared, never the demo or a window-scoped one): a second engine over the same document would double every push.
     let syncEngine: CloudSyncEngine?
 
+    // carries Boosts, Notes and Easels between their own stores and the document sync pushes; set with syncEngine.
+    private let libraryBridge: LibraryStateBridge?
+
     var state: OrbitState {
         get { store.state }
         set { store.state = newValue }
@@ -450,8 +453,15 @@ final class AppEnvironment {
         // Only the installed browser touches the real iCloud container: a development or test run
         // must neither push scratch state into it nor pull the user's real state out of it.
         if syncsWithICloud, OrbitRuntimeScope.current.isProduction {
+            // the engine is made first so the bridge's launch merge can read its tombstones
             let engine = CloudSyncEngine(store: store)
+            engine.easelImages = easelStore
             self.syncEngine = engine
+            let bridge = LibraryStateBridge(
+                store: store, boosts: boostStore, notes: noteStore, easels: easelStore, deletionSource: engine
+            )
+            bridge.start()
+            self.libraryBridge = bridge
             // start() activates CloudKit and reconciles the whole store; neither is needed to show the first page.
             // start() ends in a full reconcile, so edits made before it runs are still pushed.
             Task { @MainActor in
@@ -459,6 +469,7 @@ final class AppEnvironment {
                 engine.start()
             }
         } else {
+            self.libraryBridge = nil
             self.syncEngine = nil
         }
 
@@ -1440,6 +1451,7 @@ final class AppEnvironment {
         // document would otherwise start without them. Content blocking does not: its
         // compile keeps running and applies to requests the page makes after the rules land.
         BoostRuntime.shared.prepareSession(session, env: self)
+        SiteDarkModeRuntime.shared.prepareSession(session, env: self)
         if isWake { quietLoadTabIDs.insert(tabID) }
         if isWake, let saved = releasedSessionStates.removeValue(forKey: tabID), contents.restoreSessionState(saved) {
             // The page and its whole back/forward list are back as they were; loading the last address instead would start a one-entry list.
@@ -1530,7 +1542,7 @@ final class AppEnvironment {
         // Lives here, the single funnel every materialisation passes
         // through, so no future call site can bring a tab back to life while leaving it flagged unloaded.
         store.setRendererLive(tabID, true)
-        contents.setPreferredColorScheme(AppearanceSettings.shared.engineColorScheme)
+        contents.setPreferredColorScheme(Self.contentColorScheme(for: contents, url: url))
         if isCommandBarPresented {
             (contents as? WebKitWebContents)?.setFocusSuppressed(true)
         }
@@ -1685,10 +1697,18 @@ final class AppEnvironment {
     // MARK: - Content appearance
 
     func applyContentAppearanceToLiveTabs() {
-        let scheme = AppearanceSettings.shared.engineColorScheme
         for contents in webContents.values where !contents.isClosed {
-            contents.setPreferredColorScheme(scheme)
+            contents.setPreferredColorScheme(Self.contentColorScheme(for: contents))
         }
+    }
+
+    // a web page sees a dark colour scheme only where the person turned on Dark Mode for its site; orbit's own pages
+    // follow the app.
+    static func contentColorScheme(for contents: any WebContents, url: URL? = nil) -> ContentColorScheme? {
+        guard let url = url ?? contents.navigationState.url, SiteDarkModeStore.hostKey(for: url) != nil else {
+            return AppearanceSettings.shared.engineColorScheme
+        }
+        return SiteDarkModeRuntime.isActive(for: url, privateSession: !contents.session.isPersistent) ? .dark : .light
     }
 
     // processRoot is included explicitly and de-duplicated by identity: it
@@ -1709,6 +1729,8 @@ final class AppEnvironment {
     // `keepingSessionState` is false where the page is being thrown away on purpose (the pin reset, clearing data, a changed site profile): the tab must come back as its address says, not as the page it was left on.
     func releaseWebContents(for tabID: TabID, windowClosing: Bool = false, destroyRenderer: Bool = true, keepingSessionState: Bool = true) {
         if !keepingSessionState { forgetSessionState(for: tabID) }
+        ReaderCoordinator.shared.tabDidRelease(tabID)
+        DarkModeRevealCenter.shared.discard(tabID)
         if webContents[tabID] == nil {
             for holder in otherEnvironmentsHoldingPage(tabID) {
                 holder.releaseWebContents(for: tabID, destroyRenderer: destroyRenderer, keepingSessionState: keepingSessionState)

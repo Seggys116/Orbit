@@ -1198,6 +1198,8 @@ private struct ScreenshotSettingsComposition: View {
         case .extensions: ExtensionsSettingsPane()
         case .icloud: SyncSettingsPane()
         case .adBlocker: AdBlockerSettingsPane()
+        case .reading: ReadingSettingsPane()
+        case .voices: VoicesSettingsPane()
         }
     }
 }

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 
 @MainActor
 @Observable
@@ -7,20 +8,53 @@ public final class BoostStore {
 
     public private(set) var boosts: [Boost] = []
 
-    private let writer: AtomicJSONFileWriter<[Boost]>
+    // bumped with every change, so a reader can tell nothing changed without comparing
+    @ObservationIgnored public private(set) var revision = 0
 
-    public init(fileURL: URL = BoostStore.defaultFileURL) {
+    private let writer: AtomicJSONFileWriter<[Boost]>
+    private let deletionsWriter: AtomicJSONFileWriter<LibraryDeletionLog>
+    private var deletions: LibraryDeletionLog
+    private let now: () -> Date
+
+    public init(fileURL: URL = BoostStore.defaultFileURL, now: @escaping () -> Date = Date.init) {
         self.writer = AtomicJSONFileWriter(fileURL: fileURL)
-        self.boosts = writer.loadNow(default: [])
+        self.deletionsWriter = AtomicJSONFileWriter(fileURL: Self.deletionsFileURL(besides: fileURL))
+        self.now = now
+        self.deletions = deletionsWriter.loadNow(default: LibraryDeletionLog())
+        switch writer.load() {
+        case .loaded(let loaded):
+            self.boosts = loaded
+        case .missing:
+            self.boosts = []
+        case .unreadable(let error):
+            // kept beside the list that replaces it rather than overwritten by the next save
+            self.boosts = []
+            LibraryStoreLog.logger.error("boosts cannot be read: \(error.localizedDescription, privacy: .public)")
+            let aside = fileURL.deletingPathExtension().appendingPathExtension("unreadable.json")
+            try? FileManager.default.removeItem(at: aside)
+            try? FileManager.default.moveItem(at: fileURL, to: aside)
+        }
+        if deletions.prune(now: now()) { saveDeletionsNow() }
+        // a delete recorded before a crash took the boost with it is finished here
+        let interrupted = boosts.contains { deletions.deletedAt[$0.id] != nil }
+        if interrupted {
+            boosts.removeAll { deletions.deletedAt[$0.id] != nil }
+            saveBoostsNow()
+        }
     }
 
     public nonisolated static var defaultFileURL: URL { OrbitDataRoot.processDefault.boostsFile }
+
+    private nonisolated static func deletionsFileURL(besides fileURL: URL) -> URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent("boost-deletions.json", isDirectory: false)
+    }
 
     // MARK: - CRUD
 
     @discardableResult
     public func createBoost(name: String, host: String) -> Boost {
-        let boost = Boost(name: name, host: BoostStore.normalizeHost(host))
+        let stamp = now()
+        let boost = Boost(name: name, host: BoostStore.normalizeHost(host), createdAt: stamp, updatedAt: stamp)
         boosts.append(boost)
         persist()
         return boost
@@ -29,11 +63,15 @@ public final class BoostStore {
     public func updateBoost(_ id: UUID, _ transform: (inout Boost) -> Void) {
         guard let index = boosts.firstIndex(where: { $0.id == id }) else { return }
         transform(&boosts[index])
-        boosts[index].updatedAt = Date()
+        boosts[index].updatedAt = now()
         persist()
     }
 
+    // the delete is on disk before the boost goes, so neither a crash nor a stale synced copy undoes it
     public func deleteBoost(_ id: UUID) {
+        guard boosts.contains(where: { $0.id == id }) else { return }
+        deletions.record(id, at: now())
+        saveDeletionsNow()
         boosts.removeAll { $0.id == id }
         persist()
     }
@@ -41,6 +79,31 @@ public final class BoostStore {
     public func deleteAllBoosts() {
         guard !boosts.isEmpty else { return }
         for id in boosts.map(\.id) { deleteBoost(id) }
+    }
+
+    // MARK: - Changes from the synced document
+
+    public func deletionDate(of id: UUID) -> Date? {
+        deletions.deletedAt[id]
+    }
+
+    // takes a synced copy as it is, updatedAt included, so a copy from another device is not stamped as a new edit
+    public func applySynced(_ incoming: Boost) {
+        if deletions.forget(incoming.id) { saveDeletionsNow() }
+        if let index = boosts.firstIndex(where: { $0.id == incoming.id }) {
+            guard boosts[index] != incoming else { return }
+            boosts[index] = incoming
+        } else {
+            boosts.append(incoming)
+        }
+        persist()
+    }
+
+    // a delete that came from the synced document; it is already recorded there
+    public func removeSynced(_ id: UUID) {
+        guard boosts.contains(where: { $0.id == id }) else { return }
+        boosts.removeAll { $0.id == id }
+        persist()
     }
 
     public func setEnabled(_ enabled: Bool, forBoost id: UUID) {
@@ -74,9 +137,29 @@ public final class BoostStore {
 
     public func saveNow() throws {
         try writer.saveNow(boosts)
+        try deletionsWriter.saveNow(deletions)
+    }
+
+    private func saveBoostsNow() {
+        do {
+            try writer.saveNow(boosts)
+        } catch {
+            LibraryStoreLog.logger.error("boosts write failed: \(error.localizedDescription, privacy: .public)")
+            persist()
+        }
+    }
+
+    private func saveDeletionsNow() {
+        do {
+            try deletionsWriter.saveNow(deletions)
+        } catch {
+            LibraryStoreLog.logger.error("boost deletion log write failed: \(error.localizedDescription, privacy: .public)")
+            deletionsWriter.scheduleSave(deletions)
+        }
     }
 
     private func persist() {
+        revision &+= 1
         writer.scheduleSave(boosts)
     }
 

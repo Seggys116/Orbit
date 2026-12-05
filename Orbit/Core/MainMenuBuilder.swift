@@ -145,6 +145,16 @@ enum MainMenuBuilder {
         menu.addItem(command("Clear Cookies and Refresh", .clearCookiesAndRefresh) { hasLiveWebContents })
         menu.addItem(command("Clear Cache for This Site and Refresh", .clearCacheAndRefresh) { hasLiveWebContents && hasEngine })
         menu.addItem(.separator())
+        menu.addItem(command("Show Reader", .readerMode, isAvailable: { hasLiveWebContents }, dynamicTitle: {
+            activeReaderIsPresented ? "Hide Reader" : "Show Reader"
+        }))
+        menu.addItem(command("Read Aloud", .readAloud, isAvailable: { hasLiveWebContents }, dynamicTitle: {
+            activeReaderIsReadingAloud ? "Stop Reading Aloud" : "Read Aloud"
+        }))
+        menu.addItem(command("Toggle Dark Mode for This Site", .toggleSiteDarkMode, isAvailable: { activeTabSupportsDarkMode }, dynamicTitle: {
+            activeTabIsDark ? "Turn Off Dark Mode for This Site" : "Turn On Dark Mode for This Site"
+        }))
+        menu.addItem(.separator())
         menu.addItem(command("Add Split", .addSplit))
         menu.addItem(command("Close Split", .closeSplit))
         menu.addItem(command("Separate Page from Split View", .separateFromSplitView) { activeTabIsInASplit })
@@ -324,9 +334,10 @@ enum MainMenuBuilder {
     private static func command(
         _ title: String,
         _ id: ShortcutCommandID,
-        isAvailable: @escaping () -> Bool = { true }
+        isAvailable: @escaping () -> Bool = { true },
+        dynamicTitle: (() -> String)? = nil
     ) -> NSMenuItem {
-        CommandMenuItem(title: title, command: id, isAvailable: isAvailable)
+        CommandMenuItem(title: title, command: id, isAvailable: isAvailable, dynamicTitle: dynamicTitle)
     }
 
     // MARK: Availability
@@ -344,6 +355,24 @@ enum MainMenuBuilder {
     private static var hasLiveWebContents: Bool {
         guard let tabID = env.activeTabID else { return false }
         return env.webContents[tabID] != nil
+    }
+
+    private static var activeReaderIsPresented: Bool {
+        env.readerTargetTabID.flatMap { ReaderCoordinator.shared.session(for: $0) }?.isPresented == true
+    }
+
+    private static var activeReaderIsReadingAloud: Bool {
+        env.readerTargetTabID.flatMap { ReaderCoordinator.shared.session(for: $0) }?.isReadingAloud == true
+    }
+
+    private static var activeTabSupportsDarkMode: Bool {
+        env.readerTargetTabID.flatMap { env.tab($0)?.url }.flatMap(SiteDarkModeStore.hostKey(for:)) != nil
+    }
+
+    private static var activeTabIsDark: Bool {
+        guard let tabID = env.readerTargetTabID else { return false }
+        let privateSession = env.webContents[tabID].map { !$0.session.isPersistent } ?? false
+        return SiteDarkModeRuntime.isActive(for: env.tab(tabID)?.url, privateSession: privateSession)
     }
 
     private static var hasRenderedActiveTab: Bool {

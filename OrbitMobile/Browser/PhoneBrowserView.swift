@@ -20,7 +20,7 @@ struct PhoneBrowserView: View {
                 let safe = proxy.safeAreaInsets
                 let width = proxy.size.width + safe.leading + safe.trailing
                 ZStack {
-                    StatusBarFill(theme: space.presentedTheme(for: colorScheme), themeColor: live?.chromeColor)
+                    StatusBarFill(theme: space.presentedTheme(for: colorScheme), tint: browser.topTint(followingBarSwipe: usesBottomBar))
                     if usesBottomBar {
                         bottomBarLayout(space: space, tab: tab, live: live, proxy: proxy, width: width)
                     } else {
@@ -151,14 +151,21 @@ struct PhoneBrowserView: View {
         }
         .ignoresSafeArea()
 
-        if browser.commandBar != nil {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(space.presentedTheme(for: colorScheme).surface(for: colorScheme).opacity(0.3))
-                .ignoresSafeArea()
-                .onTapGesture { browser.dismissCommandBar() }
-                .transition(.opacity)
-                .accessibilityHidden(true)
+        ZStack {
+            if browser.commandBar != nil {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(space.presentedTheme(for: colorScheme).surface(for: colorScheme).opacity(0.3))
+                    .ignoresSafeArea()
+                    .onTapGesture { browser.dismissCommandBar() }
+                    .transition(.opacity)
+                    .accessibilityHidden(true)
+            }
+        }
+        // the page a command opens lands in a transaction without animation; the scrim still fades as it came in.
+        .transaction(value: browser.commandBar != nil) { transaction in
+            transaction.disablesAnimations = false
+            transaction.animation = MobileMotion.morph
         }
 
         PhoneChrome(space: space, tab: tab, safe: chromeInsets(safe, height: proxy.size.height), pageWidth: width, pullDistance: max(proxy.size.height * 0.45, 200))
@@ -205,14 +212,69 @@ struct PhoneBrowserView: View {
 // colour), so the chrome reads as part of the page; the status bar text flips to match (see StatusBarStyleDriver).
 struct StatusBarFill: View {
     var theme: SpaceTheme
-    var themeColor: UIColor?
+    var tint: TopTint
     @Environment(\.colorScheme) private var colorScheme
+    @State private var held: UIColor?
 
     var body: some View {
+        let surface = theme.surface(for: colorScheme)
+        let shown = tint.color ?? (tint.holdsShownColor ? held : nil)
+        let base = shown.map { Color(uiColor: $0) } ?? surface
+        let fill = tint.progress > 0
+            ? base.mix(with: tint.incoming.map { Color(uiColor: $0) } ?? surface, by: Double(tint.progress))
+            : base
         Rectangle()
-            .fill(themeColor.map { Color(uiColor: $0) } ?? theme.surface(for: colorScheme))
+            .fill(fill)
             .ignoresSafeArea()
             .allowsHitTesting(false)
-            .animation(.easeOut(duration: 0.25), value: themeColor)
+            // only the page's own colour eases; under a swipe the colour moves with the finger.
+            .animation(.easeInOut(duration: 0.25), value: tint.color)
+            .onChange(of: shown, initial: true) { _, color in
+                if let color { held = color }
+            }
+    }
+}
+
+// the top of the screen's tint: the shown page's colour and, while a swipe slides another page in, that page's
+// colour and how far it has come. a missing colour means the space's own surface.
+struct TopTint {
+    var color: UIColor?
+    var incoming: UIColor?
+    var progress: CGFloat = 0
+    // the shown page's colour is not known yet, so the strip keeps the colour it already shows until it is.
+    var holdsShownColor = false
+
+    // the colour over most of the strip, for choosing light or dark content on it; nil is the space's surface.
+    var dominant: UIColor? { progress > 0.5 ? incoming : color }
+}
+
+extension MobileBrowser {
+    // what a tab's chrome is tinted, live or remembered from when it last showed, so a tab not loaded yet has it too.
+    func knownChromeColor(for tab: Tab?) -> UIColor? {
+        guard let tab, PageSurface.showsWebPage(tab) else { return nil }
+        return pageState(for: tab.id)?.chromeColor ?? TabSnapshots.shared.color(for: tab.id)
+    }
+
+    // followingBarSwipe: the layout slides the pages under a bar swipe, so the tint slides from one to the other.
+    func topTint(followingBarSwipe: Bool) -> TopTint {
+        let tab = activeTab
+        var tint = TopTint(color: knownChromeColor(for: tab))
+        tint.holdsShownColor = tint.color == nil && PageSurface.showsWebPage(tab)
+        if let state = pageState(for: tab?.id), state.readerColor == nil,
+           let target = state.historySwipeColor, state.historySwipeProgress > 0 {
+            tint.incoming = target
+            tint.progress = state.historySwipeProgress
+        } else if followingBarSwipe, barSwipeOffset != 0, barSwipeWidth > 0, presentation == .page {
+            let toward = barSwipeOffset < 0 ? 1 : -1
+            if let neighbour = adjacentTab(offset: toward) {
+                tint.incoming = knownChromeColor(for: neighbour)
+                // a page whose colour is not known yet keeps the current colour rather than heading for the space's.
+                if tint.incoming == nil, PageSurface.showsWebPage(neighbour) { return tint }
+            } else if !swipeOpensNewTab(toward: toward) {
+                return tint
+            }
+            tint.progress = min(abs(barSwipeOffset) / barSwipeWidth, 1)
+        }
+        return tint
     }
 }

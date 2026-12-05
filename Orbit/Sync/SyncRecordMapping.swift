@@ -391,6 +391,19 @@ public enum SyncMerge {
 
 nonisolated public struct SyncTombstoneLog: Codable, Sendable {
     public private(set) var deletedAt: [String: Date] = [:]
+    // the content of iCloud's copy when another device deleted it, as this device last had it: a local copy that
+    // differs holds edits the delete never saw. absent from logs written before 2.7.
+    public private(set) var deletedContentHash: [String: String] = [:]
+
+    private enum CodingKeys: String, CodingKey {
+        case deletedAt, deletedContentHash
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        deletedAt = try container.decode([String: Date].self, forKey: .deletedAt)
+        deletedContentHash = try container.decodeIfPresent([String: String].self, forKey: .deletedContentHash) ?? [:]
+    }
 
     // a tombstone is what lets a delete beat a stale copy a device re-saves later, so it has to outlive the longest a
     // device can sit unopened with that copy: a spare ipad left for months. a year of deletions stays a few megabytes.
@@ -398,8 +411,9 @@ nonisolated public struct SyncTombstoneLog: Codable, Sendable {
 
     public init() {}
 
-    public mutating func record(_ recordName: String, at date: Date = Date()) {
+    public mutating func record(_ recordName: String, at date: Date = Date(), contentHash: String? = nil) {
         deletedAt[recordName] = date
+        deletedContentHash[recordName] = contentHash
     }
 
     public func contains(_ recordName: String) -> Bool {
@@ -408,10 +422,12 @@ nonisolated public struct SyncTombstoneLog: Codable, Sendable {
 
     public mutating func forget(_ recordName: String) {
         deletedAt.removeValue(forKey: recordName)
+        deletedContentHash.removeValue(forKey: recordName)
     }
 
     public mutating func prune(now: Date = Date()) {
         deletedAt = deletedAt.filter { now.timeIntervalSince($0.value) < Self.retention }
+        deletedContentHash = deletedContentHash.filter { deletedAt[$0.key] != nil }
     }
 }
 
@@ -794,13 +810,52 @@ public enum SyncRecordMapping {
         )
     }
 
-    // MARK: Easel (uses its own `updatedAt` as the LWW clock)
+    // MARK: Easel (uses its own `updatedAt` as the LWW clock; the whole document via CKAsset)
 
-    public static func easelRecord(from easel: Easel, existing: CKRecord?) -> CKRecord? {
-        guard let itemsData = try? JSONEncoder.orbitSync.encode(easel.items) else { return nil }
+    // every easel travels as a file: documentAsset holds the easel and its images, whatever their size. the inline
+    // fields are kept for builds before 2.7, which require itemsData and delete any Easel record they cannot read:
+    // they get every item that fits, and the file names the rest, so the record's own fields stay under 1 MB however
+    // large the easel grows. e_documentClock is the updatedAt the asset was written with; an older build saving the
+    // record changes updatedAt and itemsData but leaves the asset and the clock, so a mismatch says its inline copy
+    // is the newer one.
+    public static let easelLegacyItemsLimit = 600_000
+
+    nonisolated public struct EaselSyncDocument: Codable, Sendable, Equatable {
+        public var easel: Easel
+        public var images: [String: Data]
+        // the items left out of the inline copy for older builds
+        public var legacyOmittedIDs: [UUID]
+
+        public init(easel: Easel, images: [String: Data], legacyOmittedIDs: [UUID] = []) {
+            self.easel = easel
+            self.images = images
+            self.legacyOmittedIDs = legacyOmittedIDs
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case easel, images, legacyOmittedIDs
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            easel = try container.decode(Easel.self, forKey: .easel)
+            images = try container.decodeIfPresent([String: Data].self, forKey: .images) ?? [:]
+            legacyOmittedIDs = try container.decodeIfPresent([UUID].self, forKey: .legacyOmittedIDs) ?? []
+        }
+    }
+
+    public static func easelRecord(from easel: Easel, images: [String: Data] = [:], existing: CKRecord?) -> CKRecord? {
+        let (legacyItems, omitted) = legacyItems(of: easel.items)
+        let document = EaselSyncDocument(easel: easel, images: images, legacyOmittedIDs: omitted)
+        guard let itemsData = try? JSONEncoder.orbitSync.encode(legacyItems),
+              let documentData = try? JSONEncoder.orbitSync.encode(document),
+              let assetURL = try? writeAssetFile(documentData, prefix: "easel-\(easel.id.uuidString)")
+        else { return nil }
         let record = existing ?? CKRecord(recordType: SyncRecordType.easel, recordID: CloudSyncEngine.recordID(SyncRecordType.easel, name: easel.id.uuidString))
         record[secure: "title"] = easel.title as CKRecordValue
         record[secure: "itemsData"] = itemsData as CKRecordValue
+        record[secure: "documentClock"] = easel.updatedAt as CKRecordValue
+        record["documentAsset"] = CKAsset(fileURL: assetURL)
         record[secure: "createdAt"] = easel.createdAt as CKRecordValue
         record[secure: "updatedAt"] = easel.updatedAt as CKRecordValue
         record[secure: "viewportOriginX"] = Double(easel.viewportOrigin.x) as CKRecordValue
@@ -809,7 +864,86 @@ public enum SyncRecordMapping {
         return record
     }
 
+    // the items an older build can read inline, in order, while they fit one record
+    static func legacyItems(of items: [EaselItem]) -> (items: [EaselItem], omitted: [UUID]) {
+        var kept: [EaselItem] = []
+        var omitted: [UUID] = []
+        var size = 2
+        for item in items {
+            let itemSize = (try? JSONEncoder.orbitSync.encode(item).count) ?? Int.max
+            if itemSize <= easelLegacyItemsLimit - size {
+                kept.append(item)
+                size += itemSize + 1
+            } else {
+                omitted.append(item.id)
+            }
+        }
+        return (kept, omitted)
+    }
+
     public static func easel(from record: CKRecord) -> Easel? {
+        easelDocument(from: record)?.easel
+    }
+
+    // nil when the record cannot be read: an asset that did not arrive is never taken for an empty easel
+    public static func easelDocument(from record: CKRecord) -> EaselSyncDocument? {
+        let legacy = legacyEasel(from: record)
+        guard let asset = record["documentAsset"] as? CKAsset else {
+            return legacy.map { EaselSyncDocument(easel: $0, images: [:]) }
+        }
+        guard let fileURL = asset.fileURL, let data = try? Data(contentsOf: fileURL),
+              var document = try? JSONDecoder.orbitSync.decode(EaselSyncDocument.self, from: data),
+              document.easel.id.uuidString == record.recordID.recordName
+        else { return nil }
+        // the record's own fields carry the title, clocks and viewport at CloudKit's precision, as every build reads
+        // them; the file carries the items and images
+        guard let legacy else { return document }
+        let documentClock = record[secure: "documentClock"] as? Date
+        guard documentClock != legacy.updatedAt else {
+            var current = legacy
+            current.items = document.easel.items
+            document.easel = current
+            return document
+        }
+        // an older build saved the inline copy after the asset was written: its items, plus the ones it never had
+        var merged = legacy
+        merged.items = mergedLegacyItems(inline: legacy.items, full: document.easel.items, omitted: Set(document.legacyOmittedIDs))
+        document.easel = merged
+        return document
+    }
+
+    // a record an older build wrote from scratch, with no file at all, as its "Replace iCloud with This Mac" does
+    public static func isInlineOnlyEasel(_ record: CKRecord) -> Bool {
+        record.recordType == SyncRecordType.easel && record["documentAsset"] == nil && record[secure: "documentClock"] == nil
+    }
+
+    // an inline-only copy could never carry the items too large for it, so it says nothing about them: they stay
+    public static func restoringItemsTooLargeForInline(in incoming: Easel, from local: Easel) -> Easel {
+        let omitted = Set(legacyItems(of: local.items).omitted)
+        guard !omitted.isEmpty else { return incoming }
+        var restored = incoming
+        restored.items = mergedLegacyItems(inline: incoming.items, full: local.items, omitted: omitted)
+        return restored
+    }
+
+    // the inline items as the older build left them, with each item it never had put back after the item it
+    // followed in the full easel, so the order holds
+    static func mergedLegacyItems(inline: [EaselItem], full: [EaselItem], omitted: Set<UUID>) -> [EaselItem] {
+        var result = inline
+        var present = Set(inline.map(\.id))
+        var anchor: UUID?
+        for item in full {
+            if omitted.contains(item.id), !present.contains(item.id) {
+                let position = anchor.flatMap { id in result.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
+                result.insert(item, at: position)
+                present.insert(item.id)
+            }
+            if present.contains(item.id) { anchor = item.id }
+        }
+        return result
+    }
+
+    private static func legacyEasel(from record: CKRecord) -> Easel? {
         guard let id = UUID(uuidString: record.recordID.recordName),
               let title = record[secure: "title"] as? String,
               let itemsData = record[secure: "itemsData"] as? Data,
@@ -826,14 +960,52 @@ public enum SyncRecordMapping {
         )
     }
 
+    // what CloudKit allows a record's own fields, assets aside
+    public static let recordFieldLimit = 1_000_000
+
+    // a close estimate of a record's own field bytes, encrypted fields included and assets left out, which travel
+    // apart from the record
+    public static func estimatedFieldBytes(of record: CKRecord) -> Int {
+        func size(_ value: Any) -> Int {
+            switch value {
+            case let data as Data: return data.count
+            case let string as String: return string.utf8.count
+            case is CKAsset: return 0
+            case let array as [Any]: return array.reduce(0) { $0 + size($1) }
+            case is CKRecord.Reference: return 128
+            default: return 16
+            }
+        }
+        var total = 0
+        for key in record.allKeys() {
+            total += key.utf8.count + (record[key].map(size) ?? 0)
+        }
+        for key in record.encryptedValues.allKeys() {
+            total += key.utf8.count + (record.encryptedValues[key].map(size) ?? 0)
+        }
+        return total
+    }
+
+    // the file an asset is sent from; the engine removes it once the save is done
+    public static func assetFileURL(in record: CKRecord) -> URL? {
+        for key in ["bodyAsset", "documentAsset"] {
+            if let url = (record[key] as? CKAsset)?.fileURL { return url }
+        }
+        return nil
+    }
+
+    private static func writeAssetFile(_ data: Data, prefix: String) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OrbitSync", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("\(prefix)-\(UUID().uuidString).body")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
     // MARK: Note (uses its own `updatedAt` as the LWW clock; body via CKAsset)
 
     public static func writeNoteAssetFile(_ data: Data, noteID: UUID) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OrbitSync", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("note-\(noteID.uuidString)-\(UUID().uuidString).body")
-        try data.write(to: url, options: .atomic)
-        return url
+        try writeAssetFile(data, prefix: "note-\(noteID.uuidString)")
     }
 
     public static func noteRecord(from note: Note, assetFileURL: URL, existing: CKRecord?) -> CKRecord {
@@ -851,11 +1023,10 @@ public enum SyncRecordMapping {
               let createdAt = record[secure: "createdAt"] as? Date,
               let updatedAt = record[secure: "updatedAt"] as? Date
         else { return nil }
-        var bodyData = Data()
-        if let asset = record["bodyAsset"] as? CKAsset, let fileURL = asset.fileURL,
-           let data = try? Data(contentsOf: fileURL) {
-            bodyData = data
-        }
+        // a body that did not arrive is unreadable, never an empty note written over the one on disk
+        guard let asset = record["bodyAsset"] as? CKAsset, let fileURL = asset.fileURL,
+              let bodyData = try? Data(contentsOf: fileURL)
+        else { return nil }
         return Note(id: id, title: title, bodyData: bodyData, createdAt: createdAt, updatedAt: updatedAt)
     }
 

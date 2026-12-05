@@ -8,7 +8,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLName</key>
-			<string>com.zak-noble-clarke.OrbitMobile.web</string>
+			<string>com.zak-noble-clarke.Orbit.web</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>http</string>
@@ -19,7 +19,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLName</key>
-			<string>com.zak-noble-clarke.OrbitMobile.orbit</string>
+			<string>com.zak-noble-clarke.Orbit.orbit</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>orbit</string>
@@ -55,6 +55,7 @@
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>remote-notification</string>
 	</array>
 </dict>

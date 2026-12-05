@@ -27,6 +27,12 @@ struct PageZoomEffect: ViewModifier, Animatable {
             // which carries a shadow of its own.
             .shadow(color: .black.opacity(geometry.opacity < 1 ? 0 : 0.22 * Double(min(p * 3, 1))), radius: 18 * p, y: 6 * p)
             .opacity(geometry.opacity)
+            // choosing a card changes both the tab and the card the page heads for in one animated update. only
+            // progress may animate then: animating the geometry too would slide the page over from the old card,
+            // and animating the page would crossfade it out of the old tab.
+            .transaction { transaction in
+                if transaction.growsPageFromCard { transaction.animation = nil }
+            }
     }
 
     private struct Geometry {
@@ -133,6 +139,11 @@ func lerp(_ from: CGFloat, _ to: CGFloat, _ t: CGFloat) -> CGFloat {
 
 enum PageAspectKey {
     static let fallback: CGFloat = 0.62
+}
+
+extension Transaction {
+    // set when a card in the overview is chosen, so the page that grows out of it is that card's page from the start.
+    @Entry var growsPageFromCard = false
 }
 
 extension EnvironmentValues {

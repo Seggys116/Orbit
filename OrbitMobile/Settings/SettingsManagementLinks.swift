@@ -28,6 +28,12 @@ struct SettingsManagementLinks: View {
                 Label("Archive", systemImage: "archivebox")
             }
             .badge(archivedCount)
+            NavigationLink {
+                BoostsSettingsView()
+            } label: {
+                Label("Boosts", systemImage: "paintbrush.pointed")
+            }
+            .badge(browser.services.boostStore.boosts.count)
         }
     }
 }

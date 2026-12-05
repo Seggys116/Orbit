@@ -16,7 +16,7 @@ import sys
 import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUNDLE_ID = "com.zak-noble-clarke.OrbitMobile"
+BUNDLE_ID = "com.zak-noble-clarke.Orbit"
 DEVICE_PREFIX = "Orbit Shots"
 DEVICE_TYPE_PREFIX = "com.apple.CoreSimulator.SimDeviceType."
 
@@ -34,6 +34,8 @@ DEVICES = {
 }
 
 DEFAULT_PAGE = "https://en.wikipedia.org/wiki/Orbit"
+# a recipe page that declares schema.org Recipe data, so the reader scene shows the recipe template
+RECIPE_PAGE = "https://www.bbcgoodfood.com/recipes/easy-pancakes"
 
 # scene name -> (launch arguments, seconds to let it settle)
 SCENES = {
@@ -44,6 +46,7 @@ SCENES = {
     "temporary": (["-OrbitScene", "temporary"], 3.5),
     "sidebar": (["-OrbitScene", "sidebar", "-OrbitPage", DEFAULT_PAGE], 9.0),
     "collapsed": (["-OrbitScene", "collapsed", "-OrbitPage", DEFAULT_PAGE], 9.0),
+    "reader": (["-OrbitScene", "reader", "-OrbitPage", RECIPE_PAGE], 24.0),
     "reading": (["-OrbitScene", "page", "-OrbitSpace", "1", "-OrbitPage", "https://developer.apple.com/documentation/swiftui"], 9.0),
 }
 
@@ -135,6 +138,7 @@ JOURNEYS = {
     "spaces": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 13.0),
     "collapse-sidebar": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 12.0),
     "swipe-new-tab": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 12.0),
+    "swipe-tabs-rapid": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 12.0),
 }
 
 

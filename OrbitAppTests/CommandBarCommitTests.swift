@@ -100,11 +100,6 @@ final class CommandBarCommitTests: XCTestCase {
             env.activateTab(tabID)
             XCTAssertEqual(env.activeTabID, tabID, "Switching to an open tab must actually select it.")
             return
-        case .switchToSpaceAndTab(let targetSpaceID, let tabID):
-            env.selectSpace(targetSpaceID)
-            env.activateTab(tabID)
-            XCTAssertEqual(env.activeTabID, tabID, "A deliberately chosen cross-Space row must select its tab.")
-            return
         case .activateFavoriteResult(let favorite):
             env.activateFavorite(favorite, in: activeSpaceID)
         case .runAction:
@@ -279,14 +274,14 @@ final class CommandBarCommitTests: XCTestCase {
 
     // MARK: - 5. Partial domains: "google.c" (reported defect)
     //
-    // topIntent(for:mode:) is rows.first.kind.activationIntent. CommandBarView's
-    // commit(instant:) activates results[selectedIndex], and selectedIndex resets to 0 on every
-    // refresh — so rows.first is always the row the panel highlights, and Enter always activates
-    // exactly that row. Every space (spec: BrowserStore.defaultFavorites()) starts with a "Google"
-    // favourite at https://www.google.com, so "google.c" is a real, no-setup regression case: before
-    // the known-TLD gate, its hardcoded typedURL score (200) beat that favourite outright.
+    // topIntent(for:mode:) is rows.first.kind.activationIntent: the top-ranked row, which the user
+    // reaches by arrowing or clicking. Return no longer follows ranking; unless a row was chosen it
+    // submits the typed text (CommandBarEngine.returnAction). Every space (spec:
+    // BrowserStore.defaultFavorites()) starts with a "Google" favourite at https://www.google.com, so
+    // "google.c" is a real, no-setup ranking case: before the known-TLD gate, its hardcoded typedURL
+    // score (200) beat that favourite outright.
 
-    func test_partialDomainMatchingTheDefaultGoogleFavorite_theHighlightedRowGoesToTheRealDomain() throws {
+    func test_partialDomainMatchingTheDefaultGoogleFavorite_theTopRankedRowGoesToTheRealDomain() throws {
         let rows = CommandBarEngine.results(
             query: "google.c",
             mode: .newTab,
@@ -310,14 +305,19 @@ final class CommandBarCommitTests: XCTestCase {
 
         let before = env.state.tabs.count
         CommandBarActivation.activate(top, in: env)
-        XCTAssertEqual(env.state.tabs.count, before + 1, "Activating the highlighted row must open a real tab.")
+        XCTAssertEqual(env.state.tabs.count, before + 1, "Activating the chosen row must open a real tab.")
         XCTAssertTrue(env.state.tabs.values.contains { $0.url.host()?.hasSuffix("google.com") == true })
+
+        guard case .submitTypedText = CommandBarEngine.returnAction(results: rows, chosenRowID: nil, query: "google.c", instant: false) else {
+            return XCTFail("Return with no row chosen must submit the typed text, not the top-ranked row.")
+        }
+        XCTAssertEqual(CommandBarEngine.typedTextDestination("google.c", searchEngine: env.searchEngine), try expectedSearchURL(for: "google.c"))
     }
 
-    func test_partialDomainWithNoMatchAtAll_theHighlightedRowSearchesTheLiteralText() throws {
+    func test_partialDomainWithNoMatchAtAll_theTopRankedRowSearchesTheLiteralText() throws {
         let intent = try topIntent(for: "qzxnotarealdomain.c", mode: .newTab)
         guard case .searchGoogle(let text) = intent else {
-            return XCTFail("Expected the highlighted row for an unmatched domain to search, got \(intent).")
+            return XCTFail("Expected the top row for an unmatched domain to search, got \(intent).")
         }
         XCTAssertEqual(text, "qzxnotarealdomain.c")
     }

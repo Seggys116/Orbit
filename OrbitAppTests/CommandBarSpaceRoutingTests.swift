@@ -1,4 +1,4 @@
-//  Typing a URL must never move the user between Spaces; picking a cross-Space row must.
+//  Nothing the command bar offers or commits moves the user between Spaces.
 
 import XCTest
 @testable import Orbit
@@ -58,8 +58,14 @@ final class CommandBarSpaceRoutingTests: XCTestCase {
         rows.map { "  [\(String(format: "%.1f", $0.score))] \($0.id) — \($0.title)" }.joined(separator: "\n")
     }
 
-    private func crossSpaceRow(in rows: [CommandResult]) -> CommandResult? {
-        rows.first { if case .tabInOtherSpace = $0.kind { return true } else { return false } }
+    // any row that would select a tab outside the current space
+    private func otherSpaceRow(in rows: [CommandResult]) -> CommandResult? {
+        let elsewhere = Set(env.state.tabs.values.filter { $0.spaceID != currentSpaceID }.map { "tab-\($0.id)" })
+        return rows.first { row in
+            if elsewhere.contains(row.id) { return true }
+            guard case .switchToTab(let tabID) = row.kind.activationIntent else { return false }
+            return env.tab(tabID)?.spaceID != currentSpaceID
+        }
     }
 
     // MARK: - Committing a URL stays put
@@ -91,10 +97,8 @@ final class CommandBarSpaceRoutingTests: XCTestCase {
     func test_partialDomainMatchingOnlyAnotherSpacesTab_isNeverTheDefaultRow() throws {
         openInOtherSpace()
         let rows = results("reporting")
+        XCTAssertNil(otherSpaceRow(in: rows), "A tab in another Space was offered:\n\(describe(rows))")
         let top = try XCTUnwrap(rows.first)
-        if case .tabInOtherSpace = top.kind {
-            return XCTFail("A tab in another Space held the default selection, so Enter alone would jump Spaces:\n\(describe(rows))")
-        }
         guard case .searchSuggestion(let text) = top.kind, text == "reporting" else {
             return XCTFail("The default row must be what the user typed:\n\(describe(rows))")
         }
@@ -126,23 +130,17 @@ final class CommandBarSpaceRoutingTests: XCTestCase {
         XCTAssertEqual(env.activeSpace?.id, currentSpaceID)
     }
 
-    // MARK: - Cross-Space search still works, deliberately
+    // MARK: - Another Space's tabs are never offered
 
-    func test_crossSpaceTabIsStillFound_andNamesTheSpaceItLivesIn() throws {
-        let otherTabID = openInOtherSpace()
-        let rows = results("reporting")
-        let row = try XCTUnwrap(
-            crossSpaceRow(in: rows),
-            "Search must still span every Space — the other Space's tab was not offered at all:\n\(describe(rows))"
-        )
-
-        guard case .tabInOtherSpace(let tabID, let spaceID) = row.kind else { return XCTFail("Unreachable.") }
-        XCTAssertEqual(tabID, otherTabID)
-        XCTAssertEqual(spaceID, otherSpaceID)
-        XCTAssertEqual(
-            row.subtitle, "Other · reporting.example.com",
-            "A row that would move the user must say which Space it belongs to."
-        )
+    func test_aTabInAnotherSpaceIsNeverOffered() throws {
+        openInOtherSpace()
+        for query in ["reporting", "Quarterly Reporting", "reporting.example.com", "Other"] {
+            let rows = results(query)
+            XCTAssertNil(
+                otherSpaceRow(in: rows),
+                "\"\(query)\" offered a page from another Space:\n\(describe(rows))"
+            )
+        }
     }
 
     private func recordVisit(url: URL, title: String) async -> Bool {
@@ -156,49 +154,42 @@ final class CommandBarSpaceRoutingTests: XCTestCase {
         return false
     }
 
-    func test_historyMatchOutranksCrossSpaceRowForTheSamePage() async throws {
-        openInOtherSpace()
+    func test_aPageOpenInAnotherSpaceIsStillOfferedAsHistoryThatOpensHere() async throws {
+        let otherTabID = openInOtherSpace()
         let recorded = await recordVisit(url: pageURL, title: "Reporting Dashboard")
         XCTAssertTrue(recorded, "History never recorded the visit, so the assertion below would be vacuous.")
 
         let rows = results("reporting")
-        let historyIndex = try XCTUnwrap(
-            rows.firstIndex { if case .history = $0.kind { return true } else { return false } },
-            "A previously visited page was hidden by the other Space's open tab:\n\(describe(rows))"
+        XCTAssertNil(otherSpaceRow(in: rows), "The other Space's tab must not be offered:\n\(describe(rows))")
+        let row = try XCTUnwrap(
+            rows.first { if case .history = $0.kind { return true } else { return false } },
+            "A previously visited page must still be offered as history:\n\(describe(rows))"
         )
-        let crossIndex = try XCTUnwrap(rows.firstIndex { if case .tabInOtherSpace = $0.kind { return true } else { return false } })
-        XCTAssertLessThan(historyIndex, crossIndex, "History must rank above Switch to Space:\n\(describe(rows))")
-    }
 
-    func test_queryExactlyNamingTheSpace_stillLetsItsTabLeadHistory() async throws {
-        let tabID = env.openTab(url: pageURL, in: otherSpaceID, activate: false)
-        env.renameTab(tabID, to: "Other")
-        let recorded = await recordVisit(url: pageURL, title: "Other")
-        XCTAssertTrue(recorded)
-
-        let rows = results("Other")
-        let historyIndex = rows.firstIndex { if case .history = $0.kind { return true } else { return false } }
-        let crossIndex = try XCTUnwrap(rows.firstIndex { if case .tabInOtherSpace = $0.kind { return true } else { return false } })
-        if let historyIndex {
-            XCTAssertLessThan(crossIndex, historyIndex, "An exact Space name must keep the Space switch ahead:\n\(describe(rows))")
-        }
-    }
-
-    func test_choosingTheCrossSpaceRow_switchesSpaceAndSelectsThatTab() throws {
-        let otherTabID = openInOtherSpace()
-        let row = try XCTUnwrap(crossSpaceRow(in: results("reporting")))
-
-        guard case .switchToSpaceAndTab(let targetSpaceID, let targetTabID) = row.kind.activationIntent else {
-            return XCTFail("A cross-Space row must activate as an explicit Space switch, got \(row.kind.activationIntent).")
-        }
-        XCTAssertEqual(targetSpaceID, otherSpaceID)
-        XCTAssertEqual(targetTabID, otherTabID)
-
-        let before = env.state.tabs.count
         CommandBarActivation.activate(row, in: env)
 
-        XCTAssertEqual(env.activeSpace?.id, otherSpaceID, "Deliberately picking a result in another Space must take the user there.")
-        XCTAssertEqual(env.activeTabID, otherTabID)
-        XCTAssertEqual(env.state.tabs.count, before, "Switching to an existing tab must not open a duplicate.")
+        XCTAssertEqual(env.activeSpace?.id, currentSpaceID, "Choosing a history row must never move the user to another Space.")
+        let active = try XCTUnwrap(env.activeTabID.flatMap { env.tab($0) })
+        XCTAssertNotEqual(active.id, otherTabID)
+        XCTAssertEqual(active.spaceID, currentSpaceID)
+    }
+
+    func test_returnOnATypedDomainOpenElsewhere_navigatesTheCurrentTabHere() throws {
+        let otherTabID = env.openTab(url: URL(string: "https://example.com/path")!, in: otherSpaceID, activate: false)
+        let currentTabID = env.openTab(url: URL(string: "https://orbit.example.org/start")!, in: currentSpaceID)
+        env.commandBarMode = .editURL(env.tab(currentTabID)?.url)
+
+        let rows = results("example.com")
+        guard case .submitTypedText = CommandBarEngine.returnAction(results: rows, chosenRowID: nil, query: "example.com", instant: false) else {
+            return XCTFail("Return with no row chosen must submit the typed text:\n\(describe(rows))")
+        }
+        let before = env.state.tabs.count
+        XCTAssertTrue(CommandBarActivation.commitTypedText("example.com", siteEngine: nil, in: env, mode: env.commandBarMode))
+
+        XCTAssertEqual(env.activeSpace?.id, currentSpaceID)
+        XCTAssertEqual(env.activeTabID, currentTabID, "Return must load the typed address in the tab being edited.")
+        XCTAssertEqual(env.state.tabs.count, before, "Editing the address must not open a tab.")
+        XCTAssertEqual(env.tab(otherTabID)?.spaceID, otherSpaceID)
+        XCTAssertEqual(env.tab(otherTabID)?.url.absoluteString, "https://example.com/path", "The other Space's tab must be left alone.")
     }
 }

@@ -191,7 +191,11 @@ private struct LittleOrbitView: View {
             VStack(spacing: 0) {
                 ToolbarView(tab: tab, paneCapabilities: .littleOrbitWindow)
                 paneContent(for: tab)
+                    .accessibilityHidden(ReaderCoordinator.shared.session(for: tab.id)?.isPresented == true)
+                    .overlay { DarkModeRevealHost(tab: tab) }
+                    .overlay { ReaderPaneOverlay(tab: tab) }
             }
+            .overlay { ReadAloudMiniPlayerHost() }
             .paneCardChrome(isFocused: false)
             .padding(OrbitMetrics.cardInset)
         } else {

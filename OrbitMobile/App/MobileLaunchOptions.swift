@@ -13,6 +13,10 @@ struct MobileLaunchOptions {
         case collapsed
         case menu
         case temporary
+        // `-OrbitScene reader -OrbitPage URL`: the page, then its reader once the text has been extracted.
+        case reader
+        // `-OrbitScene boost -OrbitPage URL`: the page, then its Boost sheet once it has loaded.
+        case boost
     }
 
     var isDemo: Bool
@@ -58,7 +62,7 @@ struct MobileLaunchOptions {
         )
     }
 
-    func demoState() -> OrbitState { OrbitState.demo }
+    func demoState() -> OrbitState { OrbitState.demo.withDemoNoteBody().withDemoBoostEdits() }
 
     nonisolated static func frame(from text: String) -> CGRect? {
         let parts = text.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) }
@@ -83,12 +87,25 @@ struct MobileLaunchOptions {
             browser.store.switchToSpace(ordered[spaceIndex].id)
             browser.overviewSpaceID = ordered[spaceIndex].id
         }
+        var openedTabID: TabID?
         if let pageURL, let spaceID = browser.activeSpace?.id {
-            _ = browser.store.openTab(url: pageURL, in: spaceID)
+            openedTabID = browser.store.openTab(url: pageURL, in: spaceID)
         }
         switch scene {
         case .page, .menu:
             break
+        case .reader:
+            if let openedTabID {
+                Task { @MainActor [weak browser] in await browser?.openReaderWhenReady(openedTabID) }
+            }
+        case .boost:
+            if let openedTabID {
+                Task { @MainActor [weak browser] in
+                    try? await Task.sleep(for: .seconds(4))
+                    guard let browser, let tab = browser.store.tab(openedTabID) else { return }
+                    BoostCenter.shared.present(for: tab, in: browser)
+                }
+            }
         case .tabs:
             browser.presentation = .tabOverview
         case .command:

@@ -21,7 +21,8 @@ struct CommandSuggestion: Identifiable, Equatable {
     var score: Double
 }
 
-// ranks what the user typed against open tabs, favorites, history and the search engine's suggestions.
+// ranks what the user typed against the open tabs and favorites of the space the bar acts on, history and the search
+// engine's suggestions. tabs and favorites of any other space are never offered.
 @MainActor
 @Observable
 final class CommandBarModel {
@@ -29,10 +30,21 @@ final class CommandBarModel {
     private(set) var results: [CommandSuggestion] = []
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private unowned let browser: MobileBrowser
+    @ObservationIgnored private let spaceID: SpaceID?
 
-    init(browser: MobileBrowser, text: String) {
+    init(browser: MobileBrowser, request: CommandBarRequest) {
         self.browser = browser
-        self.text = text
+        self.text = request.initialText
+        switch request.target {
+        case .newTab(let spaceID):
+            self.spaceID = spaceID
+        case .currentTab(let tabID):
+            self.spaceID = browser.store.tab(tabID)?.spaceID ?? browser.activeSpace?.id
+        }
+    }
+
+    private var space: Space? {
+        spaceID.flatMap { browser.store.space($0) }
     }
 
     static func typedURL(_ raw: String) -> URL? {
@@ -52,15 +64,9 @@ final class CommandBarModel {
         return URL(string: "https://\(text)")
     }
 
-    // the url the return key opens: the address as typed, else a search.
-    func primaryURL() -> URL? {
-        if let first = results.first {
-            switch first.kind {
-            case .go(let url), .history(let url): return url
-            case .search(let query), .suggestion(let query): return browser.searchEngine.searchURL(for: query)
-            case .switchTab, .favorite: break
-            }
-        }
+    // the url the return key opens: exactly what was typed, as an address when it is one, else a search. no listed
+    // suggestion is ever taken in its place; a suggestion runs only when tapped.
+    func submittedURL() -> URL? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return Self.typedURL(trimmed) ?? browser.searchEngine.searchURL(for: trimmed)
@@ -120,7 +126,7 @@ final class CommandBarModel {
             score: out.isEmpty ? 900 : 300
         ))
         out += openTabResults(query: query)
-        if let space = browser.activeSpace {
+        if let space {
             for favorite in space.favorites {
                 guard let score = FuzzyMatcher.matchQuery(query, in: [favorite.title, favorite.url.host() ?? ""]) else { continue }
                 out.append(CommandSuggestion(id: "fav-\(favorite.id)", kind: .favorite(favorite.id, space.id), title: favorite.title, subtitle: "Favorite", symbol: "star", iconURL: favorite.url, score: 500 + score))
@@ -131,28 +137,26 @@ final class CommandBarModel {
 
     private func openTabResults(query: String) -> [CommandSuggestion] {
         var out: [CommandSuggestion] = []
-        for space in browser.spaces {
-            for id in space.pinned.flatMap(\.allTabIDs) + space.today {
-                guard let tab = browser.store.tab(id), id != browser.activeTab?.id else { continue }
-                let title = browser.pageState(for: id)?.title.isEmpty == false ? browser.pageState(for: id)!.title : tab.displayTitle
-                let score: Double
-                if query.isEmpty {
-                    guard space.id == browser.activeSpace?.id else { continue }
-                    score = tab.lastAccessedAt.timeIntervalSinceReferenceDate / 1e9
-                } else {
-                    guard let match = FuzzyMatcher.matchQuery(query, in: [title, tab.url.host() ?? "", tab.url.absoluteString]) else { continue }
-                    score = 450 + match
-                }
-                out.append(CommandSuggestion(
-                    id: "tab-\(id)",
-                    kind: .switchTab(id),
-                    title: title,
-                    subtitle: space.id == browser.activeSpace?.id ? "Switch to Tab" : "Switch to Tab in \(space.presentedName)",
-                    symbol: "arrow.right.square",
-                    iconURL: tab.url,
-                    score: score
-                ))
+        guard let space else { return [] }
+        for id in space.pinned.flatMap(\.allTabIDs) + space.today {
+            guard let tab = browser.store.tab(id), tab.spaceID == space.id, id != browser.activeTab?.id else { continue }
+            let title = browser.pageState(for: id)?.title.isEmpty == false ? browser.pageState(for: id)!.title : tab.displayTitle
+            let score: Double
+            if query.isEmpty {
+                score = tab.lastAccessedAt.timeIntervalSinceReferenceDate / 1e9
+            } else {
+                guard let match = FuzzyMatcher.matchQuery(query, in: [title, tab.url.host() ?? "", tab.url.absoluteString]) else { continue }
+                score = 450 + match
             }
+            out.append(CommandSuggestion(
+                id: "tab-\(id)",
+                kind: .switchTab(id),
+                title: title,
+                subtitle: "Switch to Tab",
+                symbol: "arrow.right.square",
+                iconURL: tab.url,
+                score: score
+            ))
         }
         return Array(Self.ranked(out).prefix(query.isEmpty ? 6 : 5))
     }
@@ -288,7 +292,7 @@ struct CommandBarView: View {
             }
         }
         .onAppear {
-            let created = CommandBarModel(browser: browser, text: request.initialText)
+            let created = CommandBarModel(browser: browser, request: request)
             model = created
             created.refresh()
             focused = true
@@ -311,7 +315,7 @@ struct InlineCommandBar: View {
     init(request: CommandBarRequest, glass: Namespace.ID, browser: MobileBrowser) {
         self.request = request
         self.glass = glass
-        _model = State(initialValue: CommandBarModel(browser: browser, text: request.initialText))
+        _model = State(initialValue: CommandBarModel(browser: browser, request: request))
     }
 
     var body: some View {
@@ -408,17 +412,9 @@ extension MobileBrowser {
         withAnimation(MobileMotion.morph) { commandBar = nil }
     }
 
+    // return submits the typed text into the request's tab or space; it never switches tabs.
     func submitCommand(_ model: CommandBarModel, for request: CommandBarRequest) {
-        if let first = model.results.first {
-            switch first.kind {
-            case .switchTab, .favorite:
-                performCommand(first, for: request)
-                return
-            default:
-                break
-            }
-        }
-        guard let url = model.primaryURL() else { return }
+        guard let url = model.submittedURL() else { return }
         open(url, for: request, typed: true)
     }
 
@@ -430,7 +426,6 @@ extension MobileBrowser {
             if let url = searchEngine.searchURL(for: query) { open(url, for: request, typed: true) }
         case .switchTab(let id):
             dismissCommandBar()
-            if let spaceID = store.tab(id)?.spaceID, spaceID != activeSpace?.id { switchSpace(spaceID) }
             select(id)
         case .favorite(let id, let spaceID):
             dismissCommandBar()

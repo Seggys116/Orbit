@@ -103,12 +103,7 @@ enum ZapEngine {
         label.textContent = el.tagName.toLowerCase() + (cls.length ? '.' + cls.slice(0, 2).join('.') : '');
       }
 
-      function onClick(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        var el = window.__orbitZapHoverTarget || document.elementFromPoint(e.clientX, e.clientY);
-        if (!el) return false;
+      function pick(el) {
         var ladder = generalizationLadder(el);
         var r = el.getBoundingClientRect();
         window.__orbitZapPick = JSON.stringify({
@@ -116,14 +111,46 @@ enum ZapEngine {
           tag: el.tagName.toLowerCase(),
           rect: { x: r.left, y: r.top, w: r.width, h: r.height }
         });
+      }
+
+      function onClick(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        var el = window.__orbitZapHoverTarget || document.elementFromPoint(e.clientX, e.clientY);
+        if (!el) return false;
+        pick(el);
         return false;
+      }
+
+      // a tap picks what is under the finger; a touch that moves is a scroll and picks nothing.
+      var touchStart = null;
+      function onTouchStart(e) {
+        var t = e.touches[0];
+        touchStart = t ? { x: t.clientX, y: t.clientY } : null;
+      }
+      function onTouchEnd(e) {
+        var t = e.changedTouches[0];
+        if (!t || !touchStart) return;
+        var moved = Math.abs(t.clientX - touchStart.x) + Math.abs(t.clientY - touchStart.y);
+        touchStart = null;
+        if (moved > 10) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onMove({ clientX: t.clientX, clientY: t.clientY });
+        var el = window.__orbitZapHoverTarget;
+        if (el) pick(el);
       }
 
       document.addEventListener('mousemove', onMove, true);
       document.addEventListener('click', onClick, true);
+      document.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+      document.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
       window.__orbitZapCleanup = function() {
         document.removeEventListener('mousemove', onMove, true);
         document.removeEventListener('click', onClick, true);
+        document.removeEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+        document.removeEventListener('touchend', onTouchEnd, { capture: true, passive: false });
         overlay.remove();
         label.remove();
         var previewStyle = document.getElementById('__orbit_zap_preview_style__');

@@ -298,26 +298,50 @@ final class CommandBarRankingTests: XCTestCase {
         return (env, profile, home, other)
     }
 
-    func test_results_aTabInAnotherSpaceNeverLeadsAVisitedAddress() {
+    func test_results_neverOfferATabFromAnotherSpace() {
         let (env, profile, _, other) = makeTwoSpaceEnvironment()
         let tab = Tab(spaceID: other.id, section: .today, url: URL(string: "https://github.com/pulls")!, title: "GitHub - Pull Requests")
+        let pinned = Tab(spaceID: other.id, section: .pinned, url: URL(string: "https://work.example.com/board")!, title: "Work Board")
         env.state.tabs[tab.id] = tab
+        env.state.tabs[pinned.id] = pinned
         env.historyEntries = [
             HistoryEntry(url: URL(string: "https://github.com")!, title: "GitHub", visitedAt: Date().addingTimeInterval(-3600), profileID: profile.id),
         ]
 
-        let results = CommandBarEngine.results(query: "github", mode: .newTab, env: env, suggestions: [])
+        // "Work" is the other space's exact name, which used to let its tab lead
+        for query in ["github", "github.com/pulls", "pull requests", "work", "Work Board", "work.example.com"] {
+            let results = CommandBarEngine.results(query: query, mode: .newTab, env: env, suggestions: [])
+            let offered = results.compactMap { result -> TabID? in
+                if case .switchToTab(let id) = result.kind.activationIntent { return id }
+                return nil
+            }
+            let ids = Set(results.map(\.id))
+            XCTAssertFalse(offered.contains(tab.id) || ids.contains("tab-\(tab.id)"), "\"\(query)\" offered another Space's tab; results were \(results.map(\.title))")
+            XCTAssertFalse(offered.contains(pinned.id) || ids.contains("tab-\(pinned.id)"), "\"\(query)\" offered another Space's pinned tab; results were \(results.map(\.title))")
+        }
 
-        let tabIndex = results.firstIndex { if case .tabInOtherSpace = $0.kind { return true }; return false }
-        let historyIndex = results.firstIndex { if case .history = $0.kind { return true }; return false }
-        XCTAssertNotNil(tabIndex, "the other Space's tab should still be offered; results were \(results.map(\.title))")
-        XCTAssertNotNil(historyIndex, "the visited address should be offered; results were \(results.map(\.title))")
-        if let tabIndex, let historyIndex {
-            XCTAssertLessThan(historyIndex, tabIndex)
-        }
-        if case .tabInOtherSpace = results.first?.kind {
-            XCTFail("Enter on typed text must not move the user to another Space")
-        }
+        let github = CommandBarEngine.results(query: "github", mode: .newTab, env: env, suggestions: [])
+        XCTAssertTrue(github.contains { if case .history = $0.kind { return true }; return false }, "history for a plain address is still offered; it opens here")
+    }
+
+    func test_results_neverOfferAFavouriteFromAnotherSpace() {
+        let env = AppEnvironment()
+        let personal = Profile(name: "Personal")
+        let work = Profile(name: "Work")
+        env.state.profiles = [personal, work]
+        let home = Space(name: "Home", profileID: personal.id)
+        var office = Space(name: "Office", profileID: work.id)
+        let elsewhere = Favorite(url: URL(string: "https://intranet.example.com")!, title: "Intranet")
+        office.favorites = [elsewhere]
+        env.state.spaces = [home, office]
+        env.state.activeSpaceID = home.id
+
+        let results = CommandBarEngine.results(query: "intranet", mode: .newTab, env: env, suggestions: [])
+
+        XCTAssertFalse(
+            results.contains { if case .favorite(let favorite) = $0.kind { return favorite.id == elsewhere.id }; return false },
+            "a favourite that lives only in another Space was offered; results were \(results.map(\.title))"
+        )
     }
 
     func test_results_anOpenTabInThisSpaceStillFollowsTheSiteRoot() {
@@ -339,22 +363,105 @@ final class CommandBarRankingTests: XCTestCase {
         }
     }
 
-    func test_results_aSpaceNamedExactlyStillLeadsWithItsTab() {
-        let (env, profile, _, other) = makeTwoSpaceEnvironment()
-        let tab = Tab(spaceID: other.id, section: .today, url: URL(string: "https://workday.example.com/home")!, title: "Workday")
-        env.state.tabs[tab.id] = tab
+    // MARK: - Return submits what was typed
+
+    func test_return_typedDomainOpenInAnotherSpace_navigatesToTheTypedDomain() {
+        let (env, _, _, other) = makeTwoSpaceEnvironment()
+        let elsewhere = Tab(spaceID: other.id, section: .today, url: URL(string: "https://example.com/path")!, title: "Example Path")
+        env.state.tabs[elsewhere.id] = elsewhere
+
+        for mode in [CommandBarMode.newTab, .editURL(URL(string: "https://orbit.example.org/start")!)] {
+            let results = CommandBarEngine.results(query: "example.com", mode: mode, env: env, suggestions: [])
+            guard case .submitTypedText = CommandBarEngine.returnAction(results: results, chosenRowID: nil, query: "example.com", instant: false) else {
+                XCTFail("Return with no row chosen must submit the typed text in \(mode); results were \(results.map(\.title))")
+                continue
+            }
+        }
+        XCTAssertEqual(CommandBarEngine.typedTextDestination("example.com", searchEngine: .fallback)?.absoluteString, "https://example.com")
+    }
+
+    func test_return_typedDomainNeverTakesAMatchingTabOrHistoryRowThatRanksFirst() {
+        let (env, profile, home, _) = makeTwoSpaceEnvironment()
+        let local = Tab(spaceID: home.id, section: .today, url: URL(string: "https://github.com/pulls")!, title: "GitHub - Pull Requests")
+        env.state.tabs[local.id] = local
         env.historyEntries = [
-            HistoryEntry(url: URL(string: "https://workday.example.com")!, title: "Workday", visitedAt: Date().addingTimeInterval(-3600), profileID: profile.id),
+            HistoryEntry(url: URL(string: "https://github.com/notifications")!, title: "Notifications", visitCount: 40, profileID: profile.id, wasTyped: true),
         ]
 
-        let results = CommandBarEngine.results(query: "work", mode: .newTab, env: env, suggestions: [])
-
-        let tabIndex = results.firstIndex { if case .tabInOtherSpace = $0.kind { return true }; return false }
-        let historyIndex = results.firstIndex { if case .history = $0.kind { return true }; return false }
-        XCTAssertNotNil(tabIndex)
-        if let tabIndex, let historyIndex {
-            XCTAssertLessThan(tabIndex, historyIndex, "a query that is exactly a Space's name is a request to go there")
+        for query in ["github", "github.co", "git"] {
+            let results = CommandBarEngine.results(query: query, mode: .newTab, env: env, suggestions: [])
+            guard case .submitTypedText = CommandBarEngine.returnAction(results: results, chosenRowID: nil, query: query, instant: false) else {
+                XCTFail("Return on \"\(query)\" ran a row the user never chose; results were \(results.map(\.title))")
+                continue
+            }
         }
+    }
+
+    func test_return_searchPhrase_searchesWithTheConfiguredEngine() {
+        let (env, _, _, _) = makeTwoSpaceEnvironment()
+        let results = CommandBarEngine.results(query: "how to make pasta", mode: .newTab, env: env, suggestions: ["how to make pasta dough"])
+        guard case .submitTypedText = CommandBarEngine.returnAction(results: results, chosenRowID: nil, query: "how to make pasta", instant: false) else {
+            return XCTFail("a search phrase must submit as typed")
+        }
+        XCTAssertEqual(
+            CommandBarEngine.typedTextDestination("how to make pasta", searchEngine: .fallback),
+            SearchEngine.fallback.searchURL(for: "how to make pasta")
+        )
+        XCTAssertNil(CommandBarEngine.typedTextDestination("   ", searchEngine: .fallback))
+    }
+
+    func test_return_runsARowTheUserChose() throws {
+        let (env, profile, home, _) = makeTwoSpaceEnvironment()
+        let local = Tab(spaceID: home.id, section: .today, url: URL(string: "https://example.com/path")!, title: "Example Path")
+        env.state.tabs[local.id] = local
+        env.historyEntries = [
+            HistoryEntry(url: URL(string: "https://example.com/docs")!, title: "Example Docs", profileID: profile.id),
+        ]
+        let results = CommandBarEngine.results(query: "example", mode: .newTab, env: env, suggestions: [])
+
+        let tabRow = try XCTUnwrap(results.first { if case .openTab = $0.kind { return true }; return false })
+        guard case .activate(let chosen, let instant) = CommandBarEngine.returnAction(results: results, chosenRowID: tabRow.id, query: "example", instant: false) else {
+            return XCTFail("a chosen row must run")
+        }
+        XCTAssertEqual(chosen.id, tabRow.id)
+        XCTAssertFalse(instant)
+        guard case .switchToTab(let id) = chosen.kind.activationIntent else { return XCTFail("the chosen tab row must switch to its tab") }
+        XCTAssertEqual(id, local.id)
+
+        let historyRow = try XCTUnwrap(results.first { if case .history = $0.kind { return true }; return false })
+        guard case .activate(let chosenHistory, _) = CommandBarEngine.returnAction(results: results, chosenRowID: historyRow.id, query: "example", instant: false) else {
+            return XCTFail("a chosen history row must run")
+        }
+        XCTAssertEqual(chosenHistory.id, historyRow.id)
+    }
+
+    func test_return_aChosenRowThatLeftTheListFallsBackToTheTypedText() {
+        let (env, _, _, _) = makeTwoSpaceEnvironment()
+        let results = CommandBarEngine.results(query: "example.com", mode: .newTab, env: env, suggestions: [])
+        guard case .submitTypedText = CommandBarEngine.returnAction(results: results, chosenRowID: "tab-gone", query: "example.com", instant: false) else {
+            return XCTFail("a chosen row that is no longer listed must not be replaced by whatever ranks first")
+        }
+    }
+
+    func test_return_shiftReturnStillInstantOpensTheTypedTextsOwnRow() throws {
+        let instantURL = URL(string: "https://example.com/instant")!
+        let verbatim = CommandResult(id: "search-pasta", kind: .searchSuggestion("pasta"), title: "pasta", symbolName: "magnifyingglass", score: 15, instantOpenURL: instantURL)
+        let history = CommandResult(id: "hist-1", kind: .history(HistoryEntry(url: URL(string: "https://pasta.example.com")!, title: "Pasta", profileID: UUID())), title: "Pasta", symbolName: "clock", score: 90)
+        guard case .activate(let row, let instant) = CommandBarEngine.returnAction(results: [history, verbatim], chosenRowID: nil, query: "pasta", instant: true) else {
+            return XCTFail("shift-return must instant-open the typed text's row")
+        }
+        XCTAssertEqual(row.id, verbatim.id)
+        XCTAssertTrue(instant)
+        guard case .submitTypedText = CommandBarEngine.returnAction(results: [history, verbatim], chosenRowID: nil, query: "pasta", instant: false) else {
+            return XCTFail("plain return must submit the typed text")
+        }
+    }
+
+    func test_defaultRowIndex_isTheTypedTextsRowWhereverRankingPutsIt() {
+        let verbatim = CommandResult(id: "search-x", kind: .searchSuggestion("x"), title: "x", symbolName: "magnifyingglass", score: 15)
+        let root = CommandResult(id: "site-root-x.com", kind: .history(HistoryEntry(url: URL(string: "https://x.com")!, title: "x.com", profileID: UUID())), title: "x.com", symbolName: "globe", score: 90)
+        XCTAssertEqual(CommandBarEngine.defaultRowIndex(in: [root, verbatim], query: "x"), 1)
+        XCTAssertEqual(CommandBarEngine.defaultRowIndex(in: [], query: "x"), 0)
     }
 
     // MARK: - Relevance: a subsequence in a long URL is not a match
@@ -725,11 +832,8 @@ final class CommandBarRankingTests: XCTestCase {
         }
     }
 
-    // The row CommandBarView highlights (selectedIndex, reset to 0 on every refresh) is always
-    // results[0]; commit(instant:) always activates results[selectedIndex]. Asserting against
-    // results.first?.kind.activationIntent is therefore exactly "what Enter does" for these cases —
-    // there is no second code path that could disagree with the highlighted row.
-    func test_results_topRowIsWhatEnterActivates_forThePartialDomainCases() {
+    // Ranking only: results.first is the top-ranked row the user can arrow or click to. Return does not follow it (see the Return section below).
+    func test_results_topRankedRow_forThePartialDomainCases() {
         let withHistory = AppEnvironment()
         let profile = Profile(name: "Personal")
         withHistory.state.profiles = [profile]
@@ -741,7 +845,7 @@ final class CommandBarRankingTests: XCTestCase {
         ]
         let withHistoryResults = CommandBarEngine.results(query: "google.c", mode: .newTab, env: withHistory, suggestions: [])
         guard case .navigate(let url) = withHistoryResults.first?.kind.activationIntent else {
-            XCTFail("Expected the highlighted row to navigate; got \(String(describing: withHistoryResults.first?.kind)).")
+            XCTFail("Expected the top row to navigate; got \(String(describing: withHistoryResults.first?.kind)).")
             return
         }
         XCTAssertEqual(url.host(), "google.com")
@@ -752,7 +856,7 @@ final class CommandBarRankingTests: XCTestCase {
         withoutHistory.state.activeSpaceID = space.id
         let withoutHistoryResults = CommandBarEngine.results(query: "google.c", mode: .newTab, env: withoutHistory, suggestions: [])
         guard case .searchGoogle(let text) = withoutHistoryResults.first?.kind.activationIntent else {
-            XCTFail("Expected the highlighted row to search; got \(String(describing: withoutHistoryResults.first?.kind)).")
+            XCTFail("Expected the top row to search; got \(String(describing: withoutHistoryResults.first?.kind)).")
             return
         }
         XCTAssertEqual(text, "google.c")

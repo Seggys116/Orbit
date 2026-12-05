@@ -93,7 +93,8 @@ struct PhoneChrome: View {
             // island themselves.
             .padding(.leading, isCommand ? (safe.leading > 0 ? 8 : 14) : safe.leading + (mode == .collapsed ? 0 : 14))
             .padding(.trailing, isCommand ? (safe.trailing > 0 ? 8 : 14) : safe.trailing + (mode == .collapsed ? 0 : 14))
-            .padding(.bottom, max(safe.bottom, 12) - (mode == .collapsed ? 6 : 2))
+            // typing keeps the bottom safe area instead: safe.bottom already holds the keyboard, so padding by it doubled it.
+            .padding(.bottom, isCommand ? 8 : max(safe.bottom, 12) - (mode == .collapsed ? 6 : 2))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .background {
                 if showsScrim {
@@ -107,7 +108,7 @@ struct PhoneChrome: View {
             }
         }
         // typing keeps the field above the keyboard; otherwise the chrome stays put and the keyboard covers it.
-        .ignoresSafeArea(isCommand ? .container : .all)
+        .ignoresSafeArea(isCommand ? .container : .all, edges: isCommand ? [.top, .horizontal] : .all)
         .animation(MobileMotion.bar, value: mode == .collapsed)
         .animation(MobileMotion.morph, value: mode == .home)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: holdTicks)
@@ -200,8 +201,10 @@ struct PhoneChrome: View {
     }
 
     private var pill: some View {
-        HStack(spacing: 0) {
+        let showsReader = browser.barSwipeOffset == 0 && ReaderAddressButton.isVisible(tab: tab, browser: browser)
+        return HStack(spacing: 0) {
             SlidingAddress(tab: tab, pageWidth: pageWidth)
+                .padding(.horizontal, showsReader ? 30 : 0)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
                 .contentShape(.rect)
@@ -221,6 +224,9 @@ struct PhoneChrome: View {
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity)
+        .overlay(alignment: .trailing) {
+            if showsReader { ReaderAddressButton(tab: tab).padding(.trailing, 2) }
+        }
         .overlay(alignment: .bottom) {
             if let live, live.isLoading {
                 ProgressBar(progress: live.progress)
@@ -287,6 +293,12 @@ struct PhoneChrome: View {
     // follow the finger exactly and hand its speed to the release spring. with the overview already up (the home paged
     // to inside it) the address only takes taps and holds.
     private func dragChanged(_ value: DragGesture.Value) {
+        // a finger of a pinch can land on the bar; with another finger down, or the page zooming, it is not a swipe
+        // on the bar, so it neither walks the tabs nor pulls the overview.
+        if MultiTouchMonitor.isMultiTouch || browser.webTabForActive()?.webView.scrollView.isZooming == true {
+            abandonDrag()
+            return
+        }
         let dx = value.translation.width
         let dy = value.translation.height
         if axis == nil {
@@ -311,6 +323,15 @@ struct PhoneChrome: View {
         case .ignored, nil:
             break
         }
+    }
+
+    private func abandonDrag() {
+        switch axis {
+        case .horizontal: browser.cancelBarSwipe()
+        case .vertical: browser.cancelOverviewPull()
+        case .ignored, nil: break
+        }
+        axis = .ignored
     }
 
     private func dragEnded(_ value: DragGesture.Value) {
@@ -472,6 +493,8 @@ struct PageActions: View {
                 Button("Find on Page", systemImage: "doc.text.magnifyingglass") {
                     browser.webTabForActive()?.webView.findInteraction?.presentFindNavigator(showingReplace: false)
                 }
+                ReadingMenuItems(tab: tab)
+                BoostMenuItems(tab: tab)
                 Button("Request Desktop Website", systemImage: "desktopcomputer") { browser.toggleDesktopMode() }
                 PageFitMenuItems(tab: tab)
                 Button("Reload", systemImage: "arrow.clockwise") { browser.webTabForActive()?.webView.reload() }
@@ -638,6 +661,35 @@ struct PageActionsPanel: View {
                     PanelRow(title: "Find on Page", symbol: "doc.text.magnifyingglass") {
                         onDismiss()
                         browser.webTabForActive()?.webView.findInteraction?.presentFindNavigator(showingReplace: false)
+                    }
+                    if let tab {
+                        let reading = ReadingActions(browser: browser, tab: tab)
+                        if reading.isWebPage {
+                            PanelRow(title: reading.readerTitle, symbol: reading.readerSymbol,
+                                     detail: reading.isReaderOpen ? nil : reading.readerBlocker) {
+                                onDismiss()
+                                reading.toggleReader()
+                            }
+                            .disabled(!reading.isReaderOpen && reading.readerBlocker != nil)
+                            PanelRow(title: reading.readAloudTitle, symbol: reading.readAloudSymbol, detail: reading.readAloudBlocker) {
+                                onDismiss()
+                                reading.toggleReadAloud()
+                            }
+                            .disabled(reading.readAloudBlocker != nil)
+                        }
+                        if let host = BoostCenter.host(for: tab, in: browser) {
+                            let active = browser.services.boostStore.boosts(forHost: host).filter(\.isEnabled).count
+                            PanelRow(title: "Boost", symbol: "paintbrush.pointed", detail: active > 0 ? "\(active) on" : nil) {
+                                onDismiss()
+                                BoostCenter.shared.present(for: tab, in: browser)
+                            }
+                        }
+                        if reading.darkModeHost != nil {
+                            PanelRow(title: "Dark Mode", symbol: "moon", isChecked: reading.isDarkModeOn) {
+                                onDismiss()
+                                reading.toggleDarkMode()
+                            }
+                        }
                     }
                     if let live = browser.webTabForActive() {
                         let isDesktop = live.webView.configuration.defaultWebpagePreferences.preferredContentMode == .desktop
@@ -806,9 +858,13 @@ private struct RoundAction: View {
 }
 
 private struct PanelRow: View {
+    @Environment(\.isEnabled) private var isEnabled
     var title: String
     var symbol: String
     var role: ButtonRole? = nil
+    // a line under the title, for why a row is unavailable.
+    var detail: String? = nil
+    var isChecked = false
     var action: () -> Void
 
     var body: some View {
@@ -817,14 +873,27 @@ private struct PanelRow: View {
                 Image(systemName: symbol)
                     .font(.system(size: 16, weight: .medium))
                     .frame(width: 24)
-                Text(title).font(.body)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.body)
+                    if let detail {
+                        Text(detail).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer(minLength: 0)
+                if isChecked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.tint)
+                }
             }
             .foregroundStyle(role == .destructive ? AnyShapeStyle(Color.red) : AnyShapeStyle(HierarchicalShapeStyle.primary))
             .padding(.horizontal, 16)
+            .padding(.vertical, detail == nil ? 0 : 6)
             .frame(minHeight: 46)
+            .opacity(isEnabled ? 1 : 0.45)
             .contentShape(.rect)
         }
+        .accessibilityAddTraits(isChecked ? .isSelected : [])
         .buttonStyle(PressableStyle())
     }
 }

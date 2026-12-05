@@ -25,12 +25,7 @@ public final class ContentBlockingController: ObservableObject {
     public let blocker = ContentBlocker()
     private let store: FilterListStore
     private let defaults: UserDefaults
-    private weak var engine: (any BrowserEngine)?
-
-    private struct WeakSessionBox {
-        weak var session: (any EngineSession)?
-    }
-    private var sessions: [ObjectIdentifier: WeakSessionBox] = [:]
+    private(set) var binding: (any ContentBlockerBinding)?
 
     private var initialCacheLoadTask: Task<Void, Never>?
     private var engineReportObserver: NSObjectProtocol?
@@ -122,24 +117,16 @@ public final class ContentBlockingController: ObservableObject {
 
     // MARK: - Engine binding
 
-    public func attach(engine: any BrowserEngine, sessions newSessions: [any EngineSession]) async {
-        self.engine = engine
-        engineSupportsContentBlocking = engine.capabilities.contains(.contentBlocking)
-        engineCanCountBlockedRequests = engine.capabilities.contains(.blockedRequestCounts)
-        sessions = sessions.filter { $0.value.session != nil }
-        for session in newSessions {
-            self.sessions[ObjectIdentifier(session)] = WeakSessionBox(session: session)
-        }
+    public func attach(binding newBinding: any ContentBlockerBinding) async {
+        binding = newBinding
+        engineSupportsContentBlocking = newBinding.supportsContentBlocking
+        engineCanCountBlockedRequests = newBinding.canCountBlockedRequests
         await pushToEngine()
     }
 
     private func pushToEngine() async {
-        guard let engine, engineSupportsContentBlocking else { return }
-        let payload: ContentBlocker? = isEnabled ? blocker : nil
-        for box in sessions.values {
-            guard let session = box.session else { continue }
-            await engine.applyContentBlocker(payload, session: session)
-        }
+        guard let binding, engineSupportsContentBlocking else { return }
+        await binding.applyContentBlocker(isEnabled ? blocker : nil)
     }
 
     // MARK: - Settings
@@ -256,6 +243,15 @@ public final class ContentBlockingController: ObservableObject {
             if case .neverFetched = listStates[id] ?? .neverFetched { return true }
             return false
         }
+    }
+
+    /// Downloading and recompiling competes with the first page for the network and main actor. Cached lists are already
+    /// installed, so this waits for the first commit (or `deferral`) unless an enabled list was never fetched.
+    public func refreshWhenLaunchSettles(deferral: Duration) async {
+        if !hasMissingEnabledList {
+            await LaunchGate.shared.waitForFirstCommit(timeout: deferral)
+        }
+        await refresh()
     }
 
     @discardableResult

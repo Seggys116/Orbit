@@ -13,7 +13,16 @@ enum FeatureRegistration {
         installMedia(env)
         installCapture(env)
         installAssist(env)
+        installReaderAndDarkMode()
         installPasswords()
+    }
+
+    // MARK: - Reader, Read Aloud and per-site Dark Mode
+
+    private static func installReaderAndDarkMode() {
+        SiteDarkModeRuntime.shared.start()
+        ReaderCoordinator.shared.start()
+        Task { await KokoroModelStore.shared.refresh() }
     }
 
     // MARK: - Passwords

@@ -19,6 +19,8 @@ enum AssistSettings {
     static let fiveSecondPreviewsEnabledKey = "OrbitAssistFiveSecondPreviewsEnabled"
     static let chatGPTCommandBarEnabledKey = "OrbitAssistChatGPTCommandBarEnabled"
     static let instantLinksEnabledKey = "OrbitAssistInstantLinksEnabled"
+    static let darkModeRefinementEnabledKey = "OrbitAssistDarkModeRefinementEnabled"
+    static let readerEnabledKey = "OrbitAssistReaderEnabled"
 
     #if DEBUG
     static var defaults: UserDefaults = OrbitDefaults.standard
@@ -100,6 +102,18 @@ enum AssistSettings {
         set { defaults.set(newValue, forKey: fiveSecondPreviewsEnabledKey) }
     }
 
+    /// Only when Apple Intelligence is unavailable: the provider then proposes the dark mode corrections.
+    static var isDarkModeRefinementEnabled: Bool {
+        get { isEnabled && storedFlag(darkModeRefinementEnabledKey) }
+        set { defaults.set(newValue, forKey: darkModeRefinementEnabledKey) }
+    }
+
+    /// Only when Apple Intelligence is unavailable: the provider then builds Reader summaries and filters filler.
+    static var isReaderEnabled: Bool {
+        get { isEnabled && storedFlag(readerEnabledKey) }
+        set { defaults.set(newValue, forKey: readerEnabledKey) }
+    }
+
     // MARK: Per-feature switches that need no provider
 
     /// Deliberately excluded from `isAnyFeatureLive`, which means "a model will be called" — neither of these two calls one.
@@ -123,7 +137,9 @@ enum AssistSettings {
                 || isTidyTabsEnabled
                 || isTidyTabTitlesEnabled
                 || isTidyDownloadsEnabled
-                || isFiveSecondPreviewsEnabled)
+                || isFiveSecondPreviewsEnabled
+                || isDarkModeRefinementEnabled
+                || isReaderEnabled)
     }
 }
 

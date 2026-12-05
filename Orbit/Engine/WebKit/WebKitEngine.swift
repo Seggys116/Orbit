@@ -912,7 +912,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
         content.addScriptMessageHandler(pageResourceBridge, contentWorld: .page, name: "orbitExtensionResource")
         content.add(navigationEventBridge, name: WebKitNavigationEventBridge.handlerName)
         content.add(webRequestSocketProbe, name: WebKitWebRequestSocketProbe.handlerName)
-        installScripts(on: content)
+        installScripts(on: content, persistentSession: session.isPersistent)
         contentBlocking.install(on: content)
         configuration.userContentController = content
         return configuration
@@ -955,14 +955,14 @@ final class WebKitEngine: NSObject, BrowserEngine {
         return configuration
     }
 
-    func installScripts(on content: WKUserContentController) {
+    func installScripts(on content: WKUserContentController, persistentSession: Bool = true) {
         content.removeAllUserScripts()
         content.addUserScript(bootstrapUserScript)
         content.addUserScript(navigationUserScript)
         // Every frame pays for this script, so it is installed only while an extension could consume its reports.
         webRequestSocketProbeInstalled = services.anyExtensionMayUseWebRequest
         if webRequestSocketProbeInstalled { content.addUserScript(webRequestSocketUserScript) }
-        for script in userScripts {
+        for script in userScripts where script.sessionScope.includes(persistent: persistentSession) {
             content.addUserScript(compiledUserScript(for: script))
         }
     }
@@ -1481,35 +1481,21 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }
 
     private static func userScript(_ script: UserScript, marker: String = "") -> WKUserScript {
-        let source: String
-        if script.kind == .stylesheet {
-            let encoded = JavaScriptLiteral.string(script.source)
-            let injection = "(function(){var style=document.createElement('style');style.textContent=\(encoded);(document.head||document.documentElement).appendChild(style);})();"
-            source = Self.scoped(injection, patterns: script.matchPatterns)
-        } else {
-            source = Self.scoped(script.source, patterns: script.matchPatterns)
+        let source = UserScriptSource.wrapped(script)
+        let injectionTime: WKUserScriptInjectionTime = script.injectionTime == .documentStart ? .atDocumentStart : .atDocumentEnd
+        if let world = script.contentWorld {
+            return WKUserScript(
+                source: marker + source,
+                injectionTime: injectionTime,
+                forMainFrameOnly: !script.allFrames,
+                in: WKContentWorld.world(name: world)
+            )
         }
         return WKUserScript(
             source: marker + source,
-            injectionTime: script.injectionTime == .documentStart ? .atDocumentStart : .atDocumentEnd,
+            injectionTime: injectionTime,
             forMainFrameOnly: !script.allFrames
         )
-    }
-
-    // A host-limited script must not run on every page.
-    private static func scoped(_ source: String, patterns: [String]) -> String {
-        if patterns.contains("<all_urls>") || patterns.contains("*://*/*") { return source }
-        let hosts = patterns.compactMap(patternHost)
-        guard !hosts.isEmpty else { return source }
-        let predicate = hosts.map { "location.hostname===\(JavaScriptLiteral.string($0))" }.joined(separator: "||")
-        return "(function(){if(!(\(predicate)))return;\(source)})();"
-    }
-
-    private static func patternHost(_ pattern: String) -> String? {
-        guard let scheme = pattern.range(of: "://") else { return nil }
-        let host = pattern[scheme.upperBound...].prefix { $0 != "/" && $0 != "*" }
-        guard !host.isEmpty, host != "*" else { return nil }
-        return String(host)
     }
 
     private static let bootstrapSource = """

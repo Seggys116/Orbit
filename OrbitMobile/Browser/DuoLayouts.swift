@@ -191,7 +191,7 @@ struct DuoTabletopBrowserView: View {
                     let columns = sideColumns()
                     DuoPanes(fold: fold, size: size, safe: safe) {
                         ZStack {
-                            StatusBarFill(theme: space.presentedTheme(for: colorScheme), themeColor: browser.pageState(for: tab?.id)?.chromeColor)
+                            StatusBarFill(theme: space.presentedTheme(for: colorScheme), tint: browser.topTint(followingBarSwipe: false))
                             PageSurface(
                                 space: space,
                                 tab: tab,

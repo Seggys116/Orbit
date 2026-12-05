@@ -69,12 +69,14 @@ final class PageFitCoordinator {
                 if Task.isCancelled { return }
             }
             await fit(tab)
+            await fitRows(tab)
             // the camera wrap measures the fitted layout, so it follows every fit.
             if !Task.isCancelled { CameraWrapCoordinator.shared.layoutDidSettle(tab) }
             guard recheck, !Task.isCancelled else { return }
             try? await Task.sleep(for: Self.lateLayoutDelay)
             guard !Task.isCancelled else { return }
             await fit(tab)
+            await fitRows(tab)
             if !Task.isCancelled { CameraWrapCoordinator.shared.layoutDidSettle(tab) }
         }
     }
@@ -95,12 +97,12 @@ final class PageFitCoordinator {
 
         guard settings.isEnabled else {
             statuses[id] = .disabled
-            if hadStyle { await inject(.empty, into: tab) }
+            if hadStyle { await unfit(tab) }
             return
         }
         guard !settings.showsOriginal(host: host) else {
             statuses[id] = .original
-            await inject(.empty, into: tab)
+            await unfit(tab)
             return
         }
 
@@ -109,9 +111,10 @@ final class PageFitCoordinator {
         do {
             result = try await PageFitProbe.run(in: tab.webView)
             // reflow first, then measure the reflowed layout: its overflow is what the remaining rules must fix.
-            if result.wantsReflow, !result.orbitReflowed {
+            if result.wantsDeviceWidth, !result.orbitReflowed {
                 var reflow = PageFitCSS.empty
                 reflow.reflows = true
+                reflow.reflowsText = result.wantsReflow
                 try await PageFitProbe.inject(reflow, in: tab.webView)
                 try await Task.sleep(for: .milliseconds(350))
                 guard isCurrent(tab, url: url) else { return }
@@ -171,8 +174,31 @@ final class PageFitCoordinator {
             : .fitted(ruleCount: css.ruleCount, usedAppleIntelligence: usedAppleIntelligence)
     }
 
+    // a top row whose items overlap or overflow lets its text field narrow, in every layout and whether or not a
+    // camera sits over the page; with page fit off, or the site shown as original, the page keeps its own rows.
+    private func fitRows(_ tab: WebTab) async {
+        guard !Task.isCancelled, let host = Self.host(of: tab.webView.url) else { return }
+        let enabled = settings.isEnabled && !settings.showsOriginal(host: host)
+        do {
+            let rows = try await PageFitProbe.fitRows(in: tab.webView, enabled: enabled)
+            if rows > 0 { Self.logger.debug("fitted \(rows) top rows on \(host, privacy: .public)") }
+        } catch {
+            Self.logger.error("row fit failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func isCurrent(_ tab: WebTab, url: URL) -> Bool {
         !Task.isCancelled && tab.webView.url == url
+    }
+
+    // webkit keeps the scale a removed viewport tag gave the page, so once orbit's tag comes out only a fresh load
+    // shows the page as it ships; that load finds the fit off and leaves it alone.
+    private func unfit(_ tab: WebTab) async {
+        do {
+            if try await PageFitProbe.inject(.empty, in: tab.webView) { tab.webView.reload() }
+        } catch {
+            Self.logger.error("inject failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func inject(_ css: PageFitCSS, into tab: WebTab) async {

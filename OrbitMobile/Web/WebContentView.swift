@@ -15,6 +15,7 @@ struct WebContentView: UIViewRepresentable {
 
     func updateUIView(_ container: WebContainerView, context: Context) {
         container.show(webTab.webView)
+        container.webTab = webTab
         container.onWidthChange = { [weak webTab] in
             guard let webTab else { return }
             PageFitCoordinator.shared.viewportDidChange(webTab)
@@ -33,6 +34,7 @@ struct WebContentView: UIViewRepresentable {
 
 final class WebContainerView: UIView, UIGestureRecognizerDelegate {
     private weak var current: WKWebView?
+    weak var webTab: WebTab?
     private var lastWidth: CGFloat = 0
     var onWidthChange: (() -> Void)?
 
@@ -42,6 +44,7 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
     private let edgePan = UIPanGestureRecognizer()
     private let backdrop = UIView()
     private var swipeDirection: CGFloat = 0
+    private var swipeToken = 0
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     override init(frame: CGRect) {
@@ -89,6 +92,7 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
             // the side it started from sets the direction; the first movement can still read zero.
             let start = pan.location(in: self).x - dx
             swipeDirection = start <= bounds.width / 2 ? 1 : -1
+            swipeToken = webTab?.beginHistorySwipe(back: (swipeDirection > 0) == isLeftToRight()) ?? 0
             insertSubview(backdrop, belowSubview: webView)
             backdrop.frame = bounds
             feedback.prepare()
@@ -96,6 +100,7 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
             let travel = swipeDirection > 0 ? max(dx, 0) : min(dx, 0)
             webView.transform = CGAffineTransform(translationX: travel, y: 0)
             backdrop.alpha = 1 - min(abs(travel) / max(bounds.width, 1), 1)
+            webTab?.moveHistorySwipe(abs(travel) / max(bounds.width, 1))
         case .ended, .cancelled, .failed:
             let travel = webView.transform.tx
             let velocity = pan.velocity(in: self).x
@@ -105,10 +110,13 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
             if committed {
                 feedback.impactOccurred()
                 let goesBack = (swipeDirection > 0) == isLeftToRight()
+                let token = swipeToken
+                webTab?.releaseHistorySwipe(committed: true, duration: 0.22)
                 UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
                     webView.transform = CGAffineTransform(translationX: self.swipeDirection * self.bounds.width, y: 0)
                     self.backdrop.alpha = 0
                 } completion: { _ in
+                    self.webTab?.landHistorySwipe(committed: true, token: token)
                     if goesBack { webView.goBack() } else { webView.goForward() }
                     webView.alpha = 0
                     webView.transform = .identity
@@ -116,10 +124,13 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
                     self.backdrop.removeFromSuperview()
                 }
             } else {
+                let token = swipeToken
+                webTab?.releaseHistorySwipe(committed: false, duration: 0.28)
                 UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0) {
                     webView.transform = .identity
                     self.backdrop.alpha = 0
                 } completion: { _ in
+                    self.webTab?.landHistorySwipe(committed: false, token: token)
                     self.backdrop.removeFromSuperview()
                 }
             }
@@ -137,6 +148,16 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
         if hadWidth { onWidthChange?() }
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let webTab, webTab.webView.superview === self else { return }
+        if window == nil {
+            webTab.state.needsRepaint = true
+        } else {
+            webTab.awaitRepaint()
+        }
+    }
+
     func show(_ webView: WKWebView) {
         guard current !== webView else { return }
         current?.removeFromSuperview()
@@ -150,5 +171,36 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
             webView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         current = webView
+    }
+}
+
+extension WebTab {
+    // three animation frames inside the page: webkit has painted it and handed the layers over for display.
+    private static let repaintScript = """
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    """
+
+    fileprivate func awaitRepaint() {
+        guard state.needsRepaint else { return }
+        state.repaintGeneration += 1
+        let generation = state.repaintGeneration
+        let finish = { [weak self] in
+            guard let self, state.repaintGeneration == generation, webView.window != nil else { return }
+            state.repaintGeneration += 1
+            state.needsRepaint = false
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await webView.callAsyncJavaScript(Self.repaintScript, contentWorld: .world(name: "OrbitChrome"))
+                finish()
+            } catch {
+                // a page that cannot run the check is uncovered by the timeout below instead.
+            }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            finish()
+        }
     }
 }

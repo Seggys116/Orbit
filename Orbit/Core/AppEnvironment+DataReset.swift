@@ -137,7 +137,12 @@ extension BrowserStore {
     @discardableResult
     func resetToFirstRun() -> OrbitState {
         recentlyClosedRecords.removeAll()
-        state = OrbitState()
+        // boosts, notes and easels have reset categories of their own; dropping them here would delete them everywhere
+        var fresh = OrbitState()
+        fresh.boosts = state.boosts
+        fresh.notes = state.notes
+        fresh.easels = state.easels
+        state = fresh
         bootstrapIfNeeded()
         try? saveNow()
         return state

@@ -106,6 +106,7 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
             // the window's safe area comes from the screen's, cropped to its frame, as BrowserRootView applies it.
             host.safeAreaRegions = .keyboard
         }
+        window.addGestureRecognizer(MultiTouchMonitor())
         window.makeKeyAndVisible()
         self.window = window
         // side by side windows are all active; the one taking key focus takes the live page of a tab both show.
@@ -331,6 +332,9 @@ struct BrowserRootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .passwordSavePrompt()
+        .overlay { ReadAloudMiniPlayerHost() }
+        .modifier(ReaderVoiceOverDriver())
         .animation(MobileMotion.standard, value: browser.commandBar)
         .pageDialogs()
         .modifier(StatusBarStyleDriver())
@@ -338,6 +342,7 @@ struct BrowserRootView: View {
             MobileSettingsView().environment(browser)
         }
         .downloadsSheet()
+        .boostSheet()
         .modifier(DemoWindowSafeArea(isActive: browser.launch.windowFrame != nil))
         .readsScreenGeometry()
         .background(SceneReader { browser.launch.applyOrientation(to: $0) })
@@ -401,9 +406,13 @@ private struct StatusBarStyleDriver: ViewModifier {
         let theme = browser.theme(for: browser.presentation == .tabOverview ? browser.overviewSpaceID : browser.activeSpace?.id, in: colorScheme)
         // the duo's tabletop pose runs the page up under the status bar, just as a phone does.
         let pageUnderStatusBar = sizeClass == .compact || posture.pose == .tabletop
-        if browser.commandBar == nil, browser.presentation == .page, pageUnderStatusBar,
-           let color = browser.pageState(for: browser.activeTab?.id)?.chromeColor {
-            return ThemeColor(color).luminance <= 0.55 ? .lightContent : .darkContent
+        if browser.commandBar == nil, browser.presentation == .page, pageUnderStatusBar {
+            let tint = browser.topTint(followingBarSwipe: browser.usesPhoneBar)
+            if let color = tint.dominant {
+                return ThemeColor(color).luminance <= 0.55 ? .lightContent : .darkContent
+            }
+            // the strip keeps its colour until the page reports one, so the text keeps its style with it.
+            if tint.holdsShownColor { return appearance.style }
         }
         return theme.isDarkSurface(for: colorScheme) ? .lightContent : .darkContent
     }

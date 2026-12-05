@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, data, profiles, passwords, assist, links, shortcuts, extensions, adBlocker, icloud
+    case general, data, profiles, passwords, assist, voices, reading, links, shortcuts, extensions, adBlocker, icloud
 
     var id: String { rawValue }
 
@@ -13,6 +13,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .profiles: return "Profiles"
         case .passwords: return "Passwords"
         case .assist: return "Assist"
+        case .voices: return "Voices"
+        case .reading: return "Reading"
         case .links: return "Links"
         // Display title only; case stays `shortcuts` — deep links depend on that spelling.
         case .shortcuts: return "Keybinds"
@@ -29,6 +31,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .profiles: return "person.crop.circle"
         case .passwords: return "key"
         case .assist: return "sparkles"
+        case .voices: return "waveform"
+        case .reading: return "book"
         case .links: return "arrow.triangle.branch"
         case .shortcuts: return "keyboard"
         case .extensions: return "puzzlepiece.extension"
@@ -179,6 +183,8 @@ struct SettingsRootView: View {
         case .profiles: ProfilesSettingsPane()
         case .passwords: PasswordsSettingsPane()
         case .assist: AssistSettingsPane()
+        case .voices: VoicesSettingsPane()
+        case .reading: ReadingSettingsPane()
         case .links: LinksSettingsPane()
         case .shortcuts: ShortcutsSettingsPane()
         case .extensions: ExtensionsSettingsPane()

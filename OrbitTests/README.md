@@ -148,6 +148,14 @@ contents.
 | `ReusedCalendarSources/` | `Orbit/Features/LiveCalendars/LiveCalendarModels.swift`, `LiveCalendarStore.swift`, `LiveCalendarCountdownPill.swift` | `LiveCalendarTests.swift` |
 | `ReusedGitHubLiveFolderSources/` | `Orbit/Features/GitHubLiveFolders/GitHubLiveFolderModels.swift`, `GitHubLiveFolderSource.swift`, `GitHubLiveFolderStore.swift` | `GitHubLiveFolderStoreTests.swift`, `GitHubLiveFolderSourceTests.swift`, `GitHubLiveFolderBackCompatDecodingTests.swift` |
 | `ReusedUpdaterSources/` | `Orbit/Core/UpdaterPreferences.swift`, `UpdaterStatus.swift` (Sparkle-free halves of the in-app updater — `UpdaterController.swift` itself is `#if canImport(Sparkle)` and cannot be reached from any test target; see `UpdaterPreferencesTests.swift`'s header) | `UpdaterPreferencesTests.swift`, `UpdaterStatusTests.swift` |
+| `ReusedReaderSources/` | `Orbit/Features/Reader/ReaderModels.swift`, `PageIntelligence.swift`, `ReaderSettings.swift`, `ReaderIngredientParser.swift`, `ReaderTemplateBuilder.swift`, `ReaderExtraction.swift`, `ReaderNoiseFilter.swift`, `ReaderRenderer.swift`, `ReaderStylesheet.swift`, `ReaderIntelligence.swift`; `Orbit/Features/SiteDarkMode/SiteDarkModeStore.swift`, `SiteDarkModeIntelligence.swift` | `ReaderIngredientParserTests.swift`, `ReaderTemplateBuilderTests.swift`, `ReaderExtractionTests.swift`, `ReaderNoiseFilterTests.swift`, `ReaderRendererTests.swift`, `ReaderIntelligenceTests.swift`, `SiteDarkModeTests.swift` (shared builders in `Support/ReaderFixtures.swift`) |
+
+The Reader set leaves three files out on purpose. `ReaderExtractionScript.swift` and
+`SiteDarkModeScript.swift` are JavaScript that only means something in a real page, so
+`OrbitAppTests/ReaderExtractionScriptLiveTests.swift`, `SiteDarkModeScriptLiveTests.swift` and
+`ReaderRendererLiveTests.swift` run them in WebKit through `@testable import Orbit`.
+`ReadAloudController.swift` drives `AVSpeechSynthesizer` and the `MediaPlayer` remote commands, which a
+host-less `xctest` process is no place for.
 
 Two notes on the Assist and Live Calendars sets, because both are the kind of
 thing the next person will otherwise rediscover the hard way:

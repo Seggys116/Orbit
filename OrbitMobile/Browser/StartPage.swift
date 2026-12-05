@@ -62,7 +62,7 @@ private struct MacOnlyPageNotice: View {
                 .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Open this on your Mac").font(.subheadline.weight(.semibold))
-                Text("Notes, Easels and other Orbit pages open in Orbit for Mac.")
+                Text("This Orbit page opens in Orbit for Mac.")
                     .font(.footnote)
                     .foregroundStyle(chrome.secondary)
             }

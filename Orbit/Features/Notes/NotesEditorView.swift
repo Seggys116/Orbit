@@ -19,6 +19,9 @@ struct NotesEditorView: View {
     // so the load's own title assignment doesn't get mistaken for a keystroke and re-saved as a rename.
     @State private var loadedTitle: String = ""
 
+    // the body this editor last loaded or saved; a different one in the store came from sync or another window
+    @State private var lastKnownBody = Data()
+
     // A fresh UUID, not noteID, so registration can't collide with another open note tab's own.
     @State private var flushRegistryToken = UUID()
 
@@ -51,6 +54,7 @@ struct NotesEditorView: View {
         .background(Color(nsColor: OrbitInternalPageChrome.surfaceNSColor))
         .orbitDocumentAppearance()
         .task(id: noteID) { load(for: noteID) }
+        .onChange(of: storedUpdatedAt) { _, _ in adoptStoreChange() }
         .onAppear {
             DocumentEditorFlushRegistry.shared.register(flushRegistryToken) {
                 flushPendingSaveIfNeeded()
@@ -112,6 +116,30 @@ struct NotesEditorView: View {
         .frame(width: 22, height: 22)
     }
 
+    // moves whenever the store takes a change, this editor's own or one from elsewhere
+    private var storedUpdatedAt: Date? {
+        env.noteStore.index.first { $0.id == noteID }?.updatedAt
+    }
+
+    private func adoptStoreChange() {
+        guard loadedNoteID == noteID else { return }
+        let outcome = NoteEditorAdoption.outcome(
+            stored: env.noteStore.note(noteID),
+            shownTitle: title,
+            lastKnownBody: lastKnownBody,
+            hasUnsavedEdit: controller.pendingNoteID == noteID
+        )
+        if let newTitle = outcome.title {
+            loadedTitle = newTitle
+            title = newTitle
+        }
+        if let newBody = outcome.body {
+            lastKnownBody = newBody
+            attributedText = NotesEditorView.decode(newBody) ?? NSAttributedString(string: "")
+            controller.documentGeneration &+= 1
+        }
+    }
+
     private func load(for id: UUID) {
         // Any edit still debounced for the previous note must land before this overwrites the state it lives in.
         flushPendingSaveIfNeeded()
@@ -129,12 +157,14 @@ struct NotesEditorView: View {
         guard let note = env.noteStore.note(id) else {
             title = ""
             loadedTitle = ""
+            lastKnownBody = Data()
             attributedText = NSAttributedString(string: "")
             controller.documentGeneration &+= 1
             return
         }
         title = note.title
         loadedTitle = note.title
+        lastKnownBody = note.bodyData
         attributedText = NotesEditorView.decode(note.bodyData) ?? NSAttributedString(string: "")
         controller.documentGeneration &+= 1
         loadedNoteID = id
@@ -172,10 +202,12 @@ struct NotesEditorView: View {
         guard let body else { return }
         controller.pendingNoteID = nil
         controller.detachedBody = nil
-        if let data = NotesEditorView.encode(body) {
-            env.noteStore.setBody(data, forNote: noteID)
+        guard let data = NotesEditorView.encode(body) else {
+            saveStatusLabel = "Not Saved"
+            return
         }
-        saveStatusLabel = "Saved"
+        if noteID == loadedNoteID { lastKnownBody = data }
+        saveStatusLabel = env.noteStore.setBody(data, forNote: noteID) ? "Saved" : "Not Saved"
     }
 
     // Order matters: flush the pending edit, then deregister (its closure captures this state), then break the onChange cycle.

@@ -85,4 +85,11 @@ nonisolated enum SystemPasswordPolicy {
         }
         return .nothing
     }
+
+    /// for a password manager that lists no logins to the browser (ios saves through `ASCredentialDataManager`, which tells a new login
+    /// from a changed one itself): every sign-in with a username, except one whose password the system's autofill put in unchanged.
+    static func unlistedSaveDecision(submission: PasswordSubmission, now: Date) -> SystemPasswordSaveDecision {
+        if submission.wasAutoFilled, !submission.isNewPassword { return .nothing }
+        return saveDecision(submission: submission, knownUsernames: [], filled: nil, now: now)
+    }
 }

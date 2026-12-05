@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import SwiftUI
 
 // Shared by EaselItemContentView and EaselExporter so canvas and export never drift apart.
@@ -63,6 +65,7 @@ enum EaselShapeGeometry {
 
     // MARK: - AppKit
 
+    #if os(macOS)
     static func nsBezierPath(
         kind: EaselItem.ShapeKind,
         lineWidth: CGFloat,
@@ -90,4 +93,5 @@ enum EaselShapeGeometry {
         path.lineJoinStyle = .round
         return path
     }
+    #endif
 }

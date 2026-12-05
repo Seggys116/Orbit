@@ -278,7 +278,7 @@ enum PasswordAutofillScript {
         var fields = fieldsIn(scope);
         var passwords = fields.filter(isPasswordInput);
         var kinds = passwords.map(function (field) { return passwordKind(field, passwords, scope); });
-        var out = { username: '', password: '', newPassword: false, step: 'full', usernameEl: null, passwordEl: null };
+        var out = { username: '', password: '', newPassword: false, autofilled: false, step: 'full', usernameEl: null, passwordEl: null };
         var pick = -1;
         for (var i = 0; i < passwords.length; i++) {
           if (kinds[i] === 'newPassword' && passwords[i].value && !isConfirmField(passwords[i])) { pick = i; break; }
@@ -290,6 +290,7 @@ enum PasswordAutofillScript {
           out.password = passwords[pick].value;
           out.newPassword = kinds[pick] === 'newPassword';
           out.passwordEl = passwords[pick];
+          try { out.autofilled = passwords[pick].matches(':-webkit-autofill'); } catch (e) {}
         }
         var users = fields.filter(function (field) {
           return !isPasswordInput(field) && field.value && textRole(field, fields, passwords, scope) === 'username';
@@ -309,7 +310,7 @@ enum PasswordAutofillScript {
         if (via !== 'removed' && lastSent.sig === signature && now - lastSent.time < 400) { return; }
         lastSent = { sig: signature, time: now };
         if (watch) { watch.submitted = true; watch.time = now; }
-        send({ t: 'submit', via: via, username: data.username, password: data.password, newPassword: !!data.newPassword, step: data.step });
+        send({ t: 'submit', via: via, username: data.username, password: data.password, newPassword: !!data.newPassword, autofilled: !!data.autofilled, step: data.step });
       }
 
       // MARK: - Reporting fields

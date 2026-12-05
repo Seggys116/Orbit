@@ -9,6 +9,8 @@ struct CommandBarView: View {
     @State private var query: String = ""
     @State private var results: [CommandResult] = []
     @State private var selectedIndex: Int = 0
+    // set only when the user picks a row with the arrow keys or the pointer; nil means return submits the typed text
+    @State private var chosenRowID: String?
     @State private var suggestions: [String] = []
     @State private var suggestionsTask: Task<Void, Never>?
     @State private var historySearchTask: Task<Void, Never>?
@@ -38,9 +40,9 @@ struct CommandBarView: View {
     nonisolated(unsafe) static var testResultsObserver: ((String, [CommandResult]) -> Void)?
     #endif
 
-    /// The top row is what Return opens, so warm its connection while the user is still reading the list.
-    private func preconnectToTopResult(of list: [CommandResult]) {
-        guard let top = list.first, case .navigate(let url) = top.kind.activationIntent else { return }
+    /// Warm the connection of the row Return would open while the user is still reading the list.
+    private func preconnectToReturnTarget() {
+        guard results.indices.contains(selectedIndex), case .navigate(let url) = results[selectedIndex].kind.activationIntent else { return }
         let live = env.webContents.values.compactMap { $0 as? WebKitWebContents }.filter { !$0.isClosed && !$0.isExtensionPage }
         // The active page, else a page on the profile a new tab uses; never a view of another profile.
         let defaultIdentifier = (env.engine?.defaultSession as? WebKitSession)?.identifier
@@ -51,10 +53,21 @@ struct CommandBarView: View {
 
     private func publish(_ newResults: [CommandResult], for text: String) {
         results = newResults
-        preconnectToTopResult(of: newResults)
+        reconcileSelection(for: text)
+        preconnectToReturnTarget()
         #if DEBUG
         Self.testResultsObserver?(text, newResults)
         #endif
+    }
+
+    // a chosen row keeps its highlight by identity as later passes reshuffle the list; when it drops out, the highlight returns to the typed text's row
+    private func reconcileSelection(for text: String) {
+        if let chosenRowID, let index = results.firstIndex(where: { $0.id == chosenRowID }) {
+            selectedIndex = index
+        } else {
+            chosenRowID = nil
+            selectedIndex = CommandBarEngine.defaultRowIndex(in: results, query: text)
+        }
     }
 
     /// Bookkeeping for the off-main scoring passes. A reference type so the passes can share it without invalidating the view.
@@ -449,6 +462,7 @@ struct CommandBarView: View {
         historySearchTask?.cancel()
         scoring.latest = nil
         scoring.pending = nil
+        chosenRowID = nil
 
         func makePlan() -> CommandBarEngine.Plan {
             let sources = env.historySources(matching: trimmed)
@@ -476,9 +490,8 @@ struct CommandBarView: View {
                 searchEngine: engine, siteSearch: siteSearch,
                 isChatGPTCommandBarAvailable: chatGPTAvailable, isInstantLinksEnabled: instantLinksEnabled
             ), for: text)
-            selectedIndex = 0
             // The async passes below deliberately do not raise a scroll request: they only widen a list the user may already be arrowing through.
-            requestScroll(to: 0)
+            requestScroll(to: selectedIndex)
         }
 
         historySearchTask = Task {
@@ -524,8 +537,7 @@ struct CommandBarView: View {
         publish(CommandBarEngine.assemble(plan, scored: scored, suggestions: suggestions), for: text)
         if scoring.pending != nil {
             scoring.pending = nil
-            selectedIndex = 0
-            requestScroll(to: 0)
+            requestScroll(to: selectedIndex)
         }
     }
 
@@ -556,6 +568,7 @@ struct CommandBarView: View {
     private func moveSelection(_ delta: Int) {
         guard showsResults else { return }
         selectedIndex = ((selectedIndex + delta) % results.count + results.count) % results.count
+        chosenRowID = results[selectedIndex].id
         requestScroll(to: selectedIndex)
     }
 
@@ -568,8 +581,9 @@ struct CommandBarView: View {
     private func pointerHover(_ phase: HoverPhase, over index: Int) {
         guard case .active(let location) = phase else { return }
         defer { lastPointerLocation = location }
-        guard Self.pointerDidMove(from: lastPointerLocation, to: location) else { return }
+        guard Self.pointerDidMove(from: lastPointerLocation, to: location), results.indices.contains(index) else { return }
         selectedIndex = index
+        chosenRowID = results[index].id
     }
 
     static func pointerDidMove(from previous: CGPoint?, to location: CGPoint) -> Bool {
@@ -615,7 +629,7 @@ struct CommandBarView: View {
         case .searchSuggestion(let text): query = text
         case .history(let entry): query = entry.url.absoluteString
         case .favorite(let favorite): query = favorite.url.absoluteString
-        case .openTab(let tabID), .pinnedTab(let tabID), .tabInOtherSpace(let tabID, _):
+        case .openTab(let tabID), .pinnedTab(let tabID):
             if let url = env.tab(tabID)?.url { query = url.absoluteString }
         case .action:
             break
@@ -634,11 +648,12 @@ struct CommandBarView: View {
             return
         }
         if embedding != nil, !hasInput { return }
-        if selectedIndex < results.count {
-            activate(results[selectedIndex], instant: instant)
-            return
+        switch CommandBarEngine.returnAction(results: results, chosenRowID: chosenRowID, query: query, instant: instant) {
+        case .activate(let row, let instant):
+            activate(row, instant: instant)
+        case .submitTypedText:
+            commitTypedTextDirectly()
         }
-        commitTypedTextDirectly()
     }
 
     private func commitTypedTextDirectly() {

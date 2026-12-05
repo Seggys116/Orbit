@@ -21,6 +21,25 @@ final class AtomicJSONFileWriter<Value: Codable & Sendable> {
     // generic class at a 14.6 deployment target. An explicit one steps around it.
     deinit {}
 
+    enum LoadResult {
+        case loaded(Value)
+        case missing
+        case unreadable(Error)
+    }
+
+    // tells a file that is not there from one that is there and cannot be read, which loadNow folds together
+    func load() -> LoadResult {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return .missing }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return .loaded(try decoder.decode(Value.self, from: data))
+        } catch {
+            return .unreadable(error)
+        }
+    }
+
     func loadNow(default defaultValue: Value) -> Value {
         guard let data = try? Data(contentsOf: fileURL) else { return defaultValue }
         let decoder = JSONDecoder()

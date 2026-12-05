@@ -155,7 +155,6 @@ final class BlankPaneCommandBarTests: XCTestCase {
         let switchTargets = results.compactMap { result -> TabID? in
             switch result.kind.activationIntent {
             case .switchToTab(let id): return id
-            case .switchToSpaceAndTab(_, let id): return id
             default: return nil
             }
         }

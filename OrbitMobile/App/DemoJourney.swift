@@ -10,6 +10,7 @@ enum DemoJourney: String {
     case spaces
     case collapseSidebar = "collapse-sidebar"
     case swipeNewTab = "swipe-new-tab"
+    case swipeTabsRapid = "swipe-tabs-rapid"
 
     @MainActor
     func run(on browser: MobileBrowser, width: CGFloat) async {
@@ -67,6 +68,21 @@ enum DemoJourney: String {
             try? await Task.sleep(for: .seconds(2))
             await drag(from: 0, to: -width * 0.55, duration: 0.4) { browser.barSwipeOffset = $0 }
             browser.commitBarSwipe(toward: 1)
+        case .swipeTabsRapid:
+            // `-OrbitNeighbourPage URL` opens that page next to the shown one first, to swipe between the two.
+            if let neighbour = UserDefaults.standard.string(forKey: "OrbitNeighbourPage").flatMap(URL.init(string:)),
+               let space = browser.activeSpace, let shown = browser.activeTab?.id {
+                _ = browser.store.openTab(url: neighbour, in: space.id)
+                browser.selectWithoutAnimation(shown)
+                try? await Task.sleep(for: .seconds(1))
+            }
+            // quick flicks to the next tab and back again, each starting as soon as the last one has landed.
+            for round in 0..<6 {
+                let forward = round.isMultiple(of: 2)
+                await drag(from: 0, to: (forward ? -width : width) * 0.45, duration: 0.14) { browser.barSwipeOffset = $0 }
+                browser.commitBarSwipe(toward: forward ? 1 : -1, velocity: forward ? -1400 : 1400)
+                try? await Task.sleep(for: .seconds(0.45))
+            }
         case .collapseSidebar:
             withAnimation(MobileMotion.standard) { browser.isSidebarCollapsed = true }
             try? await Task.sleep(for: .seconds(2.5))

@@ -168,6 +168,14 @@ public protocol WebContents: AnyObject {
     @discardableResult
     func evaluateJavaScript(_ script: String) async throws -> Any?
 
+    /// Runs in the named isolated world, out of the page's reach; nil is the page's own world. An engine with no isolated worlds runs nothing and answers nil.
+    @discardableResult
+    func evaluateJavaScript(_ script: String, inWorld name: String?) async throws -> Any?
+
+    /// Runs a function body (it may `return` a promise) in the named world and answers once the promise has settled. An engine that cannot await answers nil.
+    @discardableResult
+    func evaluateAsyncJavaScript(_ body: String, inWorld name: String?) async throws -> Any?
+
     func injectUserScript(_ script: UserScript)
 
     func find(_ text: String, options: FindOptions)
@@ -245,6 +253,15 @@ public extension WebContents {
     func fillOneTimeCode(_ code: String, into token: String, frameOrigin: URL) async -> PasswordFillOutcome { .unsupported }
 
     func enableContentSizing(minimum: CGSize, maximum: CGSize) {}
+
+    @discardableResult
+    func evaluateJavaScript(_ script: String, inWorld name: String?) async throws -> Any? {
+        guard name == nil else { return nil }
+        return try await evaluateJavaScript(script)
+    }
+
+    @discardableResult
+    func evaluateAsyncJavaScript(_ body: String, inWorld name: String?) async throws -> Any? { nil }
 
     func extensionContextMenuGroups() -> [ExtensionContextMenuGroup] { [] }
     func performExtensionContextMenuItem(_ id: ExtensionContextMenuItemID) {}

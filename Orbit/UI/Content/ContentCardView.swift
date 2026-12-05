@@ -41,6 +41,8 @@ struct PageScrollerColorScheme: ViewModifier {
     @Environment(AppEnvironment.self) private var env
     var tab: Tab
 
+    @State private var darkModeRevision = 0
+
     private var contents: (any WebContents)? { env.webContents[tab.id] }
 
     private var pageColor: ThemeColor? {
@@ -62,19 +64,29 @@ struct PageScrollerColorScheme: ViewModifier {
     // This tab's own mirror, so another tab's load does not re-evaluate this modifier.
     private var isLoading: Bool { env.navigationBox(for: tab.id)?.isLoading == true }
 
+    // Dark Mode sets the page's own color-scheme; this must not write over it.
+    private var isDarkModeActive: Bool {
+        _ = darkModeRevision
+        return SiteDarkModeRuntime.isActive(for: tab.url, privateSession: contents.map { !$0.session.isPersistent } ?? false)
+    }
+
     // Includes isLoading, else a reload at the same URL/colour won't resync.
     private var syncID: String {
-        "\(tab.id.uuidString)#\(tab.url.absoluteString)#\(scheme?.rawValue ?? "unresolved")#\(isLoading)"
+        "\(tab.id.uuidString)#\(tab.url.absoluteString)#\(scheme?.rawValue ?? "unresolved")#\(isLoading)#\(isDarkModeActive)"
     }
 
     func body(content: Content) -> some View {
-        content.task(id: syncID) { await sync() }
+        content
+            .task(id: syncID) { await sync() }
+            .onReceive(NotificationCenter.default.publisher(for: SiteDarkModeStore.didChangeNotification)) { _ in
+                darkModeRevision += 1
+            }
     }
 
     // Reselecting a tab whose finished document already has its scheme (or was read and has no colour) runs no
     // script: the round trip would land in the page's first frames. Any load forgets that, so the next document is done again.
     private func sync() async {
-        guard let contents else { return }
+        guard let contents, !isDarkModeActive else { return }
         let contentsID = contents.id
         let url = tab.url
         let loading = isLoading
@@ -116,6 +128,8 @@ struct ContentCardView: View {
             SplitDropZoneOverlay()
 
             LinkPreviewOverlayView()
+
+            ReadAloudMiniPlayerHost()
         }
         .overlay(alignment: .topTrailing) {
             VStack(alignment: .trailing, spacing: 8) {
@@ -183,6 +197,9 @@ struct SingleTabContentView: View {
                 ToolbarView(tab: tab, paneCapabilities: .full)
             }
             paneContent
+                .accessibilityHidden(ReaderCoordinator.shared.session(for: tab.id)?.isPresented == true)
+                .overlay { DarkModeRevealHost(tab: tab) }
+                .overlay { ReaderPaneOverlay(tab: tab) }
         }
         .paneCardChrome(isFocused: isInSplit && isFocusedPane)
         .overlay {

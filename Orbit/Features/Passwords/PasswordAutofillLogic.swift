@@ -66,12 +66,15 @@ nonisolated public struct PasswordSubmission: Sendable, Equatable, CustomStringC
     public var password: String
     /// The password is one the user chose for a new or changed password rather than one they entered to sign in.
     public var isNewPassword: Bool
+    /// the system's own autofill put this password in and nothing changed it since, so the password manager already holds it.
+    public var wasAutoFilled: Bool
 
-    public init(origin: URL, username: String, password: String, isNewPassword: Bool) {
+    public init(origin: URL, username: String, password: String, isNewPassword: Bool, wasAutoFilled: Bool = false) {
         self.origin = origin
         self.username = username
         self.password = password
         self.isNewPassword = isNewPassword
+        self.wasAutoFilled = wasAutoFilled
     }
 
     public var description: String { "PasswordSubmission(\(origin.absoluteString), <password withheld>)" }
@@ -282,6 +285,7 @@ nonisolated enum PasswordAutofillPolicy {
         username: String,
         password: String,
         isNewPassword: Bool,
+        wasAutoFilled: Bool = false,
         step: PasswordSubmissionStep,
         memory: PasswordStepMemory?,
         now: Date
@@ -291,11 +295,13 @@ nonisolated enum PasswordAutofillPolicy {
         case .username:
             return nil
         case .full:
-            return password.isEmpty ? nil : PasswordSubmission(origin: origin, username: username, password: password, isNewPassword: isNewPassword)
+            return password.isEmpty ? nil : PasswordSubmission(
+                origin: origin, username: username, password: password, isNewPassword: isNewPassword, wasAutoFilled: wasAutoFilled
+            )
         case .password:
             guard !password.isEmpty else { return nil }
             let borrowed = username.isEmpty ? preferredUsername(for: origin, memory: memory, now: now) ?? "" : username
-            return PasswordSubmission(origin: origin, username: borrowed, password: password, isNewPassword: isNewPassword)
+            return PasswordSubmission(origin: origin, username: borrowed, password: password, isNewPassword: isNewPassword, wasAutoFilled: wasAutoFilled)
         }
     }
 

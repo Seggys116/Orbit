@@ -6,12 +6,16 @@ import OSLog
 enum CameraWrapChoiceStrategy {
     case wrapText
     case padRow
+    case scrollRow
+    case shiftControl
     case insetPage
 
     var strategy: CameraWrapStrategy {
         switch self {
         case .wrapText: .wrapText
         case .padRow: .padRow
+        case .scrollRow: .scrollRow
+        case .shiftControl: .shiftControl
         case .insetPage: .insetPage
         }
     }
@@ -19,9 +23,11 @@ enum CameraWrapChoiceStrategy {
 
 @Generable
 struct CameraWrapChoice {
-    @Guide(description: "The index i of the camera this choice is for.")
+    @Guide(description: "The index i of the camera the element sits under.")
     var cameraIndex: Int
-    @Guide(description: "How the page makes room for that camera.")
+    @Guide(description: "The index k of the element under that camera.")
+    var elementIndex: Int
+    @Guide(description: "How that element makes room for the camera.")
     var strategy: CameraWrapChoiceStrategy
     @Guide(description: "The space kept between the camera and the content, in pixels, such as 4px, 6px or 10px.")
     var gap: String
@@ -29,7 +35,7 @@ struct CameraWrapChoice {
 
 @Generable
 struct CameraWrapPlan {
-    @Guide(description: "One choice per camera.", .maximumCount(4))
+    @Guide(description: "One choice per element.", .maximumCount(16))
     var choices: [CameraWrapChoice]
 }
 
@@ -37,15 +43,18 @@ nonisolated enum CameraWrapFixer {
     static let defaultGap: Double = 6
 
     // the facts alone pick the strategy when no model is available.
-    static func strategy(for spot: CameraWrapSpot) -> CameraWrapStrategy {
-        guard let target = spot.target else { return .insetPage }
-        if target.isRow, target.controls { return .padRow }
+    static func strategy(for target: CameraWrapTarget) -> CameraWrapStrategy {
+        if target.floating, target.controls { return .shiftControl }
+        if target.isRow, target.controls { return target.scrolls || target.crowded ? .scrollRow : .padRow }
+        if target.pinned, target.controls { return .padRow }
         if !target.pinned, target.isBlock, target.flows { return .wrapText }
         return .insetPage
     }
 
     static func decisions(for result: CameraWrapProbeResult) -> [CameraWrapDecision] {
-        result.spots.map { CameraWrapDecision(index: $0.i, strategy: strategy(for: $0), gap: defaultGap) }
+        result.spots.flatMap { spot in
+            spot.targets.map { CameraWrapDecision(index: spot.i, element: $0.k, strategy: strategy(for: $0), gap: defaultGap) }
+        }
     }
 }
 
@@ -60,35 +69,43 @@ nonisolated enum CameraWrapValidator {
         return number
     }
 
-    // a strategy is only accepted where the page has what it acts on.
-    static func allows(_ strategy: CameraWrapStrategy, for spot: CameraWrapSpot) -> Bool {
+    // a strategy is only accepted where the element has what it acts on.
+    static func allows(_ strategy: CameraWrapStrategy, for target: CameraWrapTarget) -> Bool {
         switch strategy {
         case .insetPage:
             return true
         case .wrapText:
-            guard let target = spot.target else { return false }
             return !target.pinned && target.isBlock && target.flows
         case .padRow:
-            guard let target = spot.target else { return false }
             return target.controls && (target.isRow || target.pinned)
+        case .scrollRow:
+            return target.controls && target.isRow
+        case .shiftControl:
+            return target.controls && target.floating
         }
     }
 
-    // anything refused or missing falls back to the fixer's choice for that camera.
+    // anything refused or missing falls back to the fixer's choice for that element.
     static func validate(
-        _ proposals: [(index: Int, strategy: CameraWrapStrategy, gap: String)],
+        _ proposals: [(index: Int, element: Int, strategy: CameraWrapStrategy, gap: String)],
         result: CameraWrapProbeResult
     ) -> [CameraWrapDecision] {
-        let spots = Dictionary(result.spots.map { ($0.i, $0) }, uniquingKeysWith: { first, _ in first })
-        var chosen: [Int: CameraWrapDecision] = [:]
-        for proposal in proposals.prefix(4) {
-            guard let spot = spots[proposal.index], chosen[proposal.index] == nil,
-                  allows(proposal.strategy, for: spot) else { continue }
-            let validGap = gap(from: proposal.gap) ?? CameraWrapFixer.defaultGap
-            chosen[proposal.index] = CameraWrapDecision(index: proposal.index, strategy: proposal.strategy, gap: validGap)
+        var targets: [CameraWrapElementID: CameraWrapTarget] = [:]
+        for spot in result.spots {
+            for target in spot.targets { targets[CameraWrapElementID(index: spot.i, element: target.k)] = target }
         }
-        return result.spots.map { spot in
-            chosen[spot.i] ?? CameraWrapDecision(index: spot.i, strategy: CameraWrapFixer.strategy(for: spot), gap: CameraWrapFixer.defaultGap)
+        var chosen: [CameraWrapElementID: CameraWrapDecision] = [:]
+        for proposal in proposals.prefix(16) {
+            let id = CameraWrapElementID(index: proposal.index, element: proposal.element)
+            guard let target = targets[id], chosen[id] == nil, allows(proposal.strategy, for: target) else { continue }
+            let validGap = gap(from: proposal.gap) ?? CameraWrapFixer.defaultGap
+            chosen[id] = CameraWrapDecision(index: id.index, element: id.element, strategy: proposal.strategy, gap: validGap)
+        }
+        return result.spots.flatMap { spot in
+            spot.targets.map { target in
+                chosen[CameraWrapElementID(index: spot.i, element: target.k)]
+                    ?? CameraWrapDecision(index: spot.i, element: target.k, strategy: CameraWrapFixer.strategy(for: target), gap: CameraWrapFixer.defaultGap)
+            }
         }
     }
 }
@@ -97,8 +114,9 @@ nonisolated struct CameraWrapDigest: Encodable {
     struct Item: Encodable {
         let i: Int
         let side: String
+        let scrolled: Bool
         let camera: CameraWrapRect
-        let element: CameraWrapTarget?
+        let elements: [CameraWrapTarget]
     }
 
     let screenWidth: Int
@@ -110,7 +128,7 @@ nonisolated struct CameraWrapDigest: Encodable {
         let digest = CameraWrapDigest(
             screenWidth: result.viewportWidth,
             screenHeight: result.viewportHeight,
-            items: result.spots.map { Item(i: $0.i, side: $0.side.rawValue, camera: $0.cam, element: $0.target) }
+            items: result.spots.map { Item(i: $0.i, side: $0.side.rawValue, scrolled: $0.view ?? false, camera: $0.cam, elements: $0.targets) }
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -125,26 +143,31 @@ enum CameraWrapPlanner {
 
     private static func instructions(for result: CameraWrapProbeResult) -> String {
         """
-        A phone screen of \(result.viewportWidth) by \(result.viewportHeight) CSS pixels has a camera cut-out over \
-        part of a web page. You decide how the page makes room so the camera hides nothing. You receive JSON with \
-        one item per camera: its index i, its side, its rectangle, and the page element under it with its tag, CSS \
-        display, position, whether it is pinned (fixed or sticky), whether it holds controls such as links, buttons \
-        or fields, whether it holds flowing text (flows), its text length and rectangle; element is null when \
-        nothing is under the camera. Choose one strategy per camera. wrapText makes flowing text wrap around the \
-        camera, only for an element that is not pinned and flows. padRow pads a header or toolbar row on the \
-        camera's side so its controls move clear of the camera, for a flex, grid or table row or a pinned bar that has \
-        controls. insetPage pushes the whole page below the camera, for anything else such as images, video, a bar \
-        without controls or nothing. Give a gap between 2px and 16px. Use each index i once.
+        A phone screen of \(result.viewportWidth) by \(result.viewportHeight) CSS pixels has a camera cut-out, with \
+        the status bar's time and indicators beside it, over part of a web page. You decide how each page element \
+        under it makes room so nothing stays hidden and every control can still be used. You receive JSON with one \
+        item per camera: its index i, its side, whether it looks at the page as scrolled now rather than at its top \
+        (scrolled), its rectangle, and the elements under it, top to bottom. Each element \
+        has its index k, tag, CSS display and position, whether it is pinned (fixed or sticky), whether it holds \
+        controls such as links, buttons or fields, whether it holds flowing text (flows), whether it already scrolls \
+        sideways (scrolls), whether its contents would no longer fit once room is made (crowded), whether it is a \
+        small floating element (floating), the pixels it must give up (need), its text length and rectangle. Choose \
+        one strategy per element. wrapText makes flowing text wrap around the camera, only for an element that is \
+        not pinned and flows. padRow pads a header or toolbar row on the camera's side so its controls move clear, \
+        for a row or pinned bar with controls that still fits. scrollRow makes a row of controls end short of the \
+        camera and scroll sideways, for a row that scrolls or is crowded, such as tabs or a navigation list. \
+        shiftControl moves a small floating control out from under the camera. insetPage pushes the whole page below \
+        the camera, for images, video or anything else; for a scrolled item it leaves the element as it is. Give a gap between 2px and 16px. Use each pair of i and k once.
         """
     }
 
     // nil means the model was unavailable, failed or timed out.
     static func plan(for result: CameraWrapProbeResult) async -> [CameraWrapDecision]? {
-        guard !result.spots.isEmpty else { return [] }
+        guard result.spots.contains(where: { !$0.targets.isEmpty }) else { return [] }
         guard let digest = CameraWrapDigest.json(for: result) else { return nil }
         do {
             let plan = try await generate(prompt: digest, instructions: instructions(for: result))
-            let proposals = plan.choices.map { (index: $0.cameraIndex, strategy: $0.strategy.strategy, gap: $0.gap) }
+            let proposals = plan.choices.map { (index: $0.cameraIndex, element: $0.elementIndex, strategy: $0.strategy.strategy, gap: $0.gap) }
             return CameraWrapValidator.validate(proposals, result: result)
         } catch PageFitError.timedOut {
             logger.error("camera wrap model pass timed out")

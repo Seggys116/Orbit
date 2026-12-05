@@ -305,9 +305,9 @@ final class CommandBarLiveTypingTests: XCTestCase {
         )
     }
 
-    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_typingATermThatMatchesHistoryAndPressingReturnOpensThatPage
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_typingATermThatMatchesHistoryAndPressingReturnSearchesWhatWasTyped
 
-    func test_typingATermThatMatchesHistoryAndPressingReturnOpensThatPage() {
+    func test_typingATermThatMatchesHistoryAndPressingReturnSearchesWhatWasTyped() {
         let wikipedia = URL(string: "https://en.wikipedia.org/wiki/Orbital_mechanics")!
         guard recordVisit(url: URL(string: "https://www.figma.com/file/abc123/Q4-Roadmap")!, title: "Q4 Roadmap — Figma") else { return }
         guard recordVisit(url: wikipedia, title: "Orbital mechanics — Wikipedia") else { return }
@@ -317,9 +317,14 @@ final class CommandBarLiveTypingTests: XCTestCase {
         pump(seconds: 1.2)
         pressReturn(in: window)
 
-        XCTAssertTrue(
+        XCTAssertFalse(
             openedURLs.contains(wikipedia),
-            "The page whose title is exactly what was typed was not what Return opened. Tabs: \(openedURLs.map(\.absoluteString))"
+            "Return opened a history row the user never chose. Tabs: \(openedURLs.map(\.absoluteString))"
+        )
+        let search = env.searchEngine.searchURL(for: "orbital mechanics")
+        XCTAssertTrue(
+            search.map(openedURLs.contains) == true,
+            "Return must search for exactly what was typed. Tabs: \(openedURLs.map(\.absoluteString))"
         )
     }
 

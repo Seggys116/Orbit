@@ -21,6 +21,7 @@ struct SiteControlPopoverView: View {
     @State private var cookiesClearState: ClearActionState = .idle
     @State private var cacheClearState: ClearActionState = .idle
     @State private var certificateDetailSheet: SiteCertificateDetailSheet?
+    @State private var darkModeRevision = 0
 
     #if DEBUG
     // ImageRenderer cannot flatten an NSViewRepresentable click-catcher and paints a saturated yellow block instead; suppressed only during screenshot generation.
@@ -81,6 +82,9 @@ struct SiteControlPopoverView: View {
         }
         .onChange(of: env.pendingExtensionActionID) { _, _ in
             openPendingExtensionActionIfRequested()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SiteDarkModeStore.didChangeNotification)) { _ in
+            darkModeRevision += 1
         }
         .onDisappear {
             closeExtensionPopup()
@@ -218,6 +222,26 @@ struct SiteControlPopoverView: View {
         env.webContents[tab.id] != nil
     }
 
+    private var readerIsPresented: Bool {
+        ReaderCoordinator.shared.session(for: tab.id)?.isPresented == true
+    }
+
+    private var readingAloud: Bool {
+        ReaderCoordinator.shared.session(for: tab.id)?.isReadingAloud == true
+    }
+
+    private var darkModeHostKey: String? { SiteDarkModeStore.hostKey(for: tab.url) }
+
+    // the store posts a notification rather than being observable, so a revision counter makes the row follow it.
+    private var isDarkModeOn: Bool {
+        _ = darkModeRevision
+        return SiteDarkModeRuntime.isActive(for: tab.url, privateSession: isPrivateSession)
+    }
+
+    private var isPrivateSession: Bool {
+        env.webContents[tab.id].map { !$0.session.isPersistent } ?? false
+    }
+
     private var actionIconRow: some View {
         HStack(spacing: OrbitMetrics.siteControlActionButtonGap) {
             shareIconButton
@@ -244,6 +268,24 @@ struct SiteControlPopoverView: View {
                 unavailableReason: "No page is open to capture."
             ) {
                 env.extensionPoints.presentCaptureTool?(tab.id, true)
+            }
+            iconActionButton(
+                symbol: "doc.plaintext",
+                accessibilityLabel: readerIsPresented ? "Hide Reader" : "Show Reader",
+                disabled: !hasLiveContentsForActionRow,
+                unavailableReason: "No page is open to show in Reader."
+            ) {
+                env.siteControlPresentedTabID = nil
+                ReaderCoordinator.shared.toggle(tabID: tab.id, env: env)
+            }
+            iconActionButton(
+                symbol: readingAloud ? "speaker.slash" : "speaker.wave.2",
+                accessibilityLabel: readingAloud ? "Stop Reading Aloud" : "Read Aloud",
+                disabled: !hasLiveContentsForActionRow,
+                unavailableReason: "No page is open to read aloud."
+            ) {
+                env.siteControlPresentedTabID = nil
+                ReaderCoordinator.shared.toggleReadAloud(tabID: tab.id, env: env)
             }
         }
         .padding(.horizontal, OrbitMetrics.siteControlRowHorizontalMargin)
@@ -671,6 +713,8 @@ struct SiteControlPopoverView: View {
             }
             .buttonStyle(pressStyle)
 
+            darkModeRow
+
             siteDataRows
             developerToolsRow
 
@@ -684,6 +728,25 @@ struct SiteControlPopoverView: View {
         .padding(.vertical, 10)
     }
 
+
+    private var darkModeRow: some View {
+        let hostKey = darkModeHostKey
+        let isOn = isDarkModeOn
+        return Button {
+            guard hostKey != nil else { return }
+            if env.webContents[tab.id] != nil {
+                DarkModeRevealCenter.shared.toggle(tabID: tab.id, env: env, origin: .topTrailing)
+            }
+        } label: {
+            settingsRowContent(symbol: "moon", title: "Dark Mode", value: isOn ? "On" : "Off")
+        }
+        .buttonStyle(pressStyle)
+        .disabled(hostKey == nil)
+        .orbitTooltip(hostKey == nil ? "Dark Mode works on web pages." : "")
+        .accessibilityLabel("Dark Mode for \(host)")
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(.isToggle)
+    }
 
     // Gate and effect must agree: checking only the engine capability while the action reaches through env.webContents[tab.id] would let an engine with no active tab look enabled while pressing it silently does nothing.
     private var isDeveloperToolsAvailable: Bool {

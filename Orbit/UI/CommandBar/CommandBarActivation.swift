@@ -1,6 +1,6 @@
 import Foundation
 
-// Two separate paths: committing text or a URL stays in the current Space; only a picked .switchToSpaceAndTab row leaves it.
+// Every path stays in the current Space: committed text and picked rows alike never move the user to another one.
 @MainActor
 enum CommandBarActivation {
 
@@ -20,9 +20,6 @@ enum CommandBarActivation {
             navigate(to: url, in: env, spaceID: spaceID, mode: mode)
         case .switchToTab(let tabID):
             env.activateTab(tabID)
-        case .switchToSpaceAndTab(let targetSpaceID, let tabID):
-            env.selectSpace(targetSpaceID)
-            env.activateTab(tabID)
         case .activateFavoriteResult(let favorite):
             env.activateFavorite(favorite, in: spaceID)
         case .runAction:
@@ -40,7 +37,7 @@ enum CommandBarActivation {
         if let siteEngine {
             destination = SiteSearchMatcher.searchURL(for: trimmed, using: siteEngine)
         } else {
-            destination = CommandBarEngine.detectTypedURL(trimmed) ?? env.searchEngine.searchURL(for: trimmed)
+            destination = CommandBarEngine.typedTextDestination(trimmed, searchEngine: env.searchEngine)
         }
         guard let destination else { return false }
         navigate(to: destination, in: env, spaceID: spaceID, mode: mode ?? env.commandBarMode)

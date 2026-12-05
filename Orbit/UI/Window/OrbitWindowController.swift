@@ -242,6 +242,7 @@ final class OrbitWindowController: NSWindowController, NSWindowDelegate {
         let engine = webKitEngine
         session.dispose()
         engine?.noteWindowClosed(environment: environment)
+        SiteDarkModeRuntime.shared.privateWindowDidClose()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

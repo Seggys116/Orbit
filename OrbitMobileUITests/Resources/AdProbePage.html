@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ad and tracker test</title>
+<style>
+body{font:17px -apple-system,sans-serif;margin:0;padding:64px 16px 16px;background:#fff;color:#111}
+h1{font-size:22px;margin:0 0 4px}
+#summary{font-size:20px;font-weight:700;margin:8px 0 14px}
+.row{display:flex;justify-content:space-between;padding:10px 12px;margin:6px 0;border-radius:10px;background:#f2f2f7}
+.name{font-weight:600}.host{font-size:12px;color:#555}
+.s{font-weight:700;align-self:center}
+.loaded{color:#0a7d2c}.blocked{color:#c0152b}.wait{color:#888}
+</style></head><body>
+<h1>Ad and tracker test</h1>
+<div id="summary">checking</div>
+<div id="rows"></div>
+<script>
+const items=[
+ ["Google AdSense","pagead2.googlesyndication.com","https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"],
+ ["Google Ad Manager","securepubads.g.doubleclick.net","https://securepubads.g.doubleclick.net/tag/js/gpt.js"],
+ ["Google Analytics","www.google-analytics.com","https://www.google-analytics.com/analytics.js"],
+ ["Facebook Pixel","connect.facebook.net","https://connect.facebook.net/en_US/fbevents.js"],
+ ["Hotjar","static.hotjar.com","https://static.hotjar.com/c/hotjar-1.js"],
+ ["Taboola","cdn.taboola.com","https://cdn.taboola.com/libtrc/unip/1/loader.js"],
+ ["Control: jQuery (not an ad)","code.jquery.com","https://code.jquery.com/jquery-3.7.1.min.js"]
+];
+const rows=document.getElementById("rows"), summary=document.getElementById("summary");
+const state=items.map(()=>"wait");
+items.forEach((it,i)=>{const d=document.createElement("div");d.className="row";d.innerHTML=`<div><div class="name">${it[0]}</div><div class="host">${it[1]}</div></div><div class="s wait" id="s${i}">checking</div>`;rows.appendChild(d)});
+function render(){
+ items.forEach((_,i)=>{const e=document.getElementById("s"+i);e.className="s "+state[i];e.textContent=state[i]==="wait"?"checking":state[i].toUpperCase()});
+ const adItems=state.slice(0,-1);
+ const blocked=adItems.filter(s=>s==="blocked").length, loaded=adItems.filter(s=>s==="loaded").length;
+ summary.textContent=`${blocked} of ${adItems.length} blocked, ${loaded} loaded`;
+}
+function probe(){
+ items.forEach((it,i)=>{
+  const s=document.createElement("script");
+  s.src=it[2]+"?orbit="+Date.now()+"_"+i;
+  s.onload=()=>{state[i]="loaded";render();s.remove()};
+  s.onerror=()=>{state[i]="blocked";render();s.remove()};
+  document.head.appendChild(s);
+ });
+}
+probe();setInterval(probe,4000);
+</script></body></html>

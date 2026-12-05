@@ -12,14 +12,18 @@ enum AssistPrivacyDisclosure {
         var tidyDownloads: Bool = false
         var chatGPTCommandBar: Bool = false
         var instantLinks: Bool = false
+        var darkModeRefinement: Bool = false
+        var reader: Bool = false
 
         var isAllOff: Bool {
             !askOnPage && !fiveSecondPreviews && !tidyTabs && !tidyTabTitles
                 && !tidyDownloads && !chatGPTCommandBar && !instantLinks
+                && !darkModeRefinement && !reader
         }
 
         var callsProvider: Bool {
             askOnPage || fiveSecondPreviews || tidyTabs || tidyTabTitles || tidyDownloads
+                || darkModeRefinement || reader
         }
 
         /// fiveSecondPreviews belongs in both lists: it fetches the hovered page directly, then also sends it to the provider.
@@ -51,6 +55,12 @@ enum AssistPrivacyDisclosure {
         }
         if switches.tidyDownloads {
             providerLines.append("Tidy Downloads sends a finished download's file name, the address it came from and the title of the page it was started on. Never the file itself.")
+        }
+        if switches.darkModeRefinement {
+            providerLines.append("Dark Mode refinement sends a short list of element selectors and colours from a site you turned Dark Mode on for, once per site, and only when Apple Intelligence is unavailable. Not the page text.")
+        }
+        if switches.reader {
+            providerLines.append("Reader sends the text of a page you open in Reader to build its summary and spot filler, and only when Apple Intelligence is unavailable. Images are never sent.")
         }
         if switches.chatGPTCommandBar {
             thirdPartyLines.append("ChatGPT in the Command Bar opens chatgpt.com with what you typed in the address. It calls no provider, and nothing is answered inside Orbit.")

@@ -25,3 +25,21 @@ xcrun -sdk macosx metallib "${WORK}/GlyphPlanet.air" -o "${OUTPUT}"
 
 shasum -a 256 "${SOURCE}" | awk '{print $1}' > "${STAMP}"
 echo "wrote ${OUTPUT}"
+
+# DarkModeReveal ships one metallib per platform; the stamp holds the source hash like GlyphPlanet's.
+REVEAL_SOURCE="${ROOT}/Shaders/DarkModeReveal.metal"
+REVEAL_HASH="$(shasum -a 256 "${REVEAL_SOURCE}" | awk '{print $1}')"
+mkdir -p "${ROOT}/OrbitMobile/Resources"
+
+build_reveal() {
+  local sdk="$1" output="$2"
+  shift 2
+  xcrun -sdk "${sdk}" metal -c -ffast-math "$@" "${REVEAL_SOURCE}" -o "${WORK}/DarkModeReveal-${sdk}.air"
+  xcrun -sdk "${sdk}" metallib "${WORK}/DarkModeReveal-${sdk}.air" -o "${output}"
+  echo "${REVEAL_HASH}" > "${output}.sha256"
+  echo "wrote ${output}"
+}
+
+build_reveal macosx "${ROOT}/Orbit/Resources/DarkModeReveal.metallib" -mmacosx-version-min="${TARGET}"
+build_reveal iphoneos "${ROOT}/OrbitMobile/Resources/DarkModeReveal-iphoneos.metallib" -mios-version-min=26.0
+build_reveal iphonesimulator "${ROOT}/OrbitMobile/Resources/DarkModeReveal-iphonesimulator.metallib" -mios-simulator-version-min=26.0

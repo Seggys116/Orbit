@@ -193,6 +193,9 @@ extension AppEnvironment: WebContentsDelegate {
         // Before the tabID guard, deliberately: whether Orbit can resolve
         // this tab has no bearing on whether the page should be boosted.
         BoostRuntime.shared.pageDidCommit(url: url, contents: contents, env: self)
+        SiteDarkModeRuntime.shared.prepareSession(contents.session, env: self)
+        contents.setPreferredColorScheme(Self.contentColorScheme(for: contents, url: url))
+        if let committedTabID = tabID(for: contents) { ReaderCoordinator.shared.pageDidCommit(tabID: committedTabID) }
         // The first committed page ends the launch window: deferred list refreshes, extensions and sync can start.
         LaunchGate.shared.pageDidCommit()
 
@@ -218,6 +221,8 @@ extension AppEnvironment: WebContentsDelegate {
         guard let tabID = tabID(for: contents), let tab = state.tabs[tabID] else { return }
         quietLoadTabIDs.remove(tabID)
         noteHistoryTitle(contents.navigationState.title, for: url, spaceID: tab.spaceID)
+        SiteDarkModeRuntime.shared.pageDidFinishLoading(contents, url: url)
+        ReaderCoordinator.shared.pageDidFinishLoading(tabID: tabID, env: self)
     }
 
     func webContents(_ contents: WebContents, didFailLoading error: EngineError) {

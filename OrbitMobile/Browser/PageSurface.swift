@@ -28,6 +28,8 @@ struct PageSurface: View {
                 }
                 FirstFrameCover(space: space, tab: tab, state: live.state)
                     .id(tab.id)
+            } else if let tab, let page = OrbitInternalPage(url: tab.url) {
+                OrbitInternalPageView(page: page, space: space, tab: tab, insets: insets)
             } else if let tab {
                 StartPageView(space: space, tab: tab, topInset: insets.top, bottomInset: insets.bottom)
             } else if space.isTemporary {
@@ -37,12 +39,13 @@ struct PageSurface: View {
                 EmptySpaceView(space: space, topInset: insets.top, bottomInset: insets.bottom)
             }
         }
+        .overlay { ReaderPaneOverlay(tab: tab, insets: insets, cameraExclusions: cameraExclusions) }
     }
 }
 
-// a web view that has not drawn yet shows what the tab looked like last (or a stand-in in its colours), so growing
-// it out of its card, sliding it in under a swipe or opening it fresh never lands on an empty sheet. it appears at
-// once with the page and only fades out, when the page has drawn.
+// a web view that has not drawn yet, or not again since it was put back in a window, shows what the tab looked like
+// last (or a stand-in in its colours), so growing it out of its card, sliding it in under a swipe or opening it fresh
+// never lands on an empty sheet. it appears at once with the page and only fades out, when the page has drawn.
 private struct FirstFrameCover: View {
     @Environment(MobileBrowser.self) private var browser
     var space: Space
@@ -50,7 +53,7 @@ private struct FirstFrameCover: View {
     var state: WebPageState
 
     var body: some View {
-        let covering = !state.hasDrawnFirstFrame && state.lastError == nil
+        let covering = (!state.hasDrawnFirstFrame || state.needsRepaint) && state.lastError == nil
         ZStack {
             if covering {
                 TabPlaceholder(tab: tab, space: space)
@@ -92,7 +95,8 @@ struct TabPlaceholder: View {
                 // behind it as a grey wash over the card.
                 WidthLockedImage(image: image)
                     .transaction { $0.animation = nil }
-            } else if let color = live?.chromeColor ?? live?.underPageColor {
+            } else if let color = live?.pageColor ?? TabSnapshots.shared.color(for: tab.id) {
+                // the page's reported or remembered colour; webkit's under-page colour is a default until the page draws.
                 Rectangle().fill(Color(uiColor: color))
                 label(url: url, title: title)
                     .foregroundStyle(ThemeColor(color).luminance <= 0.55 ? Color.white.opacity(0.92) : Color.black.opacity(0.84))
@@ -102,6 +106,8 @@ struct TabPlaceholder: View {
                     .foregroundStyle(space.presentedChrome(for: colorScheme).foreground)
             }
         }
+        // the backdrop reaches past the safe area; a stand-in must not paint over the status bar strip.
+        .clipped()
     }
 
     private func label(url: URL, title: String) -> some View {

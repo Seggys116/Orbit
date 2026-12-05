@@ -79,13 +79,15 @@ struct SidebarBrowserView: View {
                             onToggle: toggleSidebar,
                             scrubPosition: $scrubPosition,
                             columnInsets: columnInsets(),
-                            clipsSpaceSwipe: false
+                            clipsSpaceSwipe: false,
+                            showsControls: statusRow?.spansSidebar != true,
+                            listTop: statusRow?.contentTop(x: safe.leading...(safe.leading + sidebarWidth), stepsAroundCluster: false) ?? 0
                         )
                         .environment(\.cutoutClearance, islandClearance())
                         .frame(width: sidebarWidth)
                         .frame(width: sidebarWidth * dockFraction, alignment: .trailing)
                         .clipped()
-                        .ignoresSafeArea(.container, edges: .leading)
+                        .ignoresSafeArea(.container, edges: statusRow?.spansSidebar == true ? [.leading, .top] : .leading)
                         .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                     sideSlot(column: column, trailing: false, space: space, chrome: chrome, isWebPage: isWebPage)
@@ -100,11 +102,11 @@ struct SidebarBrowserView: View {
                         onToggleSidebar: toggleSidebar
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { pageMinX = $0 }
-                    .padding(.top, column == .none ? pageTopShift(statusRow) : max(safe.top, 8) - 8)
+                    .padding(.top, column == .none ? pageTop(statusRow, isWebPage: isWebPage) : max(safe.top, 8) - 8)
                     .padding(.leading, column == .none && !sidebarIsPinned ? cardInset : 0)
                     .padding(.trailing, column == .none ? cardInset : 0)
                     .padding(.bottom, cardInset)
-                    .ignoresSafeArea(.container, edges: column == .none ? toolbarLayoutBleed(isWebPage: isWebPage, cutout: cutout) : [])
+                    .ignoresSafeArea(.container, edges: column == .none ? toolbarLayoutBleed(isWebPage: isWebPage, cutout: cutout).union(statusRow == nil ? [] : .top) : [])
                     sideSlot(column: column, trailing: true, space: space, chrome: chrome, isWebPage: isWebPage)
                 }
                 // with a side column the row runs to the window's top edge and the card steps down by its own top
@@ -163,10 +165,13 @@ struct SidebarBrowserView: View {
         }
     }
 
-    // with the toolbar in the status row the page starts just under it rather than under the whole bar.
-    private func pageTopShift(_ placement: StatusRowToolbarPlacement?) -> CGFloat {
+    // with the toolbar in the status row the page starts just under it rather than under the whole bar, measured
+    // from the window's top. a web page's card steps around the camera's cluster; anything drawn straight onto the
+    // backdrop starts below it.
+    private func pageTop(_ placement: StatusRowToolbarPlacement?, isWebPage: Bool) -> CGFloat {
         guard let placement else { return 0 }
-        return placement.bottom - safe.top
+        let pageLeading = sidebarIsPinned ? safe.leading + sidebarWidth * dockFraction : 0
+        return placement.contentTop(x: pageLeading...max(width, pageLeading), stepsAroundCluster: isWebPage)
     }
 
     // beside a camera in the top corner the status bar leaves the rest of its row empty; the toolbar narrows into
@@ -174,7 +179,7 @@ struct SidebarBrowserView: View {
     @ViewBuilder
     private func statusRowToolbar(_ placement: StatusRowToolbarPlacement?, chrome: SpaceChrome) -> some View {
         if let placement {
-            PageToolbar(chrome: chrome, showsSidebarToggle: !sidebarIsPinned, fillsRow: true, onToggleSidebar: toggleSidebar)
+            PageToolbar(chrome: chrome, showsSidebarToggle: !sidebarIsPinned || placement.spansSidebar, sidebarIsShown: sidebarIsPinned, fillsRow: true, onToggleSidebar: toggleSidebar)
                 .frame(height: StatusRowToolbarPlacement.height)
                 .padding(.leading, placement.leading)
                 .padding(.trailing, placement.trailing)
@@ -321,6 +326,10 @@ struct SidebarView: View {
     var columnInsets = SidebarColumnInsets()
     // a slide-over keeps the lists inside its card; docked, the outgoing list slides off the screen or under the page.
     var clipsSpaceSwipe = true
+    // false while the page's toolbar runs over the sidebar in the status bar's row and carries the toggle itself;
+    // the sidebar then reaches the window's top and its lists start `listTop` down, under that row.
+    var showsControls = true
+    var listTop: CGFloat = 0
 
     private enum Axis { case horizontal, vertical }
     @State private var axis: Axis?
@@ -335,10 +344,14 @@ struct SidebarView: View {
             // the address and page history belong to the page, never the sidebar.
             // the toggle sits over the first favourites column, on the same row as the page's toolbar beside it, so
             // it clears the screen's rounded corner instead of tucking into it.
-            SidebarControls(chrome: chrome, onToggle: onToggle)
-                .padding(.horizontal, Self.controlInset)
-                .padding(.leading, columnInsets.top)
-                .padding(.top, 2)
+            if showsControls {
+                SidebarControls(chrome: chrome, onToggle: onToggle)
+                    .padding(.horizontal, Self.controlInset)
+                    .padding(.leading, columnInsets.top)
+                    .padding(.top, 2)
+            } else {
+                Color.clear.frame(height: listTop)
+            }
 
             // the lists are cards on a carousel: the shown space's list moves with the finger and settles back a little
             // as it leaves, while the neighbour's comes in from the side, growing to full size as it arrives.
@@ -784,11 +797,34 @@ struct StatusRowToolbarPlacement: Equatable {
     var leading: CGFloat
     var trailing: CGFloat
     var top: CGFloat
-    // the page starts below both the toolbar and the camera's status cluster.
+    // below both the toolbar and the camera's status cluster.
     var bottom: CGFloat
+    // the camera with the time and indicators beside it, in window points.
+    var cluster: CGRect = .null
+    // the row over the page alone was too narrow, so the toolbar runs over the docked sidebar too and carries its toggle.
+    var spansSidebar = false
+
+    // just below the toolbar: where a column the cluster does not reach into, or a page card that steps around it,
+    // starts.
+    var rowBottom: CGFloat { top + Self.height + Self.clusterGap }
+
+    // where content in the window-wide column `x` starts: under the toolbar, or under the cluster too where it
+    // reaches into the column and the content cannot step around it.
+    func contentTop(x: ClosedRange<CGFloat>, stepsAroundCluster: Bool) -> CGFloat {
+        let overlaps = !cluster.isNull && cluster.maxX > x.lowerBound && cluster.minX < x.upperBound
+        return overlaps && !stepsAroundCluster ? bottom : rowBottom
+    }
 
     // `leadingInset` is what a docked sidebar takes from the window's leading side.
     static func resolve(screen: ScreenGeometry, safe: EdgeInsets, width: CGFloat, leadingInset: CGFloat = 0) -> StatusRowToolbarPlacement? {
+        if let placement = resolve(screen: screen, safe: safe, width: width, leadingInset: leadingInset, spansSidebar: false) {
+            return placement
+        }
+        guard leadingInset > safe.leading else { return nil }
+        return resolve(screen: screen, safe: safe, width: width, leadingInset: safe.leading, spansSidebar: true)
+    }
+
+    private static func resolve(screen: ScreenGeometry, safe: EdgeInsets, width: CGFloat, leadingInset: CGFloat, spansSidebar: Bool) -> StatusRowToolbarPlacement? {
         guard safe.top >= height, width > 0 else { return nil }
         let inBand = screen.occlusions.filter { $0.minY < safe.top && $0.maxY <= safe.top + 4 && $0.width < width / 3 }
         guard inBand.count == 1, let camera = inBand.first else { return nil }
@@ -798,9 +834,9 @@ struct StatusRowToolbarPlacement: Equatable {
         let margin: CGFloat = 10
         let placement: StatusRowToolbarPlacement
         if camera.midX > width / 2 {
-            placement = StatusRowToolbarPlacement(leading: leadingInset + margin, trailing: width - cluster.minX + clusterGap, top: top, bottom: bottom)
+            placement = StatusRowToolbarPlacement(leading: leadingInset + margin, trailing: width - cluster.minX + clusterGap, top: top, bottom: bottom, cluster: cluster, spansSidebar: spansSidebar)
         } else {
-            placement = StatusRowToolbarPlacement(leading: max(leadingInset + margin, cluster.maxX + clusterGap), trailing: margin, top: top, bottom: bottom)
+            placement = StatusRowToolbarPlacement(leading: max(leadingInset + margin, cluster.maxX + clusterGap), trailing: margin, top: top, bottom: bottom, cluster: cluster, spansSidebar: spansSidebar)
         }
         guard width - placement.leading - placement.trailing >= minimumWidth else { return nil }
         return placement
@@ -812,6 +848,7 @@ private struct PageToolbar: View {
     @Environment(MobileBrowser.self) private var browser
     var chrome: SpaceChrome
     var showsSidebarToggle = true
+    var sidebarIsShown = false
     // squeezed into the status bar's row: the address takes every point the buttons leave.
     var fillsRow = false
     var onToggleSidebar: () -> Void
@@ -845,7 +882,7 @@ private struct PageToolbar: View {
         let live = browser.pageState(for: tab?.id)
         HStack(spacing: fillsRow ? 0 : 2) {
             if showsSidebarToggle {
-                ControlButton(symbol: "sidebar.left", label: "Show Sidebar", action: onToggleSidebar)
+                ControlButton(symbol: "sidebar.left", label: sidebarIsShown ? "Hide Sidebar" : "Show Sidebar", action: onToggleSidebar)
             }
             ControlButton(symbol: "chevron.left", label: "Back") { browser.webTabForActive()?.webView.goBack() }
                 .disabled(live?.canGoBack != true)
