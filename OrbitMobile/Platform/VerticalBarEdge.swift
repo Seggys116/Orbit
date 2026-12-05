@@ -60,6 +60,12 @@ struct ScreenGeometry: Equatable {
     // iphone 17 family, 94.67 by 36.67 from the iphone 18 family (model iPhone19,x) on.
     static let restingIsland = CGSize(width: 36.67, height: islandLength(model: deviceModel))
 
+    // the iphone 18 family (model iPhone19,x) shows up to three live activities round its island, earlier phones two.
+    static func showsThreeActivities(model: String) -> Bool {
+        guard model.hasPrefix("iPhone"), let major = Int(model.dropFirst(6).prefix { $0.isNumber }) else { return false }
+        return major >= 19
+    }
+
     static func islandLength(model: String) -> CGFloat {
         guard model.hasPrefix("iPhone"), let major = Int(model.dropFirst(6).prefix { $0.isNumber }) else { return 125.33 }
         return major >= 19 ? 94.67 : 125.33

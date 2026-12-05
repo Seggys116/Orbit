@@ -138,10 +138,22 @@ struct IslandRail: View {
         let frame = proxy.frame(in: .global)
         let window = screen.landscapeIsland(onLeft: frame.midX < screen.windowSize.width / 2, fallbackHeight: frame.maxY)
         let island = window.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        // ios tells an app nothing about another app's live activity, so the drops always clear the island as one
-        // compact activity draws it (165 pt long on an iphone 18 pro max), and further while orbit's own runs.
+        // ios tells an app nothing about another app's live activities, so the drops always clear as many as the phone
+        // shows at once: the island grown by one compact activity (165 pt on an iphone 18 pro max), plus a separate
+        // bubble for each further one. the iphone 18 family shows up to three, a bubble at each end; earlier phones
+        // up to two, the bubble at the end that is the island's right in portrait (the top when the island is on the
+        // window's left).
         let reach = max(island.height, IslandRailLayout.compactActivityLength) + (ownActivities > 0 ? IslandRailLayout.activityGrowth : 0)
-        let span = island.insetBy(dx: 0, dy: (island.height - reach) / 2)
+        var span = island.insetBy(dx: 0, dy: (island.height - reach) / 2)
+        let bubble = IslandRailLayout.bubbleLength + IslandRailLayout.bubbleGap
+        let islandOnLeft = frame.midX < screen.windowSize.width / 2
+        if ScreenGeometry.showsThreeActivities(model: ScreenGeometry.deviceModel) {
+            span = span.insetBy(dx: 0, dy: -bubble)
+        } else if islandOnLeft {
+            span = CGRect(x: span.minX, y: span.minY - bubble, width: span.width, height: span.height + bubble)
+        } else {
+            span = CGRect(x: span.minX, y: span.minY, width: span.width, height: span.height + bubble)
+        }
         return IslandMeasure(shapes: [span], keepOut: span, isNotch: false)
     }
 
@@ -191,9 +203,12 @@ struct IslandRailLayout: Equatable {
     // how much a live activity lengthens the island, as measured on ios 27.2 (90 to 100 pt).
     static let activityGrowth: CGFloat = 100
     static let compactActivityLength: CGFloat = 165
-    // air between the drawn island and each drop, and the least kept beyond the os's keep-out room.
-    static let gap: CGFloat = 20
-    static let pairGap: CGFloat = 10
+    // a further live activity's own bubble beside the island, and the air between them.
+    static let bubbleLength: CGFloat = 66
+    static let bubbleGap: CGFloat = 8
+    // the air springboard leaves between the island and a live activity's bubble (8 pt), used between every piece.
+    static let gap: CGFloat = 8
+    static let pairGap: CGFloat = 8
     static let keepOutGap: CGFloat = 2
     // the closest a drop comes to the window's top or bottom edge, clear of the rounded corner.
     static let edgeMargin: CGFloat = 14
@@ -204,12 +219,12 @@ struct IslandRailLayout: Equatable {
         let island = shapes.dropFirst().reduce(shapes.first ?? keepOut) { $0.union($1) }
         let drop = min(max(island.width, 34), 40)
         let half = isNotch ? IslandRail.buttonSize / 2 : drop / 2
-        let gap = isNotch ? 6 : Self.gap
         let clearance = isNotch ? 0 : Self.keepOutGap
-        let top = min(keepOut.minY - clearance, island.minY - gap)
-        let bottom = max(keepOut.maxY + clearance, island.maxY + gap)
         let lowest = Self.edgeMargin + half
         let highest = height - Self.edgeMargin - half
+        let gap = isNotch ? 6 : Self.gap
+        let top = min(keepOut.minY - clearance, island.minY - gap)
+        let bottom = max(keepOut.maxY + clearance, island.maxY + gap)
         var sidebarY = min(max(top - half, lowest), highest)
         var actionsY = max(min(bottom + half, highest), lowest)
         if !isNotch {
