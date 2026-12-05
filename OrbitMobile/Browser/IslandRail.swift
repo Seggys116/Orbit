@@ -37,6 +37,14 @@ struct IslandRail: View {
             }
         }
         .task { await followOwnActivities() }
+        // another app's live activity can come and go with nothing in orbit laid out again, so while the rail shows
+        // the island is read again every second.
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                NotificationCenter.default.post(name: ScreenGeometryProbeView.remeasure, object: nil)
+            }
+        }
     }
 
     private func content(layout: IslandRailLayout) -> some View {
@@ -180,7 +188,7 @@ struct IslandRailLayout: Equatable {
     // how much a live activity lengthens the island, as measured on ios 27.2 (90 to 100 pt).
     static let activityGrowth: CGFloat = 100
     // air between the drawn island and each drop, and the least kept beyond the os's keep-out room.
-    static let gap: CGFloat = 12
+    static let gap: CGFloat = 20
     static let pairGap: CGFloat = 10
     static let keepOutGap: CGFloat = 2
     // the closest a drop comes to the window's top or bottom edge, clear of the rounded corner.

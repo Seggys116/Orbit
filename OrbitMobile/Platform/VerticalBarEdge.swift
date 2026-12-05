@@ -214,10 +214,22 @@ final class ScreenGeometryProbeView: UIView {
     var onChange: ((ScreenGeometry, DuoPosture) -> Void)?
     private let hingeObserver = DuoHingeObserver()
 
+    static let remeasure = Notification.Name("OrbitScreenGeometryRemeasure")
+    private var remeasureObserver: NSObjectProtocol?
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         hingeObserver.install(on: self) { [weak self] in self?.report() }
+        if remeasureObserver == nil {
+            remeasureObserver = NotificationCenter.default.addObserver(forName: Self.remeasure, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.report() }
+            }
+        }
         report()
+    }
+
+    deinit {
+        if let remeasureObserver { NotificationCenter.default.removeObserver(remeasureObserver) }
     }
 
     // folding, rotating and resizing all lay the window out again, so this catches every change.
@@ -250,14 +262,15 @@ final class ScreenGeometryProbeView: UIView {
                 geometry = Self.measure(screenWindow).cropped(to: window.frame, isRightToLeft: isRightToLeft)
                 posture = hingeObserver.posture(in: screenWindow).cropped(to: window.frame)
             } else {
-                geometry = Self.measure(window)
+                geometry = Self.measure(window, through: self)
             }
         }
         let callback = onChange
         DispatchQueue.main.async { callback?(geometry, posture) }
     }
 
-    static func measure(_ window: UIWindow) -> ScreenGeometry {
+    // the regions are also read through `view` when given, so a change to them runs that view's constraint pass again.
+    static func measure(_ window: UIWindow, through view: UIView? = nil) -> ScreenGeometry {
         var geometry = ScreenGeometry()
         geometry.windowSize = window.bounds.size
         geometry.safeInsets = window.safeAreaInsets
@@ -269,6 +282,8 @@ final class ScreenGeometryProbeView: UIView {
             default: geometry.railEdge = .none
             }
             geometry.reportsOcclusions = true
+            // the window holds every region; reading them through the probe too is what ties a change to its pass.
+            _ = view?.reservedRegions(kind: .occlusion)
             geometry.occlusions = window.reservedRegions(kind: .occlusion)
                 .filter(\.isActive)
                 .map(\.frame)
