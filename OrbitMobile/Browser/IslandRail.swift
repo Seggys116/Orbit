@@ -17,6 +17,7 @@ struct IslandRail: View {
     var onToggleSidebar: () -> Void
 
     static let buttonSize: CGFloat = 44
+    static let notchInset: CGFloat = 50
 
     @State private var isOpen = false
     @State private var ownActivities = 0
@@ -96,23 +97,27 @@ struct IslandRail: View {
         )
     }
 
-    // what the os reserves in this column, in its own coordinates. it reports the cut-out itself (the island, grown by
-    // any live activity, and each activity bubble beside it) and, separately, the status area that runs from the
-    // screen's edge. only the floating pieces are the island; a phone with a notch reports nothing floating.
+    // what the os reserves beside this column, read in window points and moved into the column's own. it reports the
+    // cut-out itself (the island, grown by any live activity, and each activity bubble beside it) and, separately, the
+    // status area that runs from the screen's edge. the column is barely wider than the island, so only the window
+    // can tell the two apart: the floating pieces are the island, and a phone that reports nothing floating has a
+    // notch.
     private func reportedIsland(in proxy: GeometryProxy) -> IslandMeasure? {
-        guard #available(iOS 27.1, *) else { return nil }
-        let size = proxy.size
-        let frames = proxy.reservedRegions(kind: .occlusion)
-            .filter { $0.isActive && $0.frame.maxX > 0 && $0.frame.minX < size.width }
-            .map(\.frame)
-        func touchesEdge(_ frame: CGRect) -> Bool { frame.minX <= 1 || frame.maxX >= size.width - 1 }
-        let island = frames.filter { !touchesEdge($0) }
+        guard screen.reportsOcclusions, screen.windowSize.width > 0 else { return nil }
+        let frame = proxy.frame(in: .global)
+        let onLeft = frame.midX < screen.windowSize.width / 2
+        let side = screen.occlusions.filter { ($0.midX < screen.windowSize.width / 2) == onLeft }
+        func floating(_ rect: CGRect) -> Bool { rect.minX > 1 && rect.maxX < screen.windowSize.width - 1 }
+        let island = side.filter(floating).map { $0.offsetBy(dx: -frame.minX, dy: -frame.minY) }
         if let first = island.first {
             let span = island.dropFirst().reduce(first) { $0.union($1) }
             return IslandMeasure(shapes: island, keepOut: span, isNotch: false)
         }
-        guard let first = frames.first else { return nil }
-        let reach = frames.dropFirst().reduce(first) { $0.union($1) }
+        // an island phone's landscape inset is well over 50 pt; one that reports nothing floating is placed from where
+        // springboard draws its island.
+        let inset = onLeft ? screen.safeInsets.left : screen.safeInsets.right
+        guard let first = side.first, inset <= Self.notchInset else { return nil }
+        let reach = side.dropFirst().reduce(first) { $0.union($1) }.offsetBy(dx: -frame.minX, dy: -frame.minY)
         let capped = CGSize(width: min(reach.width, ScreenGeometry.restingIsland.width), height: min(reach.height, ScreenGeometry.restingIsland.height))
         let notch = CGRect(x: reach.midX - capped.width / 2, y: reach.midY - capped.height / 2, width: capped.width, height: capped.height)
         return IslandMeasure(shapes: [notch], keepOut: notch, isNotch: true)

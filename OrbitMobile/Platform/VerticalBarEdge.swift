@@ -59,9 +59,11 @@ struct ScreenGeometry: Equatable {
     // the resting island of every island iphone, as springboard draws it (portrait 125.33 by 36.67), lying along the
     // short edge in landscape.
     static let restingIsland = CGSize(width: 36.67, height: 125.33)
-    // the island's inner side sits this far inside the safe area's edge on every island iphone (14 pt from the screen
-    // edge on the 17 pro and pro max, whose inset is 62; 20 pt on the air, whose inset is 68).
-    static let islandInsideSafeEdge: CGFloat = 11.33
+    // how far the island sits from the screen's edge, as springboard draws it: 14 pt on the pro and pro max models,
+    // 20 on the air (912 pt long). the safe area is no guide, as it moves between os releases.
+    static func islandOuterGap(longSide: CGFloat) -> CGFloat {
+        abs(longSide - 912) < 1 ? 20 : 14
+    }
     // the system keeps touches this far beyond each end of the resting island.
     static let islandTouchMargin: CGFloat = 10
 
@@ -77,9 +79,7 @@ struct ScreenGeometry: Equatable {
         }
         let size = Self.restingIsland
         let height = windowSize.height > 0 ? windowSize.height : fallbackHeight
-        let reported = onLeft ? safeInsets.left : safeInsets.right
-        let column = reported > 0 ? reported : 62
-        let outer = max(column - Self.islandInsideSafeEdge - size.width, 0)
+        let outer = Self.islandOuterGap(longSide: max(windowSize.width, windowSize.height))
         let x = onLeft ? outer : max(windowSize.width - outer - size.width, 0)
         return CGRect(x: x, y: (height - size.height) / 2, width: size.width, height: size.height)
     }
