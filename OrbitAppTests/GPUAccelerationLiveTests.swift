@@ -66,6 +66,9 @@ final class GPUAccelerationLiveTests: XCTestCase {
         }
     }
 
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testWebGLCanvasReachesTheCompositorAsNonBlankPixels
+    // The xcode-27 image's macOS 27 VM refuses WebContent every IOSurface (e00002e2), so the canvas's
+    // drawing buffer never reaches the compositor. readPixels above still proves the GPU drew it.
     func testWebGLCanvasReachesTheCompositorAsNonBlankPixels() async throws {
         let contents = try await load(Self.webGLPage)
         _ = try await Self.pageProbeResult(contents)

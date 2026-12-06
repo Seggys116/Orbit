@@ -131,8 +131,30 @@ final class LiveHTTPTestServer {
         }
     }
 
+    /// Read per request, so a test can change what a path serves between two loads of the same URL.
+    final class RouteTable: @unchecked Sendable {
+        private let lock = NSLock()
+        private var routes: [String: Route]
+
+        init(_ routes: [String: Route]) { self.routes = routes }
+
+        subscript(path: String) -> Route? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return routes[path]
+            }
+            set {
+                lock.lock()
+                routes[path] = newValue
+                lock.unlock()
+            }
+        }
+    }
+
     let port: UInt16
     let requestLog = RequestLog()
+    private let routeTable: RouteTable
 
     private let listenSocket: Int32
     private var datagramSocket: Int32 = -1
@@ -151,6 +173,7 @@ final class LiveHTTPTestServer {
         stallingRoutes: Set<String> = [],
         rejectQUIC: Bool = false
     ) throws {
+        routeTable = RouteTable(routes)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ServerError.socketFailed("socket() failed: \(String(cString: strerror(errno)))") }
         listenSocket = fd
@@ -193,7 +216,7 @@ final class LiveHTTPTestServer {
         if rejectQUIC { try startQUICRejector(on: port) }
 
         let acceptSocket = fd
-        let acceptRoutes = routes
+        let acceptRoutes = routeTable
         let acceptChunkedRoutes = chunkedRoutes
         let acceptWebSocketRoutes = webSocketRoutes
         let acceptAuthenticatedRoutes = authenticatedRoutes
@@ -221,6 +244,10 @@ final class LiveHTTPTestServer {
     }
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
+
+    func setRoute(_ route: Route, at path: String) {
+        routeTable[path] = route
+    }
     var webSocketBaseURL: URL { URL(string: "ws://127.0.0.1:\(port)")! }
 
     func stop() {
@@ -273,7 +300,7 @@ final class LiveHTTPTestServer {
 
     private static func handle(
         client: Int32,
-        routes: [String: Route],
+        routes: RouteTable,
         chunkedRoutes: [String: ChunkedRoute],
         webSocketRoutes: [String: WebSocketBehavior],
         authenticatedRoutes: [String: AuthenticatedRoute],

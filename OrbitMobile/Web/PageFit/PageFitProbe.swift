@@ -407,6 +407,56 @@ enum PageFitProbe {
         if (px(getComputedStyle(it.el).flexShrink) !== 0) set(it.el, 'flex-shrink', '0');
         if (it.spills && colliding.includes(it)) set(it.el, 'min-width', Math.ceil(it.reach - it.left) + 'px');
       }
+      space(row, chain);
+    }
+
+    // where an item's drawing starts and ends: the icons, images, text and bordered or filled boxes inside it, not the
+    // empty part of its box.
+    function inked(el) {
+      let left = Infinity, right = -Infinity, seen = 0;
+      const take = n => {
+        const r = n.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) { left = Math.min(left, r.left); right = Math.max(right, r.right); }
+      };
+      const walk = node => {
+        for (const k of node.children) {
+          if (++seen > 200) return;
+          const ks = getComputedStyle(k);
+          if (ks.display === 'none' || placed(ks) || ks.visibility === 'hidden' || parseFloat(ks.opacity) < 0.05) continue;
+          const clear = c => /rgba\([^)]*,\s*0\)$|transparent/.test(c);
+          const filled = ks.backgroundImage !== 'none' || !clear(ks.backgroundColor)
+            || (px(ks.borderLeftWidth) > 0 && !clear(ks.borderLeftColor)) || (px(ks.borderRightWidth) > 0 && !clear(ks.borderRightColor));
+          if (!k.firstElementChild || filled || k.tagName === 'IMG' || k.tagName === 'svg' || k.tagName === 'INPUT') take(k);
+          else walk(k);
+        }
+      };
+      walk(el);
+      if (left === Infinity) {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right };
+      }
+      return { left: left, right: right };
+    }
+
+    // the field's branch keeps clear of its neighbours by the spacing the row already shows between its other items,
+    // and never less than 8 px, so the narrowed field sits where the site's own layout would put it.
+    function space(row, chain) {
+      const list = items(row).map(it => Object.assign(it, { ink: inked(it.el), chained: chain.has(it.el) }));
+      const gaps = [];
+      for (let n = 0; n + 1 < list.length; n++) {
+        if (list[n].chained || list[n + 1].chained) continue;
+        const g = list[n + 1].ink.left - list[n].ink.right;
+        if (g > 0) gaps.push(g);
+      }
+      const want = Math.max(8, gaps.length ? Math.min(...gaps) : 0);
+      list.forEach((it, n) => {
+        if (!it.chained) return;
+        const cs = getComputedStyle(it.el);
+        const before = n > 0 ? it.ink.left - list[n - 1].ink.right : Infinity;
+        const after = n + 1 < list.length ? list[n + 1].ink.left - it.ink.right : Infinity;
+        if (before < want) set(it.el, 'margin-left', Math.ceil(px(cs.marginLeft) + want - before) + 'px');
+        if (after < want) set(it.el, 'margin-right', Math.ceil(px(cs.marginRight) + want - after) + 'px');
+      });
     }
 
     function fit() {

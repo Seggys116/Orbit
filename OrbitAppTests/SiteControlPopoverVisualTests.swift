@@ -567,7 +567,10 @@ final class SpaceThemeChromeTests: XCTestCase {
             "the swipe's settle completion must not add a second animation on top of the interpolated one"
         )
         let command = try Self.source("Orbit/UI/CommandBar/CommandBarActivation.swift")
-        XCTAssertTrue(command.contains("env.selectSpace(targetSpaceID)"), "the command bar switch must go through selectSpace")
+        XCTAssertFalse(
+            command.contains("selectSpace(") || command.contains("switchToSpace("),
+            "the command bar stays in the current Space, so it must never change the active one"
+        )
     }
 
     func test_swipeBackgroundIsPublishedThroughTheAnimatablePublisher() throws {

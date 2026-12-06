@@ -6,7 +6,7 @@ import XCTest
 final class WebKitChromeExtensionTests: XCTestCase {
     private var windows: [NSWindow] = []
     private var roots: [URL] = []
-    private var servers: [Process] = []
+    private var servers: [LiveHTTPTestServer] = []
 
     override func tearDown() {
         // Closing the window after the engine is gone trips WebKit's UI persistence.
@@ -15,7 +15,7 @@ final class WebKitChromeExtensionTests: XCTestCase {
             $0.orderOut(nil)
         }
         windows.removeAll()
-        servers.forEach { $0.terminate() }
+        servers.forEach { $0.stop() }
         servers.removeAll()
         for root in roots { try? FileManager.default.removeItem(at: root) }
         roots.removeAll()
@@ -292,46 +292,13 @@ final class WebKitChromeExtensionTests: XCTestCase {
     }
 
     private func servedPage(marker: String) throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-page-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        roots.append(root)
-        let html = "<!doctype html><html><body><p id=\"marker\">\(marker)</p></body></html>"
-        try html.write(to: root.appendingPathComponent("page.html"), atomically: true, encoding: .utf8)
-        // Offset by the running server count so several pages in one test never share a port.
-        let port = 8765 + servers.count
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-m", "http.server", "\(port)", "--bind", "127.0.0.1", "--directory", root.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        servers.append(process)
-        // A fixed sleep lost the race under load: the first load hit NSURLErrorDomain -1004 and never retried.
-        let deadline = Date().addingTimeInterval(15)
-        while !Self.acceptsConnections(port: port), Date() < deadline {
-            guard process.isRunning else { throw CocoaError(.fileReadUnknown, userInfo: [NSDebugDescriptionErrorKey: "http.server on \(port) exited"]) }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard Self.acceptsConnections(port: port) else {
-            throw CocoaError(.fileReadUnknown, userInfo: [NSDebugDescriptionErrorKey: "http.server on \(port) never accepted a connection"])
-        }
-        return URL(string: "http://127.0.0.1:\(port)/page.html")!
-    }
-
-    private static func acceptsConnections(port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = in_port_t(UInt16(port).bigEndian)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        return withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
+        let server = try LiveHTTPTestServer(routes: [
+            "/page.html": .init(
+                contentType: "text/html; charset=utf-8",
+                body: "<!doctype html><html><body><p id=\"marker\">\(marker)</p></body></html>"),
+        ])
+        servers.append(server)
+        return server.baseURL.appendingPathComponent("page.html")
     }
 
     private func zipDirectory(_ directory: URL) throws -> Data {

@@ -380,6 +380,7 @@ final class MainMenuStructureTests: XCTestCase {
                 r("Expand Pinned Section"), r("Collapse Pinned Section"),
                 r("Stop", ".", c), r("Reload", "r", c), r("Hard Refresh", "r", cs),
                 r("Clear Cookies and Refresh"), r("Clear Cache for This Site and Refresh"),
+                r("Show Reader", "r", co), r("Read Aloud"), r("Toggle Dark Mode for This Site"),
                 r("Add Split", "=", ctrlShift), r("Close Split", "-", ctrlShift),
                 r("Separate Page from Split View"), r("Expand Current Split"),
                 r("Actual Size", "0", c), r("Zoom In", "=", c), r("Zoom Out", "-", c),

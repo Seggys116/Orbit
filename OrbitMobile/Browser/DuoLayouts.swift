@@ -229,49 +229,34 @@ extension DuoTabletopBrowserView {
     }
 }
 
-// the lower pane in tabletop pose: what is showing, the tab strip laid flat, then history, the address and tabs.
+// the lower pane in tabletop pose: the space's tabs as the docked sidebar lists them, its space switcher, then
+// history, the address and tabs.
 struct DuoControlDeck: View {
     @Environment(MobileBrowser.self) private var browser
     var space: Space
     var chrome: SpaceChrome
+    @State private var spaceSwipe: CGFloat = 0
+    @State private var width: CGFloat = 0
 
     var body: some View {
         let tab = browser.activeTab
         let live = browser.pageState(for: tab?.id)
-        VStack(spacing: 16) {
-            header(tab: tab, live: live)
-            Spacer(minLength: 96)
-            RailScrubber(space: space, axis: .horizontal, thickness: SideRail.controlSize, iconSize: 28, spacing: 46)
+        VStack(spacing: 4) {
+            SidebarView(
+                space: space,
+                chrome: chrome,
+                width: width,
+                spaceSwipe: $spaceSwipe,
+                onToggle: browser.showTabOverview,
+                showsControls: false
+            )
             controls(tab: tab, live: live)
+                .padding(.horizontal, 12)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 20)
-        .padding(.bottom, 14)
+        .padding(.bottom, 10)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .foregroundStyle(chrome.foreground)
         .environment(\.colorScheme, chrome.colorScheme)
-    }
-
-    private func header(tab: Tab?, live: WebPageState?) -> some View {
-        HStack(spacing: 12) {
-            if let tab {
-                SiteIcon(url: live?.url ?? tab.url, size: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(live.flatMap { $0.title.isEmpty ? nil : $0.title } ?? RailScrubber.title(for: tab))
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    Text(AddressText.host(for: live?.url ?? tab.url, fallback: space.presentedName))
-                        .font(.subheadline)
-                        .foregroundStyle(chrome.secondary)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-            } else {
-                SpaceHeader(space: space, chrome: chrome, size: .large)
-            }
-            Spacer(minLength: 0)
-            PageMenu(tab: tab)
-                .glassEffect(.regular.interactive(), in: .circle)
-        }
     }
 
     private func controls(tab: Tab?, live: WebPageState?) -> some View {

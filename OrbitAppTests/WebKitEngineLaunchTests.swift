@@ -152,24 +152,15 @@ final class WebKitEngineLaunchTests: XCTestCase {
             UserScript(kind: .stylesheet, source: "${window.__orbitSheet=1}", injectionTime: .documentStart),
             session: engine.defaultSession
         )
-        let pageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-css-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: pageRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: pageRoot) }
-        try "<!doctype html><html><body><p id=\"fixture\">orbit-webkit-fixture-text</p></body></html>"
-            .write(to: pageRoot.appendingPathComponent("page.html"), atomically: true, encoding: .utf8)
-        let port = 18990
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-m", "http.server", "\(port)", "--bind", "127.0.0.1", "--directory", pageRoot.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        defer { process.terminate() }
-        // Give the server time to bind before the first request.
-        Thread.sleep(forTimeInterval: 0.3)
+        let server = try LiveHTTPTestServer(routes: [
+            "/page.html": .init(
+                contentType: "text/html; charset=utf-8",
+                body: "<!doctype html><html><body><p id=\"fixture\">orbit-webkit-fixture-text</p></body></html>"),
+        ])
+        defer { server.stop() }
         let contents = try engine.makeWebContents(session: engine.defaultSession, initialURL: nil)
         host(contents)
-        contents.load(URL(string: "http://127.0.0.1:\(port)/page.html")!)
+        contents.load(server.baseURL.appendingPathComponent("page.html"))
         let text = try await waitForText(
             contents,
             script: "document.getElementById('fixture') ? document.getElementById('fixture').textContent : ''",
@@ -201,22 +192,15 @@ final class WebKitEngineLaunchTests: XCTestCase {
     }
 
     func testTargetBlankOpensTheDocument() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-blank-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try "<!doctype html><html><body><a id=\"open\" target=\"_blank\" href=\"opened.html\">open</a><p id=\"fixture\">ready</p></body></html>"
-            .write(to: root.appendingPathComponent("page.html"), atomically: true, encoding: .utf8)
-        try "<!doctype html><html><body><p id=\"opened\">opened-document-text</p></body></html>"
-            .write(to: root.appendingPathComponent("opened.html"), atomically: true, encoding: .utf8)
-        let port = 8891
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-m", "http.server", "\(port)", "--bind", "127.0.0.1", "--directory", root.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        defer { process.terminate() }
-        Thread.sleep(forTimeInterval: 0.3)
+        let server = try LiveHTTPTestServer(routes: [
+            "/page.html": .init(
+                contentType: "text/html; charset=utf-8",
+                body: "<!doctype html><html><body><a id=\"open\" target=\"_blank\" href=\"opened.html\">open</a><p id=\"fixture\">ready</p></body></html>"),
+            "/opened.html": .init(
+                contentType: "text/html; charset=utf-8",
+                body: "<!doctype html><html><body><p id=\"opened\">opened-document-text</p></body></html>"),
+        ])
+        defer { server.stop() }
 
         let engine = EngineFactory.makeEngine(storage: .ephemeral)
         let contents = try engine.makeWebContents(session: engine.defaultSession, initialURL: nil)
@@ -224,7 +208,7 @@ final class WebKitEngineLaunchTests: XCTestCase {
         let adopter = WebKitWindowOpenDelegate()
         adopter.host = { [weak self] opened in self?.host(opened) }
         contents.delegate = adopter
-        contents.load(URL(string: "http://127.0.0.1:\(port)/page.html")!)
+        contents.load(server.baseURL.appendingPathComponent("page.html"))
         let ready = try await waitForText(
             contents,
             script: "document.getElementById('fixture') ? document.getElementById('fixture').textContent : ''",
@@ -359,49 +343,27 @@ final class WebKitEngineLaunchTests: XCTestCase {
     }
 
     func testClearingCacheReloadsTheDocument() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-cache-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let body = root.appendingPathComponent("body.txt")
-        try "cache-first".write(to: body, atomically: true, encoding: .utf8)
+        func page(_ marker: String) -> LiveHTTPTestServer.Route {
+            .init(
+                contentType: "text/html",
+                body: "<!doctype html><html><body><p id=\"marker\">\(marker)</p></body></html>",
+                extraHeaders: ["Cache-Control": "max-age=600"])
+        }
         // The server sends max-age=600, so the second load can only differ if the cache was really cleared.
-        let port = 18_980
-        let server = Process()
-        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        server.arguments = ["-c", """
-import http.server
-body = r'''\(body.path)'''
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        data = open(body, encoding='utf-8').read().encode()
-        page = ('<!doctype html><html><body><p id="marker">' + data.decode() + '</p></body></html>').encode()
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/html')
-        self.send_header('Cache-Control', 'max-age=600')
-        self.send_header('Content-Length', str(len(page)))
-        self.end_headers()
-        self.wfile.write(page)
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer(('127.0.0.1', \(port)), H).serve_forever()
-"""]
-        server.standardOutput = FileHandle.nullDevice
-        server.standardError = FileHandle.nullDevice
-        try server.run()
-        defer { server.terminate() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        let server = try LiveHTTPTestServer(routes: ["/": page("cache-first")])
+        defer { server.stop() }
 
         let engine = EngineFactory.makeEngine(storage: .ephemeral)
         let contents = try engine.makeWebContents(session: engine.defaultSession, initialURL: nil)
         host(contents)
-        contents.load(URL(string: "http://127.0.0.1:\(port)/")!)
+        contents.load(server.baseURL.appendingPathComponent("/"))
         let first = try await waitForText(
             contents,
             script: "document.getElementById('marker') ? document.getElementById('marker').textContent : ''",
             equals: "cache-first"
         )
         XCTAssertEqual(first, "cache-first")
-        try "cache-second".write(to: body, atomically: true, encoding: .utf8)
+        server.setRoute(page("cache-second"), at: "/")
         await engine.clearBrowsingData(.cache, session: contents.session, since: nil)
         contents.reload(ignoringCache: true)
         let second = try await waitForText(

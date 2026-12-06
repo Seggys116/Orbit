@@ -7,8 +7,10 @@ final class BlankPaneCommandBarTests: XCTestCase {
 
     private lazy var env: AppEnvironment = AppEnvironment.demo
 
+    /// the active space: the bar never offers a tab from another one.
     private var spaceID: SpaceID {
-        env.state.spaces.first?.id
+        env.activeSpace?.id
+            ?? env.state.spaces.first?.id
             ?? env.createSpace(name: "Test Space", icon: "circle", iconIsEmoji: false, theme: SpaceTheme(), profileID: env.createDefaultProfileIfNeeded())
     }
 

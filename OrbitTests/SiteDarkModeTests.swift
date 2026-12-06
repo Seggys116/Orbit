@@ -248,23 +248,24 @@ final class SiteDarkModeStoreTests: XCTestCase {
 
     func test_aCacheFromAnotherVersionIsRejected() {
         let json = #"[{"selector":".logo","treatment":"invert"}]"#
-        writeRawEntry(version: 1, data: json)
+        let current = SiteDarkModeStore.fixupsVersion
+        writeRawEntry(version: current, data: json)
         XCTAssertEqual(SiteDarkModeStore.fixups(forHost: "example.com", now: t0), [fixup(".logo")], "control: the layout is read")
-        writeRawEntry(version: 99, data: json)
-        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "example.com", now: t0))
-        writeRawEntry(version: 0, data: json)
-        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "example.com", now: t0))
+        for other in [current - 1, current + 1, 0, 99] {
+            writeRawEntry(version: other, data: json)
+            XCTAssertNil(SiteDarkModeStore.fixups(forHost: "example.com", now: t0), "version \(other)")
+        }
     }
 
     func test_aCorruptCacheEntryIsRejected() {
-        writeRawEntry(version: 1, data: "not json")
+        writeRawEntry(version: SiteDarkModeStore.fixupsVersion, data: "not json")
         XCTAssertNil(SiteDarkModeStore.fixups(forHost: "example.com", now: t0))
-        writeRawEntry(version: 1, data: 5)
+        writeRawEntry(version: SiteDarkModeStore.fixupsVersion, data: 5)
         XCTAssertNil(SiteDarkModeStore.fixups(forHost: "example.com", now: t0))
     }
 
     func test_aStoredSelectorThatIsNowInvalidIsFilteredOnRead() {
-        writeRawEntry(version: 1, data: #"[{"selector":"body","treatment":"dim"},{"selector":".ok","treatment":"dim"}]"#)
+        writeRawEntry(version: SiteDarkModeStore.fixupsVersion, data: #"[{"selector":"body","treatment":"dim"},{"selector":".ok","treatment":"dim"}]"#)
         XCTAssertEqual(SiteDarkModeStore.fixups(forHost: "example.com", now: t0), [fixup(".ok", .dim)])
     }
 

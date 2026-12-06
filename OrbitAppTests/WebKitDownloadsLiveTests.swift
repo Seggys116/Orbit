@@ -81,14 +81,41 @@ final class WebKitDownloadsLiveTests: LiveEnvironmentTestCase {
         }
     }
 
+    private static let startPath = "/start.html"
+
+    private static func servingStartPage(_ routes: [String: LiveHTTPTestServer.Route]) -> [String: LiveHTTPTestServer.Route] {
+        var routes = routes
+        routes[startPath] = .init(contentType: "text/html; charset=utf-8", body: "<!doctype html><title>start</title>")
+        return routes
+    }
+
+    /// on macOS 27 a tab that has only committed about:blank cannot turn a navigation into a download: the network
+    /// process rejects the conversion and terminates the page. a user reaches a download from a page, so the tab starts on one.
+    private func contentsOnStartPage(of server: LiveHTTPTestServer) async throws -> WebKitWebContents {
+        let contents = try await WebKitLiveEngineHost.makeContents()
+        do {
+            contents.load(server.baseURL.appendingPathComponent(String(Self.startPath.dropFirst())))
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            guard contents.navigationState.url?.path == Self.startPath else {
+                throw EngineError(
+                    code: .engineUnavailable,
+                    underlyingDescription: "the tab never reached the start page: \(contents.navigationState.url?.absoluteString ?? "nil")")
+            }
+        } catch {
+            contents.close()
+            throw error
+        }
+        return contents
+    }
+
     private func withFixture(
         routes: [String: LiveHTTPTestServer.Route],
         _ body: (Fixture) async throws -> Void
     ) async throws {
-        let server = try LiveHTTPTestServer(routes: routes)
+        let server = try LiveHTTPTestServer(routes: Self.servingStartPage(routes))
         defer { server.stop() }
         let directory = try makeDirectory("Files")
-        let contents = try await WebKitLiveEngineHost.makeContents()
+        let contents = try await contentsOnStartPage(of: server)
         defer { contents.close() }
         let recorder = DownloadRecorder(env: env, directory: directory)
         contents.delegate = recorder
@@ -212,13 +239,13 @@ final class WebKitDownloadsLiveTests: LiveEnvironmentTestCase {
 
     func test_aDeclinedDownloadWritesNothing() throws {
         try WebKitLiveEngineHost.runLive(timeout: 60) {
-            let server = try LiveHTTPTestServer(routes: [
+            let server = try LiveHTTPTestServer(routes: Self.servingStartPage([
                 "/declined.bin": .init(
                     contentType: "application/octet-stream", data: Self.payload(2048),
                     extraHeaders: ["Content-Disposition": "attachment"]),
-            ])
+            ]))
             defer { server.stop() }
-            let contents = try await WebKitLiveEngineHost.makeContents()
+            let contents = try await self.contentsOnStartPage(of: server)
             defer { contents.close() }
             contents.load(server.baseURL.appendingPathComponent("declined.bin"))
             try await Self.poll("the request to reach the server") { server.requestLog.first(path: "/declined.bin") != nil }

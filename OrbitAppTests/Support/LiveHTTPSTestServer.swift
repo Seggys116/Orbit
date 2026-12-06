@@ -17,7 +17,7 @@ final class LiveHTTPSTestServer {
             switch self {
             case .keyGeneration(let detail): return "key generation failed: \(detail)"
             case .signing(let detail): return "certificate signing failed: \(detail)"
-            case .pythonMissing: return "no python3 interpreter found"
+            case .pythonMissing: return "no python3 interpreter that imports http.server, json and ssl was found"
             case .launchFailed(let detail): return "server launch failed: \(detail)"
             case .noPort(let detail): return "server never reported a port: \(detail)"
             }
@@ -88,7 +88,7 @@ final class LiveHTTPSTestServer {
             withJSONObject: routes.mapValues { ["contentType": $0.contentType, "body": $0.body] }
         )
 
-        guard let interpreter = LiveHTTPSTestServer.pythonInterpreter() else { throw ServerError.pythonMissing }
+        guard let interpreter = LiveHTTPSTestServer.interpreter else { throw ServerError.pythonMissing }
 
         let output = Pipe()
         process = Process()
@@ -123,9 +123,29 @@ final class LiveHTTPSTestServer {
 
     // MARK: - Launching
 
-    private static func pythonInterpreter() -> URL? {
-        let candidates = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map(URL.init(fileURLWithPath:))
+    /// the first interpreter that can import what the server needs. /usr/bin/python3 is an xcrun stub that exits 72
+    /// when the selected Xcode carries no python3, as on the xcode-27 runner image, so being executable is not enough.
+    private static let interpreter: URL? = {
+        let candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        return candidates.lazy
+            .filter { FileManager.default.isExecutableFile(atPath: $0) }
+            .map(URL.init(fileURLWithPath:))
+            .first(where: canServe)
+    }()
+
+    private static func canServe(with interpreter: URL) -> Bool {
+        let probe = Process()
+        probe.executableURL = interpreter
+        probe.arguments = ["-c", "import http.server, json, ssl"]
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        do {
+            try probe.run()
+        } catch {
+            return false
+        }
+        probe.waitUntilExit()
+        return probe.terminationReason == .exit && probe.terminationStatus == 0
     }
 
     private static func readPort(from pipe: Pipe, process: Process) throws -> UInt16 {

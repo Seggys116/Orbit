@@ -210,13 +210,7 @@ final class KokoroModelStore {
     /// reads which models are on disk; a directory without the completion marker is a partial download and is removed.
     func refresh() async {
         let targets = Self.catalog.map { ($0.id, directory(for: $0)) }
-        let scanned = await Task.detached(priority: .utility) { () -> [String: KokoroModelState] in
-            var result: [String: KokoroModelState] = [:]
-            for (id, directory) in targets {
-                result[id] = Self.diskState(at: directory)
-            }
-            return result
-        }.value
+        let scanned = await Self.diskStates(of: targets)
         for (id, disk) in scanned {
             if case .downloading = states[id] { continue }
             states[id] = disk
@@ -228,6 +222,14 @@ final class KokoroModelStore {
         if !hasScanned { await refresh() }
     }
 
+    @concurrent nonisolated private static func diskStates(of targets: [(String, URL)]) async -> [String: KokoroModelState] {
+        var result: [String: KokoroModelState] = [:]
+        for (id, directory) in targets {
+            result[id] = diskState(at: directory)
+        }
+        return result
+    }
+
     nonisolated private static func diskState(at directory: URL) -> KokoroModelState {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: directory.path) else { return .notDownloaded }
@@ -237,6 +239,10 @@ final class KokoroModelStore {
             return .notDownloaded
         }
         return .downloaded(bytesOnDisk: directoryBytes(directory))
+    }
+
+    @concurrent nonisolated private static func measuredBytes(_ directory: URL) async -> Int64 {
+        directoryBytes(directory)
     }
 
     nonisolated private static func directoryBytes(_ directory: URL) -> Int64 {
@@ -316,7 +322,7 @@ final class KokoroModelStore {
             states[model.id] = .failed("The voice could not be saved to disk.")
             return
         }
-        let bytes = await Task.detached(priority: .utility) { Self.directoryBytes(directory) }.value
+        let bytes = await Self.measuredBytes(directory)
         states[model.id] = .downloaded(bytesOnDisk: bytes)
     }
 
@@ -327,7 +333,7 @@ final class KokoroModelStore {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled else { return }
-                let bytes = await Task.detached(priority: .utility) { Self.directoryBytes(directory) }.value
+                let bytes = await Self.measuredBytes(directory)
                 guard !Task.isCancelled, let self, self.jobs[model.id]?.token == token,
                       case .downloading = self.state(of: model) else { return }
                 self.states[model.id] = .downloading(fraction: min(Double(bytes) / Double(expected), 0.99))
@@ -353,9 +359,7 @@ final class KokoroModelStore {
         for model in Self.catalog { states[model.id] = .notDownloaded }
     }
 
-    private func removeDirectory(_ directory: URL) async {
-        await Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: directory)
-        }.value
+    @concurrent nonisolated private func removeDirectory(_ directory: URL) async {
+        try? FileManager.default.removeItem(at: directory)
     }
 }
