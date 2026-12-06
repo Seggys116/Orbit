@@ -1,7 +1,11 @@
 //  A real TLS origin presenting a refused cert (hand-encoded X.509 since LibreSSL's
 //  `req` can't set arbitrary notBefore/notAfter), deliberately self-signed and expired.
+//  Served in process over Network.framework, so no interpreter is launched from the test host.
 
+import CommonCrypto
+import CryptoKit
 import Foundation
+import Network
 import Security
 
 final class LiveHTTPSTestServer {
@@ -9,22 +13,20 @@ final class LiveHTTPSTestServer {
     enum ServerError: Error, CustomStringConvertible {
         case keyGeneration(String)
         case signing(String)
-        case pythonMissing
-        case launchFailed(String)
-        case noPort(String)
+        case identity(String)
+        case listener(String)
 
         var description: String {
             switch self {
             case .keyGeneration(let detail): return "key generation failed: \(detail)"
             case .signing(let detail): return "certificate signing failed: \(detail)"
-            case .pythonMissing: return "no python3 interpreter that imports http.server, json and ssl was found"
-            case .launchFailed(let detail): return "server launch failed: \(detail)"
-            case .noPort(let detail): return "server never reported a port: \(detail)"
+            case .identity(let detail): return "TLS identity could not be built: \(detail)"
+            case .listener(let detail): return "TLS listener did not start: \(detail)"
             }
         }
     }
 
-    struct Route {
+    nonisolated struct Route: Sendable {
         var contentType: String
         var body: String
 
@@ -46,8 +48,8 @@ final class LiveHTTPSTestServer {
     let port: UInt16
     let certificate: CertificateFacts
 
-    private let process: Process
-    private let directory: URL
+    private let listener: NWListener
+    private let connections: LiveHTTPSConnections
     private var isStopped = false
 
     var baseURL: URL { URL(string: "https://127.0.0.1:\(port)")! }
@@ -66,157 +68,354 @@ final class LiveHTTPSTestServer {
             notAfter: notAfter
         )
 
-        directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("OrbitLiveHTTPS-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
         let material = try SelfSignedCertificate.make(
             issuerCommonName: issuerCommonName,
             subjectCommonName: subjectCommonName,
             notBefore: notBefore,
             notAfter: notAfter
         )
-        let certificateURL = directory.appendingPathComponent("cert.pem")
-        let keyURL = directory.appendingPathComponent("key.pem")
-        try material.certificatePEM.write(to: certificateURL, atomically: true, encoding: .utf8)
-        try material.privateKeyPEM.write(to: keyURL, atomically: true, encoding: .utf8)
-
-        let scriptURL = directory.appendingPathComponent("server.py")
-        try LiveHTTPSTestServer.serverScript.write(to: scriptURL, atomically: true, encoding: .utf8)
-
-        let encodedRoutes = try JSONSerialization.data(
-            withJSONObject: routes.mapValues { ["contentType": $0.contentType, "body": $0.body] }
+        let identity = try InMemoryIdentity.make(
+            certificateDER: material.certificateDER, privateKeyPKCS1: material.privateKeyPKCS1
         )
-
-        guard let interpreter = LiveHTTPSTestServer.interpreter else { throw ServerError.pythonMissing }
-
-        let output = Pipe()
-        process = Process()
-        process.executableURL = interpreter
-        process.arguments = [
-            scriptURL.path,
-            certificateURL.path,
-            keyURL.path,
-            String(data: encodedRoutes, encoding: .utf8) ?? "{}",
-        ]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            throw ServerError.launchFailed(String(describing: error))
+        guard let secIdentity = sec_identity_create(identity) else {
+            throw ServerError.identity("sec_identity_create returned nil")
         }
 
-        // The script binds port 0 and prints the kernel's choice, so no
-        // window exists for another process to take a port this side picked first.
-        port = try LiveHTTPSTestServer.readPort(from: output, process: process)
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: parameters)
+        } catch {
+            throw ServerError.listener(String(describing: error))
+        }
+        let queue = DispatchQueue(label: "OrbitAppTests.LiveHTTPSTestServer")
+        let connections = LiveHTTPSConnections(routes: routes, queue: queue)
+        listener.newConnectionHandler = { connection in connections.serve(connection) }
+        self.listener = listener
+        self.connections = connections
+        port = try Self.start(listener, on: queue)
     }
 
     func stop() {
         guard !isStopped else { return }
         isStopped = true
-        if process.isRunning { process.terminate() }
-        try? FileManager.default.removeItem(at: directory)
+        listener.cancel()
+        connections.cancelAll()
     }
 
     deinit { stop() }
 
-    // MARK: - Launching
+    // MARK: - Listening
 
-    /// the first interpreter that can import what the server needs. /usr/bin/python3 is an xcrun stub that exits 72
-    /// when the selected Xcode carries no python3, as on the xcode-27 runner image, so being executable is not enough.
-    private static let interpreter: URL? = {
-        let candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-        return candidates.lazy
-            .filter { FileManager.default.isExecutableFile(atPath: $0) }
-            .map(URL.init(fileURLWithPath:))
-            .first(where: canServe)
-    }()
-
-    private static func canServe(with interpreter: URL) -> Bool {
-        let probe = Process()
-        probe.executableURL = interpreter
-        probe.arguments = ["-c", "import http.server, json, ssl"]
-        probe.standardOutput = FileHandle.nullDevice
-        probe.standardError = FileHandle.nullDevice
-        do {
-            try probe.run()
-        } catch {
-            return false
+    /// the kernel picks the port, so no window exists for another process to take one chosen here first.
+    private static func start(_ listener: NWListener, on queue: DispatchQueue) throws -> UInt16 {
+        let outcome = ListenerOutcome()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                outcome.settle(listener.port.map { .success($0.rawValue) } ?? .failure(ServerError.listener("ready with no port")))
+            case .failed(let error), .waiting(let error):
+                outcome.settle(.failure(ServerError.listener(String(describing: error))))
+            case .cancelled:
+                outcome.settle(.failure(ServerError.listener("cancelled before it was ready")))
+            default:
+                break
+            }
         }
-        probe.waitUntilExit()
-        return probe.terminationReason == .exit && probe.terminationStatus == 0
+        listener.start(queue: queue)
+        guard let result = outcome.wait(timeout: .now() + 30) else {
+            listener.cancel()
+            throw ServerError.listener("no ready or failed state within 30 s")
+        }
+        if case .failure = result { listener.cancel() }
+        return try result.get()
+    }
+}
+
+/// the first state the listener settles into; later states are ignored.
+nonisolated private final class ListenerOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private let settled = DispatchSemaphore(value: 0)
+    private var result: Result<UInt16, Error>?
+
+    func settle(_ value: Result<UInt16, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard result == nil else { return }
+        result = value
+        settled.signal()
     }
 
-    private static func readPort(from pipe: Pipe, process: Process) throws -> UInt16 {
-        let handle = pipe.fileHandleForReading
-        var buffer = Data()
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if let line = buffer.firstIndex(of: 0x0A) {
-                let text = String(decoding: buffer[..<line], as: UTF8.self)
-                guard let value = UInt16(text.trimmingCharacters(in: .whitespaces)) else {
-                    throw ServerError.noPort("unparseable first line \(text.debugDescription)")
-                }
-                return value
+    func wait(timeout: DispatchTime) -> Result<UInt16, Error>? {
+        guard settled.wait(timeout: timeout) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+/// answers one HTTP/1.1 request per connection, then closes it, as `Connection: close` promises.
+nonisolated private final class LiveHTTPSConnections: @unchecked Sendable {
+    private let routes: [String: LiveHTTPSTestServer.Route]
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var open: [ObjectIdentifier: NWConnection] = [:]
+    private var isCancelled = false
+
+    init(routes: [String: LiveHTTPSTestServer.Route], queue: DispatchQueue) {
+        self.routes = routes
+        self.queue = queue
+    }
+
+    func serve(_ connection: NWConnection) {
+        lock.lock()
+        let accepted = !isCancelled
+        if accepted { open[ObjectIdentifier(connection)] = connection }
+        lock.unlock()
+        guard accepted else {
+            connection.cancel()
+            return
+        }
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled: self?.forget(connection)
+            default: break
             }
-            guard process.isRunning || !buffer.isEmpty else {
-                throw ServerError.noPort("interpreter exited with status \(process.terminationStatus)")
-            }
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                Thread.sleep(forTimeInterval: 0.02)
+        }
+        connection.start(queue: queue)
+        receiveHead(on: connection, buffered: Data())
+    }
+
+    func cancelAll() {
+        lock.lock()
+        isCancelled = true
+        let all = Array(open.values)
+        open.removeAll()
+        lock.unlock()
+        all.forEach { $0.cancel() }
+    }
+
+    private func forget(_ connection: NWConnection) {
+        lock.lock()
+        open.removeValue(forKey: ObjectIdentifier(connection))
+        lock.unlock()
+    }
+
+    private func receiveHead(on connection: NWConnection, buffered: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return connection.cancel() }
+            var buffer = buffered
+            if let data { buffer.append(data) }
+            if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                self.respond(on: connection, head: buffer[..<end.lowerBound])
+            } else if isComplete || error != nil {
+                connection.cancel()
             } else {
-                buffer.append(chunk)
+                self.receiveHead(on: connection, buffered: buffer)
             }
         }
-        throw ServerError.noPort("timed out")
     }
 
-    private static let serverScript = """
-    import http.server, json, ssl, sys
+    private func respond(on connection: NWConnection, head: Data) {
+        let requestLine = String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+        let target = requestLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        let path = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? target
 
-    routes = json.loads(sys.argv[3])
+        var response: String
+        var body = Data()
+        if let route = routes[path] {
+            body = Data(route.body.utf8)
+            response = "HTTP/1.1 200 OK\r\n"
+            response += "Content-Type: \(route.contentType)\r\n"
+            response += "Content-Length: \(body.count)\r\n"
+            response += "Access-Control-Allow-Origin: *\r\n"
+        } else {
+            response = "HTTP/1.1 404 Not Found\r\n"
+            response += "Content-Length: 0\r\n"
+        }
+        response += "Connection: close\r\n\r\n"
+        var payload = Data(response.utf8)
+        payload.append(body)
+        connection.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+}
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+// MARK: - In-memory identity
 
-        def log_message(self, *args):
-            pass
+/// a SecIdentity needs its certificate and key paired by Security. SecPKCS12Import with kSecImportToMemoryOnly
+/// does that without touching any keychain, so the pair is wrapped in a PKCS #12 blob (RFC 7292) built here.
+nonisolated enum InMemoryIdentity {
+    private static let passphrase = "orbit-live-https"
 
-        def do_GET(self):
-            entry = routes.get(self.path.split("?")[0])
-            if entry is None:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                return
-            body = entry["body"].encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", entry["contentType"])
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
+    static func make(certificateDER: Data, privateKeyPKCS1: Data) throws -> SecIdentity {
+        let localKeyID = Data(SHA256.hash(data: certificateDER).prefix(20))
+        let bagAttributes = MinimalDER.set([
+            MinimalDER.sequence([MinimalDER.oid([1, 2, 840, 113549, 1, 9, 21]), MinimalDER.set([MinimalDER.octetString(localKeyID)])]),
+        ])
+        let privateKeyInfo = MinimalDER.sequence([
+            MinimalDER.integer(0),
+            MinimalDER.sequence([MinimalDER.oid([1, 2, 840, 113549, 1, 1, 1]), MinimalDER.null]),
+            MinimalDER.octetString(privateKeyPKCS1),
+        ])
+        // Security skips a plain keyBag, so the key travels shrouded, as OpenSSL exports it: PBES2 with AES-256-CBC.
+        let keyBag = MinimalDER.sequence([
+            MinimalDER.oid([1, 2, 840, 113549, 1, 12, 10, 1, 2]),
+            MinimalDER.explicit(0, try shrouded(privateKeyInfo)),
+            bagAttributes,
+        ])
+        let certBag = MinimalDER.sequence([
+            MinimalDER.oid([1, 2, 840, 113549, 1, 12, 10, 1, 3]),
+            MinimalDER.explicit(0, MinimalDER.sequence([
+                MinimalDER.oid([1, 2, 840, 113549, 1, 9, 22, 1]), MinimalDER.explicit(0, MinimalDER.octetString(certificateDER)),
+            ])),
+            bagAttributes,
+        ])
+        let authenticatedSafe = MinimalDER.sequence([
+            dataContentInfo(MinimalDER.sequence([certBag])),
+            dataContentInfo(MinimalDER.sequence([keyBag])),
+        ])
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(sys.argv[1], sys.argv[2])
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    print(server.server_address[1], flush=True)
-    server.serve_forever()
-    """
+        let salt = randomBytes(16)
+        let iterations = 2048
+        let macKey = derivedKey(salt: salt, iterations: iterations, purpose: 3, length: SHA256.byteCount)
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: authenticatedSafe, using: SymmetricKey(data: macKey)))
+        let macData = MinimalDER.sequence([
+            MinimalDER.sequence([
+                MinimalDER.sequence([MinimalDER.oid([2, 16, 840, 1, 101, 3, 4, 2, 1]), MinimalDER.null]),
+                MinimalDER.octetString(mac),
+            ]),
+            MinimalDER.octetString(salt),
+            MinimalDER.integer(iterations),
+        ])
+        let pfx = MinimalDER.sequence([MinimalDER.integer(3), dataContentInfo(authenticatedSafe), macData])
+
+        let options: [String: Any] = [
+            kSecImportExportPassphrase as String: passphrase,
+            kSecImportToMemoryOnly as String: true,
+        ]
+        var items: CFArray?
+        let status = SecPKCS12Import(pfx as CFData, options as CFDictionary, &items)
+        guard status == errSecSuccess else {
+            let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+            throw LiveHTTPSTestServer.ServerError.identity("SecPKCS12Import: \(message)")
+        }
+        guard let entry = (items as? [[String: Any]])?.first,
+              let value = entry[kSecImportItemIdentity as String],
+              CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID()
+        else {
+            throw LiveHTTPSTestServer.ServerError.identity("SecPKCS12Import returned no identity")
+        }
+        return value as! SecIdentity
+    }
+
+    /// EncryptedPrivateKeyInfo under PBES2 (RFC 8018): PBKDF2 with HMAC-SHA256, then AES-256-CBC.
+    private static func shrouded(_ privateKeyInfo: Data) throws -> Data {
+        let salt = randomBytes(16)
+        let iv = randomBytes(kCCBlockSizeAES128)
+        let iterations = 2048
+        var key = [UInt8](repeating: 0, count: kCCKeySizeAES256)
+        let password = Array(passphrase.utf8)
+        let derived = password.withUnsafeBufferPointer { passwordBytes in
+            salt.withUnsafeBytes { saltBytes in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    passwordBytes.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) }, passwordBytes.count,
+                    saltBytes.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), UInt32(iterations),
+                    &key, key.count
+                )
+            }
+        }
+        guard derived == kCCSuccess else {
+            throw LiveHTTPSTestServer.ServerError.identity("PBKDF2 failed: \(derived)")
+        }
+        var ciphertext = [UInt8](repeating: 0, count: privateKeyInfo.count + kCCBlockSizeAES128)
+        var written = 0
+        let status = privateKeyInfo.withUnsafeBytes { plain in
+            iv.withUnsafeBytes { ivBytes in
+                CCCrypt(
+                    CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
+                    key, key.count, ivBytes.baseAddress,
+                    plain.baseAddress, plain.count,
+                    &ciphertext, ciphertext.count, &written
+                )
+            }
+        }
+        guard status == kCCSuccess else {
+            throw LiveHTTPSTestServer.ServerError.identity("AES-256-CBC failed: \(status)")
+        }
+        let algorithm = MinimalDER.sequence([
+            MinimalDER.oid([1, 2, 840, 113549, 1, 5, 13]),
+            MinimalDER.sequence([
+                MinimalDER.sequence([
+                    MinimalDER.oid([1, 2, 840, 113549, 1, 5, 12]),
+                    MinimalDER.sequence([
+                        MinimalDER.octetString(salt),
+                        MinimalDER.integer(iterations),
+                        MinimalDER.sequence([MinimalDER.oid([1, 2, 840, 113549, 2, 9]), MinimalDER.null]),
+                    ]),
+                ]),
+                MinimalDER.sequence([MinimalDER.oid([2, 16, 840, 1, 101, 3, 4, 1, 42]), MinimalDER.octetString(iv)]),
+            ]),
+        ])
+        return MinimalDER.sequence([algorithm, MinimalDER.octetString(Data(ciphertext.prefix(written)))])
+    }
+
+    private static func randomBytes(_ count: Int) -> Data {
+        Data((0..<count).map { _ in UInt8.random(in: 0...255) })
+    }
+
+    private static func dataContentInfo(_ content: Data) -> Data {
+        MinimalDER.sequence([MinimalDER.oid([1, 2, 840, 113549, 1, 7, 1]), MinimalDER.explicit(0, MinimalDER.octetString(content))])
+    }
+
+    /// RFC 7292 appendix B.2 with SHA-256; purpose 3 derives the MAC key.
+    private static func derivedKey(salt: Data, iterations: Int, purpose: UInt8, length: Int) -> Data {
+        let blockSize = 64
+        var password: [UInt8] = []
+        for unit in passphrase.utf16 { password += [UInt8(unit >> 8), UInt8(unit & 0xFF)] }
+        password += [0, 0]
+        func filled(_ bytes: [UInt8]) -> [UInt8] {
+            guard !bytes.isEmpty else { return [] }
+            let count = blockSize * ((bytes.count + blockSize - 1) / blockSize)
+            return (0..<count).map { bytes[$0 % bytes.count] }
+        }
+        let diversifier = [UInt8](repeating: purpose, count: blockSize)
+        var input = filled(Array(salt)) + filled(password)
+        var output: [UInt8] = []
+        while output.count < length {
+            var block = Array(SHA256.hash(data: diversifier + input))
+            for _ in 1..<iterations { block = Array(SHA256.hash(data: block)) }
+            output += block
+            guard output.count < length else { break }
+            let addend = (0..<blockSize).map { block[$0 % block.count] }
+            for start in stride(from: 0, to: input.count, by: blockSize) {
+                var carry = 1
+                for index in stride(from: blockSize - 1, through: 0, by: -1) {
+                    let sum = Int(input[start + index]) + Int(addend[index]) + carry
+                    input[start + index] = UInt8(sum & 0xFF)
+                    carry = sum >> 8
+                }
+            }
+        }
+        return Data(output.prefix(length))
+    }
 }
 
 // MARK: - Certificate generation
 
-enum SelfSignedCertificate {
+nonisolated enum SelfSignedCertificate {
 
     struct Material {
-        var certificatePEM: String
-        var privateKeyPEM: String
+        var certificateDER: Data
+        var privateKeyPKCS1: Data
     }
 
     static func make(
@@ -229,8 +428,8 @@ enum SelfSignedCertificate {
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
             kSecAttrKeySizeInBits as String: 2048,
-            // Never a keychain item: a test must not leave key material behind,
-            // and nothing here needs a SecIdentity.
+            // Never a keychain item: a test must not leave key material behind.
+            // The identity built from it is imported in memory only.
             kSecAttrIsPermanent as String: false,
         ]
         guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
@@ -274,10 +473,7 @@ enum SelfSignedCertificate {
         }
 
         let certificate = MinimalDER.sequence([tbs, signatureAlgorithm, MinimalDER.bitString(signature)])
-        return Material(
-            certificatePEM: pem(label: "CERTIFICATE", der: certificate),
-            privateKeyPEM: pem(label: "RSA PRIVATE KEY", der: pkcs1PrivateKey)
-        )
+        return Material(certificateDER: certificate, privateKeyPKCS1: pkcs1PrivateKey)
     }
 
     private static func name(commonName: String) -> Data {
@@ -332,24 +528,11 @@ enum SelfSignedCertificate {
         let octets = parts.compactMap { UInt8($0) }
         return octets.count == 4 ? octets : nil
     }
-
-    private static func pem(label: String, der: Data) -> String {
-        let encoded = der.base64EncodedString()
-        var lines: [String] = ["-----BEGIN \(label)-----"]
-        var index = encoded.startIndex
-        while index < encoded.endIndex {
-            let end = encoded.index(index, offsetBy: 64, limitedBy: encoded.endIndex) ?? encoded.endIndex
-            lines.append(String(encoded[index..<end]))
-            index = end
-        }
-        lines.append("-----END \(label)-----")
-        return lines.joined(separator: "\n") + "\n"
-    }
 }
 
 // MARK: - Minimal DER encoder
 
-enum MinimalDER {
+nonisolated enum MinimalDER {
 
     static let null = Data([0x05, 0x00])
 
