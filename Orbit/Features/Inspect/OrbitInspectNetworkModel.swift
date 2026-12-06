@@ -224,8 +224,9 @@ final class OrbitNetworkModel: OrbitInspectModule {
     func noteMainFrameRequest(url: URL, method: String, headers: [OrbitHeader], body: NetRequestBody?) {
         guard isRecording else { return }
         let absolute = url.absoluteString
-        if let idx = provisionalMainDocumentIndex(url: absolute) {
+        if let idx = mainDocumentIndex(joining: .navigationRequest, url: absolute) {
             var rec = _all[idx].rich
+            rec.navigationRequestSeen = true
             if rec.requestHeaders.isEmpty { rec.requestHeaders = headers }
             if !method.isEmpty { rec.method = method }
             rec.resourceType = "document"
@@ -242,6 +243,7 @@ final class OrbitNetworkModel: OrbitInspectModule {
         record.requestHeaders = headers
         record.requestBody = body ?? takePendingForm(url: absolute, method: record.method)
         record.pending = true
+        record.navigationRequestSeen = true
         setRecord(record)
     }
 
@@ -251,8 +253,9 @@ final class OrbitNetworkModel: OrbitInspectModule {
             .map { OrbitHeader(name: "\($0.key)", value: "\($0.value)") }
             .sorted { $0.name.lowercased() < $1.name.lowercased() }
         let mime = response.mimeType ?? ""
-        if let idx = provisionalMainDocumentIndex(url: absolute) ?? provisionalMainDocumentIndex(url: "") {
+        if let idx = mainDocumentIndex(joining: .navigationResponse, url: absolute) {
             var rec = _all[idx].rich
+            rec.navigationResponseSeen = true
             rec.status = response.statusCode
             rec.statusText = OrbitNetworkLogic.statusText(for: response.statusCode)
             if rec.responseHeaders.isEmpty { rec.responseHeaders = headers }
@@ -277,14 +280,14 @@ final class OrbitNetworkModel: OrbitInspectModule {
         record.mimeType = mime
         record.pending = false
         record.nativeResponseSeen = true
+        record.navigationResponseSeen = true
         setRecord(record)
     }
 
     func adoptNativeMainDocument(
         loadID: String, url: String, method: String, headers: [OrbitHeader], timestamp: Double
     ) -> Bool {
-        guard let idx = provisionalMainDocumentIndex(url: url),
-              _all[idx].rich.id.hasPrefix("nav-") else { return false }
+        guard let idx = mainDocumentIndex(joining: .loadRequest(id: loadID), url: url) else { return false }
         var rec = _all[idx].rich
         rec.id = loadID
         rec.nativeEventTimestamp = timestamp
@@ -612,14 +615,24 @@ final class OrbitNetworkModel: OrbitInspectModule {
         if derivedDirty { rebuildFiltered() }
     }
 
-    private func provisionalMainDocumentIndex(url: String) -> Int? {
-        for i in stride(from: _all.count - 1, through: 0, by: -1) {
-            let rec = _all[i].rich
-            guard rec.pending, rec.isMainFrame else { continue }
-            guard rec.resourceType == "document" || rec.resourceType == "main_frame" || rec.id.hasPrefix("nav-") else { continue }
-            if url.isEmpty || rec.url == url { return i }
+    /// The log position of the main-document row a report joins; the rule lives in OrbitNetworkLogic so it is unit tested.
+    private func mainDocumentIndex(joining event: NetMainDocumentEvent, url: String) -> Int? {
+        var positions: [Int] = []
+        var rows: [NetMainDocumentReport] = []
+        for position in _all.indices {
+            let rec = _all[position].rich
+            guard rec.isMainFrame,
+                  rec.resourceType == "document" || rec.resourceType == "main_frame" || rec.id.hasPrefix("nav-") else { continue }
+            positions.append(position)
+            rows.append(NetMainDocumentReport(
+                url: rec.url,
+                loadID: rec.id.hasPrefix("nav-") ? nil : rec.id,
+                navigationRequestSeen: rec.navigationRequestSeen,
+                navigationResponseSeen: rec.navigationResponseSeen,
+                pending: rec.pending
+            ))
         }
-        return nil
+        return OrbitNetworkLogic.mainDocumentRow(joining: event, url: url, rows: rows).map { positions[$0] }
     }
 
     private func findUnmergedNativeRecord(url: String) -> Int? {

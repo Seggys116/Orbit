@@ -767,6 +767,100 @@ final class OrbitInspectNetworkTests: XCTestCase {
         XCTAssertFalse(OrbitNetworkLogic.cookiePathMatches(requestPath: "/docsearch", cookiePath: "/docs"))
         XCTAssertFalse(OrbitNetworkLogic.cookiePathMatches(requestPath: "/other", cookiePath: "/docs"))
     }
+
+    // MARK: - one row per main document
+
+    /// Every order the two channels can report one navigation in: the navigation's request precedes its response,
+    /// and the load's request precedes its completion; everything else may interleave.
+    private static func navigationOrders(loadID: String) -> [[NetMainDocumentEvent]] {
+        let events: [NetMainDocumentEvent] = [.loadRequest(id: loadID), .navigationRequest, .navigationResponse, .loadCompleted(id: loadID)]
+        func permutations(_ items: [NetMainDocumentEvent]) -> [[NetMainDocumentEvent]] {
+            guard items.count > 1 else { return [items] }
+            return items.indices.flatMap { index -> [[NetMainDocumentEvent]] in
+                var rest = items
+                let first = rest.remove(at: index)
+                return permutations(rest).map { [first] + $0 }
+            }
+        }
+        return permutations(events).filter { order in
+            order.firstIndex(of: .navigationRequest)! < order.firstIndex(of: .navigationResponse)!
+                && order.firstIndex(of: .loadRequest(id: loadID))! < order.firstIndex(of: .loadCompleted(id: loadID))!
+        }
+    }
+
+    private static func apply(_ order: [NetMainDocumentEvent], url: String, to rows: inout [NetMainDocumentReport]) {
+        for event in order { OrbitNetworkLogic.applyMainDocument(event, url: url, to: &rows) }
+    }
+
+    func testEveryInterleavingOfOneNavigationIsOneFinishedRow() {
+        let orders = Self.navigationOrders(loadID: "7")
+        XCTAssertEqual(orders.count, 6)
+        for order in orders {
+            var rows: [NetMainDocumentReport] = []
+            Self.apply(order, url: "http://127.0.0.1:5000/", to: &rows)
+            XCTAssertEqual(rows, [NetMainDocumentReport(
+                url: "http://127.0.0.1:5000/", loadID: "7",
+                navigationRequestSeen: true, navigationResponseSeen: true, pending: false
+            )], "\(order)")
+        }
+    }
+
+    /// The two orders behind the duplicate document row: the navigation's response finished the row before the load
+    /// claimed it, or the load finished the row before the navigation's response arrived.
+    func testTheResponseOrLoadFinishingFirstStillYieldsOneRow() {
+        let url = "http://127.0.0.1:5000/"
+        var navigationFirst: [NetMainDocumentReport] = []
+        Self.apply([.navigationRequest, .navigationResponse, .loadRequest(id: "1"), .loadCompleted(id: "1")], url: url, to: &navigationFirst)
+        XCTAssertEqual(navigationFirst.count, 1)
+        var loadFirst: [NetMainDocumentReport] = []
+        Self.apply([.loadRequest(id: "1"), .navigationRequest, .loadCompleted(id: "1"), .navigationResponse], url: url, to: &loadFirst)
+        XCTAssertEqual(loadFirst.count, 1)
+    }
+
+    /// A reload of the same URL is a second request, so it is a second row whatever order either navigation reported in.
+    func testAReloadOfTheSameURLIsASecondRowInEveryOrder() {
+        let url = "http://127.0.0.1:5000/"
+        for first in Self.navigationOrders(loadID: "1") {
+            for second in Self.navigationOrders(loadID: "2") {
+                var rows: [NetMainDocumentReport] = []
+                Self.apply(first, url: url, to: &rows)
+                Self.apply(second, url: url, to: &rows)
+                XCTAssertEqual(rows.map(\.loadID), ["1", "2"], "\(first) then \(second)")
+                XCTAssertTrue(rows.allSatisfy { $0.navigationRequestSeen && $0.navigationResponseSeen && !$0.pending }, "\(first) then \(second)")
+            }
+        }
+    }
+
+    func testARedirectedNavigationIsOneRowAtTheFinalURL() {
+        var rows: [NetMainDocumentReport] = []
+        OrbitNetworkLogic.applyMainDocument(.navigationRequest, url: "http://a.test/old", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.loadRequest(id: "3"), url: "http://a.test/old", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.navigationResponse, url: "http://a.test/new", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.loadCompleted(id: "3"), url: "http://a.test/new", to: &rows)
+        XCTAssertEqual(rows, [NetMainDocumentReport(
+            url: "http://a.test/new", loadID: "3", navigationRequestSeen: true, navigationResponseSeen: true, pending: false
+        )])
+    }
+
+    /// A second navigation can start before the first one's load is reported; each load still finds its own row.
+    func testOverlappingNavigationsEachKeepTheirOwnRow() {
+        var rows: [NetMainDocumentReport] = []
+        OrbitNetworkLogic.applyMainDocument(.navigationRequest, url: "http://a.test/one", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.navigationRequest, url: "http://a.test/two", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.loadRequest(id: "1"), url: "http://a.test/one", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.loadRequest(id: "2"), url: "http://a.test/two", to: &rows)
+        OrbitNetworkLogic.applyMainDocument(.navigationResponse, url: "http://a.test/two", to: &rows)
+        XCTAssertEqual(rows.map(\.url), ["http://a.test/one", "http://a.test/two"])
+        XCTAssertEqual(rows.map(\.loadID), ["1", "2"])
+        XCTAssertEqual(rows.map(\.navigationResponseSeen), [false, true])
+    }
+
+    /// Only a report for the same document joins a row; a load of another URL is never mistaken for it.
+    func testALoadOfAnotherURLNeverJoinsTheDocumentRow() {
+        let rows = [NetMainDocumentReport(url: "http://a.test/", navigationRequestSeen: true, navigationResponseSeen: true, pending: false)]
+        XCTAssertNil(OrbitNetworkLogic.mainDocumentRow(joining: .loadRequest(id: "9"), url: "http://a.test/app.js", rows: rows))
+        XCTAssertEqual(OrbitNetworkLogic.mainDocumentRow(joining: .loadRequest(id: "9"), url: "http://a.test/", rows: rows), 0)
+    }
 }
 
 private struct RingItem: Identifiable, Equatable {

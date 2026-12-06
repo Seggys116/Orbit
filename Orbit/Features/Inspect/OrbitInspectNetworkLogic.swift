@@ -260,7 +260,74 @@ struct NetSummary: Equatable, Sendable {
 }
 
 
+/// The page's main document is reported twice: by the navigation delegate (request, then response) and by WebKit's
+/// resource-load delegate under its load ID. The two arrive on separate channels in either order, and both must land in one row.
+enum NetMainDocumentEvent: Equatable, Sendable {
+    case loadRequest(id: String)
+    case navigationRequest
+    case navigationResponse
+    case loadCompleted(id: String)
+}
+
+/// What one main-document row has been told so far.
+struct NetMainDocumentReport: Equatable, Sendable {
+    var url: String
+    /// set once WebKit's resource-load delegate has claimed the row.
+    var loadID: String?
+    var navigationRequestSeen = false
+    var navigationResponseSeen = false
+    var pending = true
+
+    func hasSeen(_ event: NetMainDocumentEvent) -> Bool {
+        switch event {
+        case .loadRequest: return loadID != nil
+        case .navigationRequest: return navigationRequestSeen
+        case .navigationResponse: return navigationResponseSeen
+        case .loadCompleted(let id): return loadID != id
+        }
+    }
+}
+
 enum OrbitNetworkLogic {
+
+    /// The row, among main-document rows in arrival order, that `event` belongs to; nil starts a new row.
+    /// Searching from the newest, a row that already saw this kind of report belongs to an earlier navigation, so the search
+    /// stops there. Before it, the row for the same URL joins whatever the other channel has done, finished or not.
+    /// A navigation response also joins a still-pending row under another URL, which is the request it was redirected from.
+    static func mainDocumentRow(joining event: NetMainDocumentEvent, url: String, rows: [NetMainDocumentReport]) -> Int? {
+        if case .loadCompleted(let id) = event { return rows.lastIndex { $0.loadID == id } }
+        for index in rows.indices.reversed() {
+            let row = rows[index]
+            if row.hasSeen(event) { return nil }
+            if row.url == url { return index }
+            if event == .navigationResponse, url.isEmpty || row.pending { return index }
+        }
+        return nil
+    }
+
+    /// Applies one report to the rows the way the network log does, returning the row it landed in.
+    @discardableResult
+    static func applyMainDocument(_ event: NetMainDocumentEvent, url: String, to rows: inout [NetMainDocumentReport]) -> Int? {
+        let joined = mainDocumentRow(joining: event, url: url, rows: rows)
+        if case .loadCompleted = event {
+            if let joined { rows[joined].pending = false }
+            return joined
+        }
+        let index = joined ?? {
+            rows.append(NetMainDocumentReport(url: url))
+            return rows.count - 1
+        }()
+        switch event {
+        case .loadRequest(let id): rows[index].loadID = id
+        case .navigationRequest: rows[index].navigationRequestSeen = true
+        case .navigationResponse:
+            rows[index].navigationResponseSeen = true
+            rows[index].pending = false
+            if !url.isEmpty { rows[index].url = url }
+        case .loadCompleted: break
+        }
+        return index
+    }
 
     /// Cross-origin resources without Timing-Allow-Origin have zero per-phase values but non-zero duration; those are flagged `crossOriginOpaque`.
     static func phases(from t: NetResourceTimingRaw) -> NetTimingBreakdown {

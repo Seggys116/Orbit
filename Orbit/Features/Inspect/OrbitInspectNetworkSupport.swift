@@ -87,6 +87,9 @@ struct NetRecord: Identifiable, Sendable {
     var responseType: String = ""
     /// True once WebKit's own response headers were stored, which is the only source of Set-Cookie.
     var nativeResponseSeen: Bool = false
+    /// Which of the navigation delegate's two reports reached a main-document row; see NetMainDocumentEvent.
+    var navigationRequestSeen: Bool = false
+    var navigationResponseSeen: Bool = false
     var wsFrames: [NetWSFrame] = []
     var wsState: String = ""
     var sseMessages: [NetSSEMessage] = []
