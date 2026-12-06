@@ -1,7 +1,7 @@
 import XCTest
 
-// a search results page fits the page area, pinching out stops at the page's width, and the page keeps its own
-// light scheme while orbit itself is dark. the touches are synthesised inside the simulated device.
+// a search results page fits the page area and pinching out stops at the page's width. the touches are synthesised
+// inside the simulated device.
 final class PageFitZoomTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -18,8 +18,7 @@ final class PageFitZoomTests: XCTestCase {
         save("home", in: app)
 
         let page = app.webViews.firstMatch
-        // google asks for cookie consent in some regions, on the phone before the search box; it must render in the
-        // page's own light scheme.
+        // google asks for cookie consent in some regions, on the phone before the search box.
         dismissConsent(on: page, in: app)
         let fields = page.descendants(matching: .any).matching(NSPredicate(format: "elementType == %d OR elementType == %d OR elementType == %d",
             XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue, XCUIElement.ElementType.searchField.rawValue))
@@ -52,7 +51,7 @@ final class PageFitZoomTests: XCTestCase {
             assertFitsWidth(page, in: app, "fit to this screen left the page wider than the page area")
         }
 
-        // orbit's own dark mode still darkens the page, and turning it off brings the light page back.
+        // orbit's own dark mode darkens the page, and turning it off gives the page back its own scheme.
         pageAction("Dark Mode", in: app)
         sleep(4)
         save("dark-mode-on", in: app)

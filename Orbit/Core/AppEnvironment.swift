@@ -1704,11 +1704,13 @@ final class AppEnvironment {
 
     // a web page sees a dark colour scheme only where the person turned on Dark Mode for its site; orbit's own pages
     // follow the app.
+    // pages follow orbit's appearance, so a site with its own dark theme shows it; per-site dark mode only forces dark.
     static func contentColorScheme(for contents: any WebContents, url: URL? = nil) -> ContentColorScheme? {
-        guard let url = url ?? contents.navigationState.url, SiteDarkModeStore.hostKey(for: url) != nil else {
-            return AppearanceSettings.shared.engineColorScheme
+        if let url = url ?? contents.navigationState.url, SiteDarkModeStore.hostKey(for: url) != nil,
+           SiteDarkModeRuntime.isActive(for: url, privateSession: !contents.session.isPersistent) {
+            return .dark
         }
-        return SiteDarkModeRuntime.isActive(for: url, privateSession: !contents.session.isPersistent) ? .dark : .light
+        return AppearanceSettings.shared.engineColorScheme
     }
 
     // processRoot is included explicitly and de-duplicated by identity: it

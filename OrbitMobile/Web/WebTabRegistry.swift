@@ -134,14 +134,13 @@ final class WebTab: NSObject {
         webView.scrollView.backgroundColor = color
     }
 
-    // web content takes its colour scheme from orbit's per-site dark mode alone, never from the app or the system,
-    // so a page only sees prefers-color-scheme: dark where the reader turned dark mode on for it.
+    // pages follow the app's appearance, so a site with its own dark theme shows it; per-site dark mode only forces dark.
     func updatePageAppearance(for url: URL? = nil) {
         let url = url ?? webView.url
         let isDark = url.flatMap(SiteDarkModeStore.hostKey(for:)).map {
             SiteDarkModeStore.isEnabled(forHost: $0, privateSession: SiteDarkModeCoordinator.isPrivate(self))
         } ?? false
-        let style: UIUserInterfaceStyle = isDark ? .dark : .light
+        let style: UIUserInterfaceStyle = isDark ? .dark : .unspecified
         guard webView.overrideUserInterfaceStyle != style else { return }
         webView.overrideUserInterfaceStyle = style
         // the new trait reaches the web process now, ahead of any script the dark mode engine runs next.

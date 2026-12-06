@@ -79,6 +79,38 @@ final class PreferredColorSchemeLiveTests: XCTestCase {
         XCTAssertLessThan(pixel.2, 40, "page painted its light background under a dark appearance (blue channel)")
     }
 
+    // the tests above load with no base url, which per-site dark mode never looks at; a site at a real web address
+    // must follow orbit's appearance too, so one with its own dark theme shows it without dark mode turned on.
+    func testAWebSiteFollowsADarkAppearanceWithoutSiteDarkMode() throws {
+        let result = try WebKitLiveEngineHost.runLive(timeout: 60) { () -> (matches: Bool, pixel: (Int, Int, Int)?) in
+            AppearanceSettings.shared.selection = .dark
+            EngineAppearance.apply()
+
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+            contents.view.frame = NSRect(x: 0, y: 0, width: 320, height: 240)
+            let site = try XCTUnwrap(URL(string: "https://orbit-scheme-test.example/"))
+            XCTAssertFalse(SiteDarkModeRuntime.isActive(for: site, privateSession: !contents.session.isPersistent),
+                           "test precondition: per-site dark mode is on for the test host")
+            contents.loadHTML(PreferredColorSchemeLiveTests.page, baseURL: site)
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            // the app pushes the appearance again on a loaded page whenever it changes or a tab returns
+            EngineAppearance.apply()
+
+            let matches = try await PreferredColorSchemeLiveTests.prefersDark(contents)
+            return (matches, await PreferredColorSchemeLiveTests.centrePixel(of: contents))
+        }
+
+        XCTAssertTrue(
+            result.matches,
+            "with Orbit set to Dark, a page at a web address still answered prefers-color-scheme: light — sites with their own dark theme are forced light"
+        )
+        let pixel = try XCTUnwrap(result.pixel, "capturePreview returned nothing")
+        XCTAssertLessThan(pixel.0, 40, "the site painted its light background under a dark appearance (red channel)")
+        XCTAssertLessThan(pixel.1, 40, "the site painted its light background under a dark appearance (green channel)")
+        XCTAssertLessThan(pixel.2, 40, "the site painted its light background under a dark appearance (blue channel)")
+    }
+
     func testAppearanceChangeRethemesAPageThatIsAlreadyLoaded() throws {
         let result = try WebKitLiveEngineHost.runLive(timeout: 60) { () -> (dark: Bool, light: Bool, pixel: (Int, Int, Int)?) in
             AppearanceSettings.shared.selection = .dark
