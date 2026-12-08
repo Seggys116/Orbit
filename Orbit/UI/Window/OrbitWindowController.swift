@@ -41,6 +41,17 @@ final class OrbitWindowController: NSWindowController, NSWindowDelegate {
         return nil
     }
 
+    /// The ordinary browsing window nearest the front, for a link that arrives from another app: it has to land in the window being looked at, and an independent window keeps its own selection apart from the document's.
+    static var frontmostStandardEnvironment: AppEnvironment? {
+        for window in NSApp.orderedWindows where window.isVisible {
+            if let controller = openControllers.first(where: { $0.window === window }),
+               controller.session.kind == .standard || controller.session.kind == .independentStandard {
+                return controller.session.environment
+            }
+        }
+        return nil
+    }
+
     static func environment(forWindow window: NSWindow) -> AppEnvironment? {
         openControllers.first { $0.window === window }?.session.environment
     }

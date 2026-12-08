@@ -1058,6 +1058,7 @@ final class AppEnvironment {
             store.openTab(url: url, in: spaceID, section: section, activate: activate, openedFrom: openerID)
         }
         if let siteProfileID { _ = store.setSiteProfile(siteProfileID, forTab: tabID) }
+        if activate { claimSelectionForThisWindow(tabID) }
         // No visit is recorded here: the page's own commit records it, with its final address and its own title. A visit
         // recorded before the load kept the address as it was asked for (before any redirect) and an empty title.
         materializeWebContents(for: tabID, url: url)

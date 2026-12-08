@@ -163,6 +163,48 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
         }
     }
 
+    /// Bytes WebKit already holds, such as a PDF saved from its viewer, go through the same destination and reporting as a transfer.
+    func save(_ data: Data, suggestedFilename: String, mimeType: String, sourceURL: URL?, owner: WebKitWebContents) {
+        let entry = Entry(
+            id: UUID(), owner: owner, dataStore: owner.webView.configuration.websiteDataStore,
+            userAgent: owner.webView.customUserAgent, options: nil
+        )
+        entry.sourceURL = sourceURL ?? owner.webView.url
+        entries[entry.id] = entry
+        let response = URLResponse(
+            url: entry.sourceURL ?? URL(fileURLWithPath: "/"), mimeType: mimeType,
+            expectedContentLength: data.count, textEncodingName: nil
+        )
+        Task { @MainActor in
+            guard let target = await self.decideDestination(entry, response: response, suggestedFilename: suggestedFilename) else { return }
+            guard entry.intent == .none else {
+                self.finishCancel(entry)
+                return
+            }
+            entry.finalizing = true
+            let destination = entry.destination
+            let partial = entry.partialURL
+            let entryID = entry.id
+            let settled: SettledDownloadFile
+            if let failure = await Self.writeSavedData(data, to: target) {
+                settled = .failed(failure)
+            } else {
+                settled = await Self.settleFinishedFile(destination: destination, partial: partial)
+            }
+            self.applySettledFile(entryID: entryID, destination: destination, settled: settled)
+        }
+    }
+
+    @concurrent
+    private nonisolated static func writeSavedData(_ data: Data, to target: URL) async -> String? {
+        do {
+            try data.write(to: target, options: .withoutOverwriting)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     // MARK: - Extension downloads
 
     func startExtensionDownload(_ request: URLRequest, session: WebKitSession, options: ExtensionOptions) async throws -> UUID {

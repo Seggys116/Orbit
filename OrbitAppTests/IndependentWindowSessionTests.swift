@@ -88,6 +88,25 @@ final class IndependentWindowSessionTests: XCTestCase {
         XCTAssertEqual(second.activeTabID, pageB, "Choosing a tab in the first window moved the second window's page.")
     }
 
+    func test_aLinkFromAnotherApp_opensInTheWindowInFrontAndIsShownThere() {
+        let savedDestination = RoutingDefaults.destination
+        RoutingDefaults.destination = .mostRecentSpace
+        defer { RoutingDefaults.destination = savedDestination }
+        let firstWindow = register(WindowSession.standard(on: first))
+        let session = WindowSession.independentStandard(on: first)
+        let secondWindow = register(session)
+        let second = session.environment
+        second.activateTab(pageB)
+        firstWindow.orderFront(nil)
+        secondWindow.orderFront(nil)
+        let link = URL(string: "https://link.example.com/from-another-app")!
+
+        first.handleExternalOpen(url: link)
+
+        XCTAssertEqual(second.activeTab?.url, link, "A link from another app opened a tab but the window in front stayed on its own page.")
+        XCTAssertEqual(first.activeTabID, pageA, "The window behind was moved by a link opened in the window in front.")
+    }
+
     func test_aTabShownInAnotherWindow_isNotTakenOrShownTwice() {
         let second = openSecondWindow()
         let before = second.activeTabID

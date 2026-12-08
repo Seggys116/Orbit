@@ -41,6 +41,19 @@ extension WebKitWebContents {
         }
     }
 
+    // The PDF viewer's Save PDF button hands its bytes to this private selector and does nothing when the delegate lacks it.
+    @objc(_webView:saveDataToFile:suggestedFilename:mimeType:originatingURL:)
+    func webViewSaveDataToFile(
+        _ webView: WKWebView,
+        data: Data,
+        suggestedFilename: String,
+        mimeType: String,
+        originatingURL: URL?
+    ) {
+        guard !isClosed else { return }
+        WebKitDownloads.shared.save(data, suggestedFilename: suggestedFilename, mimeType: mimeType, sourceURL: originatingURL, owner: self)
+    }
+
     private func presentDialog(
         _ kind: JavaScriptDialogKind,
         message: String,

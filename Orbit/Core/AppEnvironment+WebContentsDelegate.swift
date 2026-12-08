@@ -782,6 +782,9 @@ extension AppEnvironment: WebContentsDelegate {
     // Little Orbit remains the backstop for a stored default that cannot be
     // honoured — applyRoutingRule returns false for a destination it can't reach.
     func handleExternalOpen(url: URL) {
+        if let window = OrbitWindowController.frontmostStandardEnvironment, window !== self {
+            return window.handleExternalOpen(url: url)
+        }
         if let rule = matchingRoutingRule(for: url), applyRoutingRule(rule, url: url, sourceTabID: UUID()) {
             return revealBrowserWindow(unlessOpenedIn: rule.destination)
         }
@@ -849,7 +852,7 @@ extension AppEnvironment: WebContentsDelegate {
             LittleOrbitWindowController.open(url: url)
             return true
         case .mostRecentSpace:
-            guard let spaceID = state.activeSpaceID ?? spaces.first?.id else { return false }
+            guard let spaceID = activeSpace?.id ?? spaces.first?.id else { return false }
             openTab(url: url, in: spaceID, section: .today, activate: true)
             return true
         }

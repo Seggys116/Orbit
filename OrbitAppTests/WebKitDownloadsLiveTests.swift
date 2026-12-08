@@ -340,6 +340,67 @@ final class WebKitDownloadsLiveTests: LiveEnvironmentTestCase {
         }
     }
 
+    // MARK: - PDF viewer
+
+    private static let pdfBytes: Data = {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let context = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 20, y: 20, width: 160, height: 160))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }()
+
+    private static func buttons(in view: NSView) -> [NSButton] {
+        ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap { buttons(in: $0) }
+    }
+
+    func test_thePDFViewersSaveButtonDownloadsTheDocument() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withFixture(routes: [
+                "/paper.pdf": .init(contentType: "application/pdf", data: Self.pdfBytes),
+            ]) { fixture in
+                // the viewer only puts up its toolbar for a page in a window
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let webView = fixture.contents.webView
+                webView.frame = window.contentView!.bounds
+                window.contentView!.addSubview(webView)
+                window.orderFront(nil)
+                fixture.contents.setVisible(true)
+                defer {
+                    webView.removeFromSuperview()
+                    window.close()
+                }
+
+                fixture.contents.load(fixture.server.baseURL.appendingPathComponent("paper.pdf"))
+                var saveButton: NSButton?
+                try await Self.poll("the PDF viewer's Save PDF button") {
+                    saveButton = Self.buttons(in: webView).first { $0.action == NSSelectorFromString("saveAction") }
+                    return saveButton != nil
+                }
+                XCTAssertNil(fixture.recorder.downloadID, "showing the PDF must not download it")
+
+                try XCTUnwrap(saveButton).performClick(nil)
+                try await Self.poll("the saved PDF to complete") { self.record(fixture)?.state == .completed }
+
+                let item = try XCTUnwrap(self.record(fixture))
+                XCTAssertEqual(item.destinationURL.lastPathComponent, "paper.pdf")
+                XCTAssertEqual(item.destinationURL.deletingLastPathComponent().standardizedFileURL, fixture.directory.standardizedFileURL)
+                XCTAssertEqual(try Data(contentsOf: item.destinationURL), Self.pdfBytes, "the file must be the PDF the page showed")
+                XCTAssertEqual(item.mimeType, "application/pdf")
+                XCTAssertEqual(item.sourceURL.path, "/paper.pdf")
+                XCTAssertEqual(item.receivedBytes, Int64(Self.pdfBytes.count))
+                XCTAssertEqual(fixture.recorder.states.filter { $0 == .completed }.count, 1)
+                XCTAssertEqual(fixture.contents.navigationState.url?.path, "/paper.pdf", "saving must not navigate the page")
+            }
+        }
+    }
+
     // MARK: - Save page
 
     func test_savePageWritesAUniquelyNamedWebArchive() throws {
