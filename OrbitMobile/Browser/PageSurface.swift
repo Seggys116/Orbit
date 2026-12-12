@@ -28,6 +28,11 @@ struct PageSurface: View {
                 }
                 FirstFrameCover(space: space, tab: tab, state: live.state)
                     .id(tab.id)
+                if let warning = live.state.certificateWarning {
+                    CertificateWarningView(warning: warning, answer: { live.answerCertificateWarning(proceed: $0) })
+                        .padding(.top, insets.top)
+                        .padding(.bottom, insets.bottom)
+                }
             } else if let tab, let page = OrbitInternalPage(url: tab.url) {
                 OrbitInternalPageView(page: page, space: space, tab: tab, insets: insets)
             } else if let tab {
@@ -162,6 +167,40 @@ private struct PageErrorView: View {
                 .multilineTextAlignment(.center)
             Button("Try Again", action: retry)
                 .buttonStyle(.glassProminent)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
+    }
+}
+
+private struct CertificateWarningView: View {
+    var warning: CertificateWarning
+    var answer: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.trianglebadge.exclamationmark")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(.red)
+            Text("This connection isn't private")
+                .font(.headline)
+            Text("Orbit couldn't verify the identity of \(warning.host).")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text(warning.reason)
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button("Cancel") { answer(false) }
+                    .buttonStyle(.glass)
+                Button("Proceed Anyway") { answer(true) }
+                    .buttonStyle(.glassProminent)
+                    .tint(.red)
+            }
+            .padding(.top, 6)
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

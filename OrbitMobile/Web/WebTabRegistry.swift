@@ -4,6 +4,13 @@ import SwiftUI
 import UIKit
 import WebKit
 
+// what the page's certificate got wrong, shown while the connection waits for an answer.
+struct CertificateWarning: Equatable {
+    var host: String
+    var subject: String
+    var reason: String
+}
+
 // live page state for one tab; the persisted Tab only keeps url and title.
 @MainActor
 @Observable
@@ -30,6 +37,7 @@ final class WebPageState {
     var historySwipeColor: UIColor?
     var historySwipeProgress: CGFloat = 0
     var lastError: String?
+    var certificateWarning: CertificateWarning?
     // drives the address bar: true while the reader scrolls down into the page.
     var isScrolledIntoContent = false
     // false until this web view has put the first page on screen; until then the tab shows its snapshot or stand-in.
@@ -50,6 +58,9 @@ final class WebTab: NSObject {
     private var lastSampledY: CGFloat = -1000
     private var sampling = false
     private var hasCommitted = false
+    private var certificateAnswer: CheckedContinuation<Bool, Never>?
+    private var certificatePrompts: [String: Task<Bool, Never>] = [:]
+    private var redirectedURL: URL?
     // true from the start of a navigation until the new page reports a colour, or finishes without one.
     private var awaitingPageColor = true
     private var settleAfterSample = false
@@ -249,6 +260,9 @@ final class WebTab: NSObject {
 
     fileprivate func navigationWillStart() {
         awaitingPageColor = true
+        settleCertificatePrompt(allow: false)
+        certificatePrompts.removeAll()
+        redirectedURL = nil
     }
 
     fileprivate func navigationDidCommit() {
@@ -328,6 +342,7 @@ final class WebTab: NSObject {
     }
 
     func tearDown() {
+        settleCertificatePrompt(allow: false)
         reader.shutdown()
         observations.removeAll()
         webView.stopLoading()
@@ -356,6 +371,61 @@ extension WebTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         navigationWillStart()
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        redirectedURL = webView.url
+    }
+
+    func webView(_ webView: WKWebView, respondTo challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust else {
+            return (.performDefaultHandling, nil)
+        }
+        let host = space.host
+        nonisolated(unsafe) let pendingTrust = trust
+        let warning = await Task.detached(priority: .userInitiated) { Self.certificateWarning(for: pendingTrust, host: host) }.value
+        guard let warning, challengeIsForMainDocument(space) else { return (.performDefaultHandling, nil) }
+        let key = "\(host.lowercased()):\(space.port)"
+        let prompt = certificatePrompts[key] ?? Task { await self.askAboutCertificate(warning) }
+        certificatePrompts[key] = prompt
+        if await prompt.value { return (.useCredential, URLCredential(trust: pendingTrust)) }
+        state.lastError = "Orbit didn't connect to \(host) because its certificate could not be verified."
+        return (.cancelAuthenticationChallenge, nil)
+    }
+
+    func answerCertificateWarning(proceed: Bool) {
+        settleCertificatePrompt(allow: proceed)
+    }
+
+    private func settleCertificatePrompt(allow: Bool) {
+        state.certificateWarning = nil
+        certificateAnswer?.resume(returning: allow)
+        certificateAnswer = nil
+    }
+
+    private func askAboutCertificate(_ warning: CertificateWarning) async -> Bool {
+        settleCertificatePrompt(allow: false)
+        return await withCheckedContinuation { continuation in
+            certificateAnswer = continuation
+            state.certificateWarning = warning
+        }
+    }
+
+    private func challengeIsForMainDocument(_ space: URLProtectionSpace) -> Bool {
+        [state.url, webView.url, redirectedURL].contains { candidate in
+            guard let url = candidate, url.scheme?.lowercased() == "https" else { return false }
+            return url.host?.caseInsensitiveCompare(space.host) == .orderedSame && (url.port ?? 443) == space.port
+        }
+    }
+
+    nonisolated private static func certificateWarning(for trust: SecTrust, host: String) -> CertificateWarning? {
+        var failure: CFError?
+        guard !SecTrustEvaluateWithError(trust, &failure) else { return nil }
+        let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first
+        let subject = leaf.flatMap { SecCertificateCopySubjectSummary($0) as String? } ?? host
+        let reason = failure.map { ($0 as Error).localizedDescription } ?? "The certificate could not be verified."
+        return CertificateWarning(host: host, subject: subject, reason: reason)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
