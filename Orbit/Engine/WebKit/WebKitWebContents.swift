@@ -1193,7 +1193,12 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         }
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        extras.redirectedLoadURL = webView.url
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        extras.redirectedLoadURL = nil
         passwordNavigationStarted()
         navigationState.isLoading = true
         navigationState.progress = 0.1
@@ -1550,7 +1555,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         // Read now, while the URLs still describe the navigation that raised the challenge.
         let isMainDocument = Self.challengeIsForMainDocument(
             challenge.protectionSpace,
-            documentURLs: [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL")]
+            documentURLs: [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.redirectedLoadURL]
         )
         // Every TLS connection the page opens lands here. Trust evaluation can block on revocation and
         // intermediate-certificate fetches, so it runs off the main thread, where it stalled every tab and the UI.

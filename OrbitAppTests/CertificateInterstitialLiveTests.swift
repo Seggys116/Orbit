@@ -67,6 +67,29 @@ final class CertificateInterstitialLiveTests: XCTestCase {
         XCTAssertFalse(observed.hadError, "the generic error page took over from the interstitial")
     }
 
+    func testAPlainHTTPAddressRedirectedToAnUntrustedHTTPSPageAsksAboutTheCertificate() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 90) {
+            () -> (problemHost: String?, hadError: Bool, finalURL: String) in
+            let secured = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+            defer { secured.stop() }
+            let plain = try LiveHTTPTestServer(routes: [:], redirectRoutes: ["/": secured.baseURL.appendingPathComponent("")])
+            defer { plain.stop() }
+            let fixture = try await Fixture.make(loading: plain.baseURL)
+            defer { fixture.tearDown() }
+
+            let problem = try await Self.waitForInterstitial(fixture)
+            let hadError = fixture.env.tabErrors[fixture.tabID] != nil
+            fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: true)
+            try await Self.waitForTitle("Orbit Cert Secured Page", fixture)
+            let finalURL = (try? await fixture.contents.evaluateJavaScript("location.href")) as? String ?? ""
+            return (problem.host, hadError, finalURL)
+        }
+
+        XCTAssertEqual(observed.problemHost, "127.0.0.1")
+        XCTAssertFalse(observed.hadError, "the redirected load failed with an error page instead of asking about the certificate")
+        XCTAssertTrue(observed.finalURL.hasPrefix("https://127.0.0.1:"), "Proceed Anyway did not land on the https page, got \(observed.finalURL)")
+    }
+
     // MARK: - Proceed Anyway
 
     func testProceedAnywayActuallyLoadsAndPaintsThePage() throws {

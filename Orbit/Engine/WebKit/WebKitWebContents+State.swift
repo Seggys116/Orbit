@@ -32,6 +32,7 @@ final class WebKitContentsExtras {
     /// The URL `load` was asked for. WebKit does not expose a provisional URL until the
     /// response headers arrive, so a connection that never answers has no other pending address.
     var requestedLoadURL: URL?
+    var redirectedLoadURL: URL?
 
     /// Set while a restored page is loading from WebKit's cache: once it has finished, it is loaded again, so a page that slept is shown fresh over its restored back list.
     var reloadAfterRestore = false

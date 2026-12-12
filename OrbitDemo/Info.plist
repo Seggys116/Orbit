@@ -82,6 +82,15 @@
 	because the demo runs the same engine as the app; see the header above. Kept in the same order as
 	`Orbit/Resources/Info.plist` so the two files diff cleanly.
 	-->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Orbit reads your calendar to show the next meeting and a Join button in the sidebar. Nothing is sent anywhere — it is read on this Mac and shown to you.</string>
 	<key>NSCameraUsageDescription</key>

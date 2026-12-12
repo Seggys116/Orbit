@@ -170,6 +170,7 @@ final class LiveHTTPTestServer {
         chunkedRoutes: [String: ChunkedRoute] = [:],
         webSocketRoutes: [String: WebSocketBehavior] = [:],
         authenticatedRoutes: [String: AuthenticatedRoute] = [:],
+        redirectRoutes: [String: URL] = [:],
         stallingRoutes: Set<String> = [],
         rejectQUIC: Bool = false
     ) throws {
@@ -220,6 +221,7 @@ final class LiveHTTPTestServer {
         let acceptChunkedRoutes = chunkedRoutes
         let acceptWebSocketRoutes = webSocketRoutes
         let acceptAuthenticatedRoutes = authenticatedRoutes
+        let acceptRedirectRoutes = redirectRoutes
         let acceptStallingRoutes = stallingRoutes
         let acceptRequestLog = requestLog
         let acceptLiveness = liveness
@@ -234,6 +236,7 @@ final class LiveHTTPTestServer {
                         chunkedRoutes: acceptChunkedRoutes,
                         webSocketRoutes: acceptWebSocketRoutes,
                         authenticatedRoutes: acceptAuthenticatedRoutes,
+                        redirectRoutes: acceptRedirectRoutes,
                         stallingRoutes: acceptStallingRoutes,
                         requestLog: acceptRequestLog,
                         liveness: acceptLiveness
@@ -304,6 +307,7 @@ final class LiveHTTPTestServer {
         chunkedRoutes: [String: ChunkedRoute],
         webSocketRoutes: [String: WebSocketBehavior],
         authenticatedRoutes: [String: AuthenticatedRoute],
+        redirectRoutes: [String: URL],
         stallingRoutes: Set<String>,
         requestLog: RequestLog,
         liveness: Liveness
@@ -334,6 +338,15 @@ final class LiveHTTPTestServer {
 
         if let chunked = chunkedRoutes[head.path] {
             writeChunked(client: client, route: chunked)
+            return
+        }
+
+        if let target = redirectRoutes[head.path] {
+            var response = "HTTP/1.1 301 Moved Permanently\r\n"
+            response += "Location: \(target.absoluteString)\r\n"
+            response += "Content-Length: 0\r\n"
+            response += "Connection: close\r\n\r\n"
+            writeAll(client, Data(response.utf8))
             return
         }
 

@@ -50,7 +50,7 @@ extension WebKitWebContents {
 
         let isForNavigation = Self.challengeIsForNavigation(
             space,
-            documentURLs: [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.requestedLoadURL]
+            documentURLs: [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.requestedLoadURL, extras.redirectedLoadURL]
         )
         guard isForNavigation, !isClosed, delegate != nil else { return (.performDefaultHandling, nil) }
 
