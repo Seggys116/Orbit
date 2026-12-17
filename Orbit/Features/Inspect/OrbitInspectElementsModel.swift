@@ -182,6 +182,12 @@ final class OrbitElementsModel: OrbitInspectModule {
         case tagName(Int)
         case text(Int)
         case attribute(Int, String)
+
+        var nodeID: Int {
+            switch self {
+            case .tagName(let id), .text(let id), .attribute(let id, _): return id
+            }
+        }
     }
 
     var inlineEdit: InlineEdit? = nil {
@@ -313,6 +319,7 @@ final class OrbitElementsModel: OrbitInspectModule {
 
 
     func beginTagRename(nodeID: Int) {
+        commitOpenInlineEdit()
         guard let node = nodes[nodeID], node.kind == "el", parentByNode[nodeID] != nil,
               node.name != "body", node.name != "head" else { return }
         inlineEditOriginal = node.name
@@ -321,6 +328,7 @@ final class OrbitElementsModel: OrbitInspectModule {
     }
 
     func beginTextEdit(nodeID: Int) {
+        commitOpenInlineEdit()
         guard let node = nodes[nodeID], node.kind == "text" || node.kind == "comment" else { return }
         inlineEditOriginal = node.text
         inlineEditText = node.text
@@ -330,11 +338,17 @@ final class OrbitElementsModel: OrbitInspectModule {
 
     /// The row only holds the first 400 characters of a value, so the page is asked for the whole one.
     func beginAttributeEdit(nodeID: Int, name: String) {
+        commitOpenInlineEdit()
         guard let node = nodes[nodeID], node.kind == "el", let value = node.attrs[name] else { return }
         inlineEditOriginal = value
         inlineEditText = value
         inlineEdit = .attribute(nodeID, name)
         session?.command(OrbitElementsLogic.attributeValueRequest(id: nodeID, name: name))
+    }
+
+    /// moving on to something else commits an open field rather than dropping it
+    func commitOpenInlineEdit() {
+        if inlineEdit != nil { commitInlineEdit() }
     }
 
     func commitInlineEdit() {
@@ -476,6 +490,7 @@ final class OrbitElementsModel: OrbitInspectModule {
     }
 
     func selectRow(nodeID: Int) {
+        if let edit = inlineEdit, edit.nodeID != nodeID { commitInlineEdit() }
         let isSameNode = selectedID == nodeID
         selectedID = nodeID
         if let path = pathIDs(to: nodeID) { selectionPath = path }

@@ -809,18 +809,31 @@ final class OrbitInspectElementsTests: XCTestCase {
         XCTAssertNil(OrbitElementsLogic.attributeEditorColumns(of: row(threeAttributeDiv), editing: "title"))
     }
 
-    func testTheEditorGrowsWithItsTextThenStopsAtWhatIsVisible() {
+    func testTheEditorOpensTheSizeOfItsTextAndGrowsWithIt() {
         let glyph: CGFloat = 7
-        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 20, glyph: glyph), 22 * glyph)
-        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 5_000, glyph: glyph), 500,
+        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 4, glyph: glyph), 5 * glyph,
+                       "a four-character value opens a field one caret wider than itself, not a fixed minimum")
+        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 20, glyph: glyph), 21 * glyph)
+    }
+
+    func testTheEditorStopsAtWhatIsVisible() {
+        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 5_000, glyph: 7), 500,
                        "a long class list wraps instead of running past the visible width")
     }
 
-    func testTheEditorNeverShrinksBelowItsMinimumWidth() {
-        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 200, consumed: 400, textColumns: 5_000, glyph: 7),
-                       OrbitElementsLogic.minAttributeEditorWidth, "a deep node in a narrow dock scrolls instead")
-        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 0, glyph: 7),
-                       OrbitElementsLogic.minAttributeEditorWidth, "an empty value still leaves room to type")
+    func testTheEditorNeverShrinksBelowAFewColumns() {
+        let glyph: CGFloat = 7
+        let floor = CGFloat(OrbitElementsLogic.minEditorColumns) * glyph
+        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 200, consumed: 400, textColumns: 5_000, glyph: glyph), floor,
+                       "a deep node in a narrow dock scrolls instead")
+        XCTAssertEqual(OrbitElementsLogic.attributeEditorWidth(visible: 600, consumed: 100, textColumns: 0, glyph: glyph), floor,
+                       "an empty value still leaves room to click and type")
+    }
+
+    func testTheSingleLineEditorHugsItsTextUpToItsLimit() {
+        XCTAssertEqual(OrbitElementsLogic.inlineEditorWidth(textColumns: 3, glyph: 7), 4 * 7)
+        XCTAssertEqual(OrbitElementsLogic.inlineEditorWidth(textColumns: 0, glyph: 7), 3 * 7)
+        XCTAssertEqual(OrbitElementsLogic.inlineEditorWidth(textColumns: 5_000, glyph: 7, limit: 900), 900)
     }
 
     // MARK: Attribute edit commands

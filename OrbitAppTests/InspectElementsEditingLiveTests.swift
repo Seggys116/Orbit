@@ -142,6 +142,101 @@ final class InspectElementsEditingLiveTests: XCTestCase {
         }
     }
 
+    private func rowTargets(in view: NSView) -> [InspectHitView] {
+        var found: [InspectHitView] = []
+        func walk(_ v: NSView) {
+            if let hit = v as? InspectHitView, hit.located != nil { found.append(hit) }
+            v.subviews.forEach(walk)
+        }
+        walk(view)
+        return found.sorted {
+            $0.convert(NSPoint(x: 0, y: $0.bounds.midY), to: nil).y > $1.convert(NSPoint(x: 0, y: $1.bounds.midY), to: nil).y
+        }
+    }
+
+    @discardableResult
+    private func click(_ target: NSView, in window: NSWindow, atX x: CGFloat? = nil) throws -> String {
+        let point = target.convert(NSPoint(x: x ?? target.bounds.maxX - 8, y: target.bounds.midY), to: nil)
+        let resolved = window.contentView?.superview?.hitTest(point)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ))
+            NSApp.sendEvent(event)
+        }
+        return "\(resolved.map { String(describing: Swift.type(of: $0)) } ?? "nil") target=\(target.frame) isTarget=\(resolved === target)"
+    }
+
+    func testClickingAnotherRowCommitsTheOpenAttributeEdit() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            let server = try LiveHTTPTestServer(routes: OrbitInspectFixture.routes())
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            let pageWindow = LiveContextMenuGesture.host(contents)
+            defer { server.stop(); pageWindow.orderOut(nil); contents.close() }
+            let harness = try await self.openElements(contents: contents, server: server, reloadingAfterOpen: true)
+            defer { harness.window.orderOut(nil) }
+            let model = harness.model
+            try await self.expandEverything(model)
+
+            let header = try XCTUnwrap(model.nodes.values.first { $0.kind == "el" && $0.attrs["id"] == "top" })
+            model.selectRow(nodeID: header.id)
+            model.beginAttributeEdit(nodeID: header.id, name: "class")
+            try await Task.sleep(for: .milliseconds(1200))
+            let editor = try XCTUnwrap(self.fieldEditor(in: harness.window), "no text field took focus")
+            editor.selectAll(nil)
+            self.type("clicked away", into: editor)
+            try await Task.sleep(for: .milliseconds(300))
+
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+            let targets = self.rowTargets(in: try XCTUnwrap(harness.window.contentView))
+            XCTAssertGreaterThan(targets.count, 3, "the tree drew no row click targets")
+            let window = harness.window
+            let reachable = targets.filter { target in
+                let point = target.convert(NSPoint(x: 320, y: target.bounds.midY), to: nil)
+                return window.contentView?.superview?.hitTest(point) === target
+            }
+            let target = try XCTUnwrap(reachable.last, "none of the \(targets.count) drawn rows can be clicked at x=320")
+            let resolution = try self.click(target, in: window, atX: 320)
+
+            XCTAssertNil(model.inlineEdit, "the edit stayed open after a click on another row")
+            XCTAssertNotEqual(model.selectedID, header.id, "the click did not reach another row: \(resolution)")
+            try await self.waitUntil("the page's class changes after the click away") {
+                (try await harness.session.evaluate("document.getElementById('top').className") as? String) == "clicked away"
+            }
+        }
+    }
+
+    func testStartingAnotherEditCommitsTheOpenOne() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            let server = try LiveHTTPTestServer(routes: OrbitInspectFixture.routes())
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            let pageWindow = LiveContextMenuGesture.host(contents)
+            defer { server.stop(); pageWindow.orderOut(nil); contents.close() }
+            let harness = try await self.openElements(contents: contents, server: server, reloadingAfterOpen: true)
+            defer { harness.window.orderOut(nil) }
+            let model = harness.model
+            try await self.expandEverything(model)
+
+            let header = try XCTUnwrap(model.nodes.values.first { $0.kind == "el" && $0.attrs["id"] == "top" })
+            let badge = try XCTUnwrap(model.nodes.values.first { $0.kind == "text" && $0.text == "badge" })
+            model.selectRow(nodeID: header.id)
+            model.beginAttributeEdit(nodeID: header.id, name: "class")
+            try await Task.sleep(for: .milliseconds(1200))
+            let editor = try XCTUnwrap(self.fieldEditor(in: harness.window), "no text field took focus")
+            editor.selectAll(nil)
+            self.type("first edit", into: editor)
+            try await Task.sleep(for: .milliseconds(300))
+
+            model.selectRow(nodeID: badge.id)
+            model.beginTextEdit(nodeID: badge.id)
+            XCTAssertEqual(model.inlineEdit, .text(badge.id))
+            try await self.waitUntil("the first edit reaches the page") {
+                (try await harness.session.evaluate("document.getElementById('top').className") as? String) == "first edit"
+            }
+        }
+    }
+
     // a real site keeps changing its own dom while the person edits
     private static let busyPage = """
     <!doctype html><html><head><meta charset="utf-8"><title>busy</title></head><body>

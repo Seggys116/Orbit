@@ -171,6 +171,7 @@ struct OrbitInspectView: View {
         case .lighthouse: OrbitLighthousePane(session: session)
         case .frameworks: OrbitFrameworksPane(session: session)
         case .security: OrbitSecurityPane(session: session)
+        case .metadata: OrbitMetadataPane(session: session)
         }
     }
 }

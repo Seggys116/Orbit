@@ -1,6 +1,8 @@
 extension OrbitInspectAgent {
+    static let lighthouseSource: String = lighthouseCollectSource + "\n" + lighthouseLayoutSource
+
     // swiftlint:disable:next line_length
-    static let lighthouseSource = ##"""
+    static let lighthouseCollectSource = ##"""
 
       var lh_fcpMs = null;
       var lh_lcpMs = null;
@@ -1185,6 +1187,8 @@ extension OrbitInspectAgent {
             }
           } catch (e) {}
 
+          var layout = lhl_collectLayout();
+
           var bundle = {
             lcpInfo: lcpInfo,
             obs: observation,
@@ -1260,7 +1264,8 @@ extension OrbitInspectAgent {
             nestedInter: nestedInter,
             dupIDs: dupIDs.slice(0, 30),
             posTabindex: posTabindex,
-            blankNoopener: blankNoopener.slice(0, 20)
+            blankNoopener: blankNoopener.slice(0, 20),
+            layout: layout
           };
 
           post({ t: "lh.bundle", bundle: bundle });

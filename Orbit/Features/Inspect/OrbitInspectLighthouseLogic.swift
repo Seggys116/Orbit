@@ -145,7 +145,7 @@ struct LHEmulation: Codable, Equatable {
 }
 
 enum LHCategory: String, Codable, CaseIterable, Hashable, Identifiable {
-    case performance, accessibility, bestPractices, seo, security
+    case performance, accessibility, bestPractices, seo, security, layout
 
     var id: String { rawValue }
     var title: String {
@@ -155,6 +155,7 @@ enum LHCategory: String, Codable, CaseIterable, Hashable, Identifiable {
         case .bestPractices:  return "Best practices"
         case .seo:            return "SEO"
         case .security:       return "Security"
+        case .layout:         return "Layout"
         }
     }
     var symbol: String {
@@ -164,6 +165,7 @@ enum LHCategory: String, Codable, CaseIterable, Hashable, Identifiable {
         case .bestPractices:  return "checkmark.shield"
         case .seo:            return "magnifyingglass"
         case .security:       return "lock.shield"
+        case .layout:         return "square.dashed.inset.filled"
         }
     }
 }
@@ -835,6 +837,8 @@ struct LHScores: Codable {
     var bestPractices: Int? = nil
     var seo:           Int? = nil
     var security:      Int? = nil
+    /// nil in reports saved before the layout category
+    var layout:        Int? = nil
 }
 
 extension LHScores {
@@ -845,6 +849,7 @@ extension LHScores {
         case .bestPractices: return bestPractices
         case .seo:           return seo
         case .security:      return security
+        case .layout:        return layout
         }
     }
 
@@ -1108,6 +1113,9 @@ struct LHBundle {
 
     // Security evidence (TLS chain, headers, cookies, DOM). Nil when the Security tool had nothing to offer.
     var security:           OrbitSecurityInput? = nil
+
+    /// nil when the layout probe did not run, which drops the category
+    var layout:             LHLayoutMeasurements? = nil
 }
 
 
@@ -1275,6 +1283,7 @@ enum OrbitLighthouseLogic {
         rep.scores.bestPractices = medInt(runs.map(\.scores.bestPractices)) ?? rep.scores.bestPractices
         rep.scores.seo           = medInt(runs.map(\.scores.seo)) ?? rep.scores.seo
         rep.scores.security      = medInt(runs.map(\.scores.security)) ?? rep.scores.security
+        rep.scores.layout        = medInt(runs.map(\.scores.layout)) ?? rep.scores.layout
         rep.runCount = runs.count
         return rep
     }
@@ -1289,6 +1298,7 @@ enum OrbitLighthouseLogic {
         if cats.contains(.bestPractices) { audits += bestPracticesAudits(bundle: bundle) }
         if cats.contains(.seo)           { audits += seoAudits(bundle: bundle) }
         if cats.contains(.security)      { audits += securityAudits(bundle: bundle) }
+        if cats.contains(.layout)        { audits += layoutAudits(bundle: bundle) }
         audits += networkAudits(bundle: bundle)
         audits = audits.map { withEstimatedSavings($0, device: bundle.device) }.map(withGuidance)
 
@@ -1309,7 +1319,8 @@ enum OrbitLighthouseLogic {
             accessibility:  cats.contains(.accessibility) ? categoryScore(audits, category: .accessibility) : nil,
             bestPractices:  cats.contains(.bestPractices) ? categoryScore(audits, category: .bestPractices) : nil,
             seo:            cats.contains(.seo) ? categoryScore(audits, category: .seo) : nil,
-            security:       cats.contains(.security) ? categoryScore(audits, category: .security) : nil
+            security:       cats.contains(.security) ? categoryScore(audits, category: .security) : nil,
+            layout:         cats.contains(.layout) ? categoryScore(audits, category: .layout) : nil
         )
 
         let shifts = layoutShifts(bundle)
@@ -2082,7 +2093,7 @@ enum OrbitLighthouseLogic {
     /// Fills `howToFix` for a failed or warning audit that has guidance.
     static func withGuidance(_ audit: LHAuditResult) -> LHAuditResult {
         guard audit.howToFix == nil, audit.status == .fail || audit.status == .warning,
-              let fix = fixGuidance[audit.id] else { return audit }
+              let fix = fixGuidance[audit.id] ?? layoutGuidance[audit.id] else { return audit }
         var audit = audit
         audit.howToFix = fix
         return audit
@@ -3495,6 +3506,7 @@ enum OrbitLighthouseLogic {
         if let b = report.scores.bestPractices  { lines.append("Best practices: \(b)/100") }
         if let s = report.scores.seo            { lines.append("SEO:            \(s)/100") }
         if let s = report.scores.security       { lines.append("Security:       \(s)/100") }
+        if let l = report.scores.layout         { lines.append("Layout:         \(l)/100") }
         if report.mode != .snapshot {
             for kind in LHMetricKind.allCases {
                 guard let value = kind.value(in: report.metrics) else { continue }
@@ -3675,7 +3687,7 @@ enum OrbitLighthouseLogic {
         \(emulationProblems(report).map { "<p style=\"color:#b06000;font-size:12px\">\(esc($0))</p>" }.joined())
         \(report.emulation.map { "<p style=\"color:#888;font-size:12px\">\(esc($0.coverage))</p>" } ?? "")
         <p style="color:#888;font-size:12px">\(esc(report.throttlingNote))</p>
-        <div>\(badge("Performance", report.scores.performance))\(badge("Accessibility", report.scores.accessibility))\(badge("Best practices", report.scores.bestPractices))\(badge("SEO", report.scores.seo))\(badge("Security", report.scores.security))</div>
+        <div>\(badge("Performance", report.scores.performance))\(badge("Accessibility", report.scores.accessibility))\(badge("Best practices", report.scores.bestPractices))\(badge("SEO", report.scores.seo))\(badge("Security", report.scores.security))\(badge("Layout", report.scores.layout))</div>
         \(sections)
         <details><summary>Raw JSON</summary><pre>\(esc(json))</pre></details>
         </body></html>

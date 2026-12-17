@@ -54,6 +54,12 @@ struct OrbitConsolePane: View {
             InspectTextButton("Clear", systemImage: "trash") {
                 model.clear()
             }
+
+            if OrbitInspectAIPromptBuilders.containsErrors(model.displayEntries) {
+                InspectCopyForAIButton(help: "Copy the errors shown as a prompt for an AI assistant") {
+                    OrbitInspectAIPromptBuilders.consoleErrors(model.displayEntries, pageURL: session.pageURL)
+                }
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)

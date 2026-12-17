@@ -376,14 +376,19 @@ enum OrbitElementsLogic {
         return (leading, trailing)
     }
 
-    static let minAttributeEditorWidth: CGFloat = 80
+    static let minEditorColumns = 3
 
-    /// The editor grows with the text until it fills what is visible beside the fixed text, then wraps onto more lines,
-    /// so a long class list never runs off screen. `consumed` is the width already used by everything else in the row.
+    /// the text's width plus a caret column; `consumed` is the width the rest of the row uses
     static func attributeEditorWidth(visible: CGFloat, consumed: CGFloat, textColumns: Int, glyph: CGFloat) -> CGFloat {
-        let wanted = max(minAttributeEditorWidth, CGFloat(textColumns + 2) * glyph)
-        let room = max(minAttributeEditorWidth, visible - consumed)
+        let floor = CGFloat(minEditorColumns) * glyph
+        let wanted = max(floor, CGFloat(textColumns + 1) * glyph)
+        let room = max(floor, visible - consumed)
         return min(wanted, room)
+    }
+
+    /// never narrower than a few columns, so an empty value can still be clicked
+    static func inlineEditorWidth(textColumns: Int, glyph: CGFloat, limit: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
+        min(limit, CGFloat(max(minEditorColumns, textColumns + 1)) * glyph)
     }
 
     static func flattenTree(

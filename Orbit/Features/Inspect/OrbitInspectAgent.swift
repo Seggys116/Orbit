@@ -53,6 +53,7 @@ enum OrbitInspectAgent {
         applicationSource,
         lighthouseSource,
         securitySource,
+        metadataSource,
         frameworksSource,
         coreTail,
     ].joined(separator: "\n")

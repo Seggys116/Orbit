@@ -23,7 +23,29 @@ struct ConEntryRow: View {
         .padding(.vertical, 3)
         .background(rowBackground)
         .onHover { isHovered = $0 }
+        .overlay(alignment: .topTrailing) { copyForAIButton }
         .contextMenu { contextMenuItems }
+    }
+
+    private var isReportable: Bool {
+        !entry.isGroupStart && OrbitInspectAIPromptBuilders.isReportable(entry.level)
+    }
+
+    private func aiPrompt() -> OrbitAIPrompt {
+        OrbitInspectAIPromptBuilders.console(entry: entry, pageURL: session.pageURL)
+    }
+
+    /// an overlay left of the 130pt source column, so row height and columns do not change
+    @ViewBuilder
+    private var copyForAIButton: some View {
+        if isHovered && isReportable {
+            InspectCopyForAIButton(help: "Copy this message as a prompt for an AI assistant") { aiPrompt() }
+                .background(
+                    RoundedRectangle(cornerRadius: InspectChrome.controlRadius, style: .continuous)
+                        .fill(InspectChrome.panel)
+                )
+                .padding(.trailing, 140)
+        }
     }
 
 
@@ -189,6 +211,9 @@ struct ConEntryRow: View {
         if entry.args.first?.isExpandable == true {
             Button("Copy as JSON") { model.copyEntryAsJSON(entry) }
             Button("Store as global variable") { model.storeAsGlobal(entry) }
+        }
+        if isReportable {
+            Button("Copy for AI assistant") { session.copy(aiPrompt().markdown()) }
         }
         if !entry.sourceURL.isEmpty {
             Divider()

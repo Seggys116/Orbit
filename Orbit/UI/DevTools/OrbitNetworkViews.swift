@@ -544,6 +544,9 @@ struct NetworkDetailPane: View {
                     }
                 }
                 Spacer()
+                if OrbitInspectAIPromptBuilders.isFailedRequest(record) {
+                    InspectCopyForAIButton(help: "Copy this failed request as a prompt for an AI assistant") { aiPrompt() }
+                }
                 InspectMenuButton(symbol: "square.and.arrow.up", help: "Export") {
                     exportMenuItems()
                 }
@@ -609,6 +612,23 @@ struct NetworkDetailPane: View {
                 saveHAR(har)
             }
         ]
+    }
+
+    /// uses only a body already captured or re-read by the response tab; it never fetches one
+    private func aiPrompt() -> OrbitAIPrompt {
+        var body = rich.responseBody
+        var truncated = rich.responseBodyTruncated
+        if body == nil, case .text(let text, let cut)? = model.fetchedBodies[record.id] {
+            body = text
+            truncated = cut
+        }
+        return OrbitInspectAIPromptBuilders.network(
+            record,
+            pageURL: session.pageURL,
+            errorMessage: rich.errorMessage,
+            responseBody: body,
+            responseBodyTruncated: truncated
+        )
     }
 
     private func copyText(_ text: String) {

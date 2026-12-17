@@ -120,6 +120,7 @@ struct InspectHitTarget: NSViewRepresentable {
     var focusable: Bool
     var drag: InspectDragSource?
     var located: ((CGPoint, Int) -> Void)?
+    var yieldsToTextInput = false
 
     /// `focusable` joins the Tab key loop and fires on Space or Return; use it for buttons, not rows, which would add hundreds of stops.
     init(focusable: Bool = false, drag: InspectDragSource? = nil, doubleAction: (() -> Void)? = nil, action: @escaping () -> Void) {
@@ -131,12 +132,14 @@ struct InspectHitTarget: NSViewRepresentable {
     }
 
     /// Reports the click point and count; tree rows need it because a double-click means different things on different parts.
-    init(drag: InspectDragSource? = nil, located: @escaping (CGPoint, Int) -> Void) {
+    /// `yieldsToTextInput` lets clicks over an open text field in the row reach it
+    init(drag: InspectDragSource? = nil, yieldsToTextInput: Bool = false, located: @escaping (CGPoint, Int) -> Void) {
         self.action = {}
         self.doubleAction = nil
         self.focusable = false
         self.drag = drag
         self.located = located
+        self.yieldsToTextInput = yieldsToTextInput
     }
 
     func makeNSView(context: Context) -> InspectHitView {
@@ -155,6 +158,7 @@ struct InspectHitTarget: NSViewRepresentable {
         view.isFocusable = focusable
         view.drag = drag
         view.located = located
+        view.yieldsToTextInput = yieldsToTextInput
     }
 }
 
@@ -163,6 +167,7 @@ final class InspectHitView: NSView, NSDraggingSource {
     var doubleAction: (() -> Void)?
     var drag: InspectDragSource?
     var located: ((CGPoint, Int) -> Void)?
+    var yieldsToTextInput = false
     var isFocusable = false {
         didSet { if isFocusable != oldValue { focusRingType = isFocusable ? .exterior : .none } }
     }
@@ -221,7 +226,21 @@ final class InspectHitView: NSView, NSDraggingSource {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        return bounds.contains(local) ? self : nil
+        guard bounds.contains(local) else { return nil }
+        if yieldsToTextInput, let window, let root = window.contentView,
+           let input = textInput(atWindowPoint: (superview ?? self).convert(point, to: nil), under: root) {
+            return input
+        }
+        return self
+    }
+
+    private func textInput(atWindowPoint point: NSPoint, under root: NSView) -> NSView? {
+        for sub in root.subviews.reversed() where sub !== self && !sub.isHidden {
+            guard sub.bounds.contains(sub.convert(point, from: nil)) else { continue }
+            if let found = textInput(atWindowPoint: point, under: sub) { return found }
+            if sub is NSTextField || sub is NSTextView { return sub }
+        }
+        return nil
     }
 
     /// A snapshot of whatever SwiftUI drew under this transparent target, so the drag shows the row.
@@ -243,6 +262,56 @@ final class InspectHitView: NSView, NSDraggingSource {
         mouseDownEvent = nil
         drag?.onEnded()
     }
+}
+
+/// ends text editing and calls `onClickAway` on a mouse down outside this view, even over controls that never take focus
+struct InspectClickAway: NSViewRepresentable {
+    var onClickAway: () -> Void
+
+    func makeNSView(context: Context) -> InspectClickAwayView {
+        let view = InspectClickAwayView()
+        view.onClickAway = onClickAway
+        return view
+    }
+
+    func updateNSView(_ nsView: InspectClickAwayView, context: Context) {
+        nsView.onClickAway = onClickAway
+    }
+
+    static func dismantleNSView(_ nsView: InspectClickAwayView, coordinator: ()) {
+        nsView.removeMonitor()
+    }
+}
+
+final class InspectClickAwayView: NSView {
+    var onClickAway: () -> Void = {}
+    private var monitor: Any?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeMonitor()
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            self?.handle(event)
+            return event
+        }
+    }
+
+    private func handle(_ event: NSEvent) {
+        guard let window, event.window === window else { return }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { return }
+        window.makeFirstResponder(nil)
+        onClickAway()
+    }
+
+    func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    deinit { removeMonitor() }
 }
 
 struct InspectMenuItem {
@@ -336,13 +405,18 @@ struct InspectIconButton: View {
     var help: String
     var active = false
     var enabled = true
+    var height = InspectChrome.iconButtonSize
     var action: () -> Void
 
-    init(symbol: String, help: String, active: Bool = false, enabled: Bool = true, action: @escaping () -> Void) {
+    init(
+        symbol: String, help: String, active: Bool = false, enabled: Bool = true,
+        height: CGFloat = InspectChrome.iconButtonSize, action: @escaping () -> Void
+    ) {
         self.symbol = symbol
         self.help = help
         self.active = active
         self.enabled = enabled
+        self.height = height
         self.action = action
     }
 
@@ -362,7 +436,7 @@ struct InspectIconButton: View {
     func icon(hovering: Bool = false) -> some View {
         Image(systemName: symbol)
             .font(.system(size: 12, weight: .medium))
-            .frame(width: InspectChrome.iconButtonSize, height: InspectChrome.iconButtonSize)
+            .frame(width: InspectChrome.iconButtonSize, height: height)
             .foregroundStyle(active ? InspectChrome.accent : InspectChrome.muted)
             .background(
                 RoundedRectangle(cornerRadius: InspectChrome.controlRadius, style: .continuous)

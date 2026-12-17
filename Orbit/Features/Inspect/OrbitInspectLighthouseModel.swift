@@ -828,6 +828,7 @@ final class OrbitLighthouseModel: OrbitInspectModule {
         b.consoleErrorMessages = Array((session?.console.errorMessages ?? []).prefix(20))
         b.robotsTxtContent   = robotsTxt
         b.security           = session?.security.currentInput()
+        b.layout             = OrbitLighthouseLogic.decodeLayout(OrbitInspectDecode.object(inner, "layout"))
 
         return b
     }
@@ -1106,5 +1107,10 @@ final class OrbitLighthouseModel: OrbitInspectModule {
     func copySummary() {
         guard let report = viewingReport else { return }
         session?.copy(OrbitLighthouseLogic.summaryText(report))
+    }
+
+    func copyAllIssuesForAI() {
+        guard let report = viewingReport else { return }
+        session?.copy(OrbitLighthouseLogic.aiPrompt(forAllIssuesIn: report).markdown())
     }
 }

@@ -344,10 +344,16 @@ struct LHAuditRowView: View {
     var session: OrbitInspectSession
     /// The largest estimated time saving in the list, so every bar shares one scale. Nil hides the bar.
     var savingsScaleMs: Double? = nil
+    /// with a report, failed and warning rows offer copy for ai
+    var report: LHReport? = nil
     var onToggle: () -> Void
 
     private var expandable: Bool {
         !audit.items.isEmpty || audit.docsURL != nil || audit.savingsNote != nil || audit.howToFix != nil
+    }
+
+    private var copyableReport: LHReport? {
+        audit.band == .failed || audit.band == .warning ? report : nil
     }
 
     var body: some View {
@@ -363,42 +369,56 @@ struct LHAuditRowView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: LHStyle.symbol(audit))
-                .font(.system(size: 11))
-                .foregroundStyle(LHStyle.color(audit.band))
-                .frame(width: 16)
+        let copyable = copyableReport
+        return HStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: LHStyle.symbol(audit))
+                    .font(.system(size: 11))
+                    .foregroundStyle(LHStyle.color(audit.band))
+                    .frame(width: 16)
 
-            Text(audit.title)
-                .font(InspectChrome.label)
-                .foregroundStyle(OrbitNeutral.ink)
-                .lineLimit(2)
+                Text(audit.title)
+                    .font(InspectChrome.label)
+                    .foregroundStyle(OrbitNeutral.ink)
+                    .lineLimit(2)
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
 
-            if audit.savingsMs != nil || audit.savingsBytes != nil {
-                LHSavingsView(ms: audit.savingsMs, bytes: audit.savingsBytes, scaleMs: savingsScaleMs)
-            } else {
-                Text(audit.displayValue)
-                    .font(InspectChrome.mono)
-                    .foregroundStyle(OrbitNeutral.muted)
-                    .lineLimit(1)
+                if audit.savingsMs != nil || audit.savingsBytes != nil {
+                    LHSavingsView(ms: audit.savingsMs, bytes: audit.savingsBytes, scaleMs: savingsScaleMs)
+                } else {
+                    Text(audit.displayValue)
+                        .font(InspectChrome.mono)
+                        .foregroundStyle(OrbitNeutral.muted)
+                        .lineLimit(1)
+                }
+
+                if expandable {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9))
+                        .foregroundStyle(OrbitNeutral.muted2)
+                }
             }
+            .frame(minHeight: InspectChrome.rowHeight)
+            .padding(.leading, InspectChrome.panelPadding)
+            .padding(.trailing, report == nil ? InspectChrome.panelPadding : 4)
+            .contentShape(Rectangle())
+            .overlay(InspectHitTarget { if expandable { onToggle() } })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(audit.title), \(LHStyle.word(audit)). \(audit.displayValue)")
+            .accessibilityValue(expandable ? (expanded ? "Expanded" : "Collapsed") : "")
+            .accessibilityAddTraits(expandable ? .isButton : [])
 
-            if expandable {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9))
-                    .foregroundStyle(OrbitNeutral.muted2)
+            if let copyable {
+                InspectCopyForAIButton(help: "Copy \"\(audit.title)\" as a prompt for an AI assistant", height: InspectChrome.rowHeight) {
+                    OrbitLighthouseLogic.aiPrompt(for: audit, report: copyable)
+                }
+                .padding(.trailing, 6)
+            } else if report != nil {
+                // rows without the button keep its slot so every chevron lines up
+                Color.clear.frame(width: InspectChrome.iconButtonSize, height: InspectChrome.rowHeight).padding(.trailing, 6)
             }
         }
-        .frame(minHeight: InspectChrome.rowHeight)
-        .padding(.horizontal, InspectChrome.panelPadding)
-        .contentShape(Rectangle())
-        .overlay(InspectHitTarget { if expandable { onToggle() } })
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(audit.title), \(LHStyle.word(audit)). \(audit.displayValue)")
-        .accessibilityValue(expandable ? (expanded ? "Expanded" : "Collapsed") : "")
-        .accessibilityAddTraits(expandable ? .isButton : [])
     }
 
     private var auditDetail: some View {

@@ -150,6 +150,7 @@ final class OrbitInspectSession {
     @ObservationIgnored let application = OrbitApplicationModel()
     @ObservationIgnored let lighthouse = OrbitLighthouseModel()
     @ObservationIgnored let security = OrbitSecurityModel()
+    @ObservationIgnored let metadata = OrbitMetadataModel()
     @ObservationIgnored let frameworks = OrbitFrameworksModel()
     @ObservationIgnored lazy var device = OrbitInspectDeviceModel(
         webView: { [weak self] in self?.contents?.webView },
@@ -169,7 +170,7 @@ final class OrbitInspectSession {
     }
 
     var modules: [any OrbitInspectModule] {
-        [elements, console, sources, network, performance, animations, application, lighthouse, security, frameworks]
+        [elements, console, sources, network, performance, animations, application, lighthouse, security, metadata, frameworks]
     }
 
     var windowTitle: String {
@@ -294,6 +295,7 @@ final class OrbitInspectSession {
         case .application: application
         case .lighthouse: lighthouse
         case .security: security
+        case .metadata: metadata
         case .frameworks: frameworks
         }
     }
@@ -317,7 +319,7 @@ final class OrbitInspectSession {
         let selected = module(for: panel)
         if !visible {
             selected.panelDidDisappear()
-        } else if panel == .application || panel == .frameworks || panel == .network {
+        } else if panel == .application || panel == .frameworks || panel == .network || panel == .metadata {
             selected.panelDidAppear(force: false)
         }
     }

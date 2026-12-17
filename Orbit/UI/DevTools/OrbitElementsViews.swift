@@ -307,7 +307,7 @@ struct ElTreeRowView: View {
                 .foregroundStyle(InspectChrome.tagColor)
                 .autocorrectionDisabled()
                 .focused($editFocused)
-                .frame(width: max(32, CGFloat(model.inlineEditText.count + 2) * Self.glyphWidth))
+                .frame(width: OrbitElementsLogic.inlineEditorWidth(textColumns: model.inlineEditText.count, glyph: Self.glyphWidth))
                 .padding(.horizontal, 2)
                 .background(
                     RoundedRectangle(cornerRadius: OrbitRadius.xs, style: .continuous).fill(InspectChrome.panel)
@@ -317,6 +317,7 @@ struct ElTreeRowView: View {
                         .strokeBorder(InspectChrome.accent, lineWidth: 1)
                 )
                 .claimsFocusWhileEditing($editFocused)
+                .background(InspectClickAway { if isEditingTagName { model.commitInlineEdit() } })
                 .onSubmit { model.commitInlineEdit() }
                 .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
                 .onChange(of: editFocused) { _, focused in
@@ -404,6 +405,7 @@ struct ElTreeRowView: View {
                     .strokeBorder(InspectChrome.accent, lineWidth: 1)
             )
             .claimsFocusWhileEditing($editFocused)
+            .background(InspectClickAway { if editingAttribute == name { model.commitInlineEdit() } })
             .onSubmit { model.commitInlineEdit() }
             .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
             .onChange(of: editFocused) { _, focused in
@@ -430,7 +432,7 @@ struct ElTreeRowView: View {
                 .lineLimit(1...6)
                 .focused($editFocused)
                 // Sized to the text so a long node is reached by scrolling the tree; only text past the cap wraps.
-                .frame(width: min(max(160, CGFloat(model.inlineEditText.count + 2) * Self.glyphWidth), 900), alignment: .leading)
+                .frame(width: OrbitElementsLogic.inlineEditorWidth(textColumns: model.inlineEditText.count, glyph: Self.glyphWidth, limit: 900), alignment: .leading)
                 .padding(.horizontal, 4)
                 .padding(.vertical, 1)
                 .background(
@@ -442,6 +444,7 @@ struct ElTreeRowView: View {
                 )
                 .padding(.trailing, 8)
                 .claimsFocusWhileEditing($editFocused)
+                .background(InspectClickAway { if isEditingText { model.commitInlineEdit() } })
                 .onSubmit { model.commitInlineEdit() }
                 .onKeyPress(.escape) { model.cancelInlineEdit(); return .handled }
                 .onChange(of: editFocused) { _, focused in
@@ -490,7 +493,7 @@ struct ElTreeRowView: View {
     }
 
     private var hitTarget: some View {
-        InspectHitTarget(drag: dragSource, located: { point, clicks in
+        InspectHitTarget(drag: dragSource, yieldsToTextInput: isEditingTagName || isEditingText || editingAttribute != nil, located: { point, clicks in
             guard !row.isClosingTag, !isEditingTagName, !isEditingText, editingAttribute == nil else { return }
             model.selectRow(nodeID: row.nodeID)
             guard clicks >= 2 else { return }

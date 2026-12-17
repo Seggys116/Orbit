@@ -63,6 +63,10 @@ struct OrbitLighthousePane: View {
                 InspectMenuButton(symbol: "square.and.arrow.up", help: "Export or copy") {
                     [
                         InspectMenuItem(title: "Copy Summary") { model.copySummary() },
+                        InspectMenuItem(title: "Copy All Issues for AI",
+                                        enabled: model.viewingReport.map { !OrbitLighthouseLogic.issues(in: $0).isEmpty } ?? false) {
+                            model.copyAllIssuesForAI()
+                        },
                         InspectMenuItem(title: "Export as JSON") { model.exportJSON() },
                         InspectMenuItem(title: "Export as HTML") { model.exportHTML() },
                     ]
@@ -412,7 +416,8 @@ struct OrbitLighthousePane: View {
                     LHAuditRowView(audit: audit,
                                    expanded: model.expandedAuditIDs.contains(audit.id),
                                    session: session,
-                                   savingsScaleMs: scale) {
+                                   savingsScaleMs: scale,
+                                   report: report) {
                         model.toggleExpanded(auditID: audit.id)
                     }
                 }
@@ -433,7 +438,8 @@ struct OrbitLighthousePane: View {
                 ForEach(diags) { audit in
                     LHAuditRowView(audit: audit,
                                    expanded: model.expandedAuditIDs.contains(audit.id),
-                                   session: session) {
+                                   session: session,
+                                   report: report) {
                         model.toggleExpanded(auditID: audit.id)
                     }
                 }
@@ -462,7 +468,8 @@ struct OrbitLighthousePane: View {
                 ForEach(failing + warnings) { audit in
                     LHAuditRowView(audit: audit,
                                    expanded: model.expandedAuditIDs.contains(audit.id),
-                                   session: session) {
+                                   session: session,
+                                   report: report) {
                         model.toggleExpanded(auditID: audit.id)
                     }
                 }

@@ -234,9 +234,15 @@ struct OrbitSecurityCheckRow: View {
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text("Why it matters and how to fix it")
-                    .font(InspectChrome.sectionTitle)
-                    .foregroundStyle(OrbitNeutral.muted)
+                HStack(spacing: 4) {
+                    Text("Why it matters and how to fix it")
+                        .font(InspectChrome.sectionTitle)
+                        .foregroundStyle(OrbitNeutral.muted)
+                    Spacer(minLength: 0)
+                    if OrbitInspectAIPromptBuilders.isReportable(check.state) {
+                        InspectCopyForAIButton(help: "Copy this issue as a prompt for an AI assistant") { aiPrompt() }
+                    }
+                }
                 Text(check.advice)
                     .font(InspectChrome.caption)
                     .foregroundStyle(OrbitNeutral.ink2)
@@ -253,6 +259,16 @@ struct OrbitSecurityCheckRow: View {
         .padding(.leading, InspectChrome.panelPadding + 24)
         .padding(.trailing, InspectChrome.panelPadding)
         .padding(.bottom, 10)
+    }
+
+    private func aiPrompt() -> OrbitAIPrompt {
+        let report = session.security.report
+        return OrbitInspectAIPromptBuilders.security(
+            check,
+            pageURL: report.pageURL,
+            certificates: report.certificates,
+            cookieRows: report.cookieRows
+        )
     }
 
     private func findingRow(_ finding: OrbitSecurityFinding) -> some View {

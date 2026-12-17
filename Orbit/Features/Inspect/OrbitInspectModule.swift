@@ -32,7 +32,7 @@ extension OrbitInspectModule {
 }
 
 enum OrbitInspectPanel: String, CaseIterable, Identifiable {
-    case elements, console, sources, network, performance, animations, application, lighthouse, security, frameworks
+    case elements, console, sources, network, performance, animations, application, lighthouse, security, metadata, frameworks
 
     var id: String { rawValue }
 
@@ -47,6 +47,7 @@ enum OrbitInspectPanel: String, CaseIterable, Identifiable {
         case .application: "Application"
         case .lighthouse: "Lighthouse"
         case .security: "Security"
+        case .metadata: "Metadata"
         case .frameworks: "Frameworks"
         }
     }
@@ -62,6 +63,7 @@ enum OrbitInspectPanel: String, CaseIterable, Identifiable {
         case .application: "internaldrive"
         case .lighthouse: "lightbulb.max"
         case .security: "lock.shield"
+        case .metadata: "tag"
         case .frameworks: "shippingbox"
         }
     }

@@ -112,17 +112,25 @@ struct OrbitElementsPane: View {
 
     /// Scrolls horizontally so the five detail tabs never clip in a narrow detail pane.
     private var tabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                ForEach(ElDetailTab.allCases) { tab in
-                    InspectChip(tab.title, selected: model.detailTab == tab) {
-                        model.detailTab = tab
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(ElDetailTab.allCases) { tab in
+                        InspectChip(tab.title, selected: model.detailTab == tab) {
+                            model.detailTab = tab
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            if model.selectedID != nil {
+                InspectCopyForAIButton(help: "Copy this element and its styles as a prompt for an AI assistant") {
+                    model.aiPrompt(pageURL: session.pageURL)
+                }
+                .padding(.trailing, 2)
+            }
         }
         .frame(height: 30)
     }
