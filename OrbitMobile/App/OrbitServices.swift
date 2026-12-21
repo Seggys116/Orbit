@@ -35,11 +35,13 @@ final class OrbitServices {
     init(launch: MobileLaunchOptions) {
         self.launch = launch
         let snapshotFolder: URL
+        let tabHistory: TabHistoryStore
         if launch.isDemo {
             let root = OrbitDataRoot.scratch(label: "MobileDemo")
             // the fixture's tabs keep their ids between launches, so demo previews live in a folder of their own
             // that outlasts the throwaway state, which is how a relaunch is checked in the simulator.
             snapshotFolder = URL.cachesDirectory.appendingPathComponent("TabSnapshots-Demo")
+            tabHistory = TabHistoryStore(directory: URL.cachesDirectory.appendingPathComponent("TabHistory-Demo"))
             let stateStore = StateStore(rootDirectory: root.state)
             stateStore.temporaryTabRetention = TemporaryTabRetention.current.interval
             do {
@@ -52,18 +54,19 @@ final class OrbitServices {
             sync = nil
             // filter lists are not user data, but the demo keeps its settings and downloads to itself like the rest.
             contentBlocking = MobileContentBlocking(directory: root.contentBlocking)
-            pages = WebTabRegistry(persistentWebsiteData: false, contentBlocking: contentBlocking)
+            pages = WebTabRegistry(persistentWebsiteData: false, contentBlocking: contentBlocking, history: tabHistory)
             boostStore = BoostStore(fileURL: root.boostsFile)
             noteStore = NoteStore(directory: root.notes)
             easelStore = EaselStore(directory: root.easels)
         } else {
             snapshotFolder = URL.cachesDirectory.appendingPathComponent("TabSnapshots")
+            tabHistory = TabHistoryStore(directory: URL.applicationSupportDirectory.appendingPathComponent("TabHistory"))
             StateStore.shared.temporaryTabRetention = TemporaryTabRetention.current.interval
             store = BrowserStore()
             history = try? HistoryStore()
             sync = CloudSyncEngine(store: nil)
             contentBlocking = MobileContentBlocking()
-            pages = WebTabRegistry(persistentWebsiteData: true, contentBlocking: contentBlocking)
+            pages = WebTabRegistry(persistentWebsiteData: true, contentBlocking: contentBlocking, history: tabHistory)
             boostStore = BoostStore()
             noteStore = NoteStore()
             easelStore = EaselStore()
@@ -76,6 +79,7 @@ final class OrbitServices {
         MobileBoostRuntime.shared.configure(store: boostStore)
         contentBlocking.start()
         TabSnapshots.shared.configure(directory: snapshotFolder, liveTabs: Set(store.state.tabs.keys))
+        tabHistory.prune(keeping: Set(store.state.tabs.keys))
         if let sync {
             sync.easelImages = easelStore
             sync.attach(store: store)
@@ -213,6 +217,7 @@ final class OrbitServices {
 
     // ios may end a backgrounded app without warning, so the debounced save and sync caches are written now.
     func flushForBackground() {
+        pages.saveAllHistory()
         do {
             try store.saveNow()
         } catch {

@@ -182,6 +182,13 @@ final class WebTab: NSObject {
         }
     }
 
+    // puts back a saved back and forward list, which also loads its current page. false when webkit would not take it.
+    func restore(_ history: Data) -> Bool {
+        state.lastError = nil
+        webView.interactionState = history
+        return webView.url != nil || webView.isLoading
+    }
+
     // walks down from the element at the top centre of the viewport to the first one that paints a background,
     // in an isolated world so the page can neither see nor spoof it. it waits for the page to be parsed and drawn
     // once, so a page still without its styles never tints the chrome.
@@ -601,11 +608,14 @@ final class WebTabRegistry {
     let persistentWebsiteData: Bool
     let liveTabLimit: Int
     let contentBlocking: MobileContentBlocking
+    let history: TabHistoryStore?
+    @ObservationIgnored private var pendingHistorySaves: [TabID: Task<Void, Never>] = [:]
 
-    init(persistentWebsiteData: Bool, liveTabLimit: Int = 8, contentBlocking: MobileContentBlocking) {
+    init(persistentWebsiteData: Bool, liveTabLimit: Int = 8, contentBlocking: MobileContentBlocking, history: TabHistoryStore? = nil) {
         self.persistentWebsiteData = persistentWebsiteData
         self.liveTabLimit = liveTabLimit
         self.contentBlocking = contentBlocking
+        self.history = history
         darkMode.registry = self
     }
 
@@ -642,6 +652,8 @@ final class WebTabRegistry {
             contentBlocking.performWhenRulesAreInstalled { [weak self, weak live] in
                 // a page the person opened in the meantime has already started loading.
                 guard let live, self?.tabs[tab.id] === live, live.webView.url == nil, !live.webView.isLoading else { return }
+                // the tab's back and forward list comes back with its page when it was saved at this address.
+                if let saved = self?.history?.state(for: tab.id, url: startURL), live.restore(saved) { return }
                 live.load(startURL)
             }
         }
@@ -668,6 +680,7 @@ final class WebTabRegistry {
         MobilePasswords.shared.forget(id)
         MobileBoostRuntime.shared.forget(id)
         let wasPrivate = tabs[id].map(SiteDarkModeCoordinator.isPrivate) ?? false
+        if let tab = tabs[id] { saveHistory(of: tab) }
         tabs.removeValue(forKey: id)?.tearDown()
         liveTabIDs.remove(id)
         // a private session's Dark Mode choices end with its last tab.
@@ -700,9 +713,38 @@ final class WebTabRegistry {
     func pageDidChange(_ tab: WebTab) {
         tab.reader.pageURLDidChange()
         browser?.applyNavigation(tabID: tab.id, url: tab.state.url, title: tab.state.title)
+        saveHistorySoon(of: tab)
+    }
+
+    // a page that moves on without loading (a single page app) never reports a finish, so a change saves a moment later.
+    private func saveHistorySoon(of tab: WebTab) {
+        guard history != nil else { return }
+        pendingHistorySaves[tab.id]?.cancel()
+        pendingHistorySaves[tab.id] = Task { [weak self, weak tab] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self, let tab else { return }
+            pendingHistorySaves[tab.id] = nil
+            saveHistory(of: tab)
+        }
+    }
+
+    // a web view that has not shown a page yet has nothing worth keeping, and must not replace the list saved before.
+    func saveHistory(of tab: WebTab) {
+        guard let history, let url = tab.webView.url, let state = tab.webView.interactionState as? Data else { return }
+        history.save(state, url: url, for: tab.id)
+    }
+
+    func saveAllHistory() {
+        for tab in tabs.values { saveHistory(of: tab) }
+    }
+
+    func forgetHistory(_ id: TabID) {
+        pendingHistorySaves.removeValue(forKey: id)?.cancel()
+        history?.forget(id)
     }
 
     func pageDidFinish(_ tab: WebTab) {
+        saveHistory(of: tab)
         darkMode.pageDidFinish(tab)
         tab.reader.pageDidFinish()
         PageFitCoordinator.shared.pageDidFinish(tab)

@@ -2041,6 +2041,7 @@
 		EBD8224474E39730C2D45AB9 /* BarCollapseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 813672B81349D591C330B115 /* BarCollapseTests.swift */; };
 		EBED6FD1EDD67A763E80B3FA /* ArcFaviconReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E977250E8A172A35F2EABA3D /* ArcFaviconReaderTests.swift */; };
 		EC3125BE51523F88555F1727 /* EngineTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEA71299362552006972B565 /* EngineTypes.swift */; };
+		EC37A511BA233EE5B1DC8998 /* TabHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75B3F095F9DDA25886B0B2FB /* TabHistoryStore.swift */; };
 		EC4F278D26B00FF9438AA3C8 /* AssistSettingsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7084B230E2287EB9E78112EC /* AssistSettingsPane.swift */; };
 		EC64100E51056E9CCB8E7752 /* IncognitoSidebarVariantTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 904420C8A2A8CFF6BE32F2E9 /* IncognitoSidebarVariantTests.swift */; };
 		EC65AF5DFD6D75A15223E6C3 /* LibraryRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D08446F030D8500F149407E7 /* LibraryRouter.swift */; };
@@ -2883,6 +2884,7 @@
 		750922BE569A2E55D7054610 /* GeneralSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneralSettingsView.swift; sourceTree = "<group>"; };
 		756542A9A946ECC96588EE45 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		7573EE9FED1283C4FD54FA53 /* ImportFlowRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportFlowRunner.swift; sourceTree = "<group>"; };
+		75B3F095F9DDA25886B0B2FB /* TabHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabHistoryStore.swift; sourceTree = "<group>"; };
 		75BC7FB1744B916050E5B88A /* SidebarHoverHighlightAndLinkStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarHoverHighlightAndLinkStatusTests.swift; sourceTree = "<group>"; };
 		76015C1281BA3B39CE24AC18 /* SingleInstanceGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SingleInstanceGuard.swift; sourceTree = "<group>"; };
 		76201701462391651095A80E /* ExtensionActionPopupSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionActionPopupSupport.swift; sourceTree = "<group>"; };
@@ -4341,6 +4343,7 @@
 				CC67A882D8164168D0BD8653 /* Downloads */,
 				80C5DEE8E07248353CFA0DCB /* MobilePasswords.swift */,
 				54189997006249011EB8F740 /* PageFit */,
+				75B3F095F9DDA25886B0B2FB /* TabHistoryStore.swift */,
 				8FA7BFE197B4ED870D7C5A3B /* TabSnapshots.swift */,
 				474FA3504FF54488B34B0581 /* WebContentView.swift */,
 				054AFD9E0C148DA59A9C7B02 /* WebTabRegistry.swift */,
@@ -6272,6 +6275,7 @@
 				3DBC385349B91D5EE876F844 /* PageFitProbe.swift in Sources */,
 				841DC937530E4DE4B4599FCF /* PageFitSettings.swift in Sources */,
 				7B078E61DE85C4D742E58E5D /* PageFitSettingsView.swift in Sources */,
+				EC37A511BA233EE5B1DC8998 /* TabHistoryStore.swift in Sources */,
 				6872021381F041A4430148A3 /* TabSnapshots.swift in Sources */,
 				A8FFB93255F76427C2E585A6 /* WebContentView.swift in Sources */,
 				5D134A99EC0F33772761D35E /* WebTabRegistry.swift in Sources */,

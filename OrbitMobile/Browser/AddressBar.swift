@@ -31,7 +31,7 @@ struct PhoneChrome: View {
         }
     }
 
-    private enum DragAxis { case horizontal, vertical, fold, ignored }
+    private enum DragAxis { case horizontal, vertical, fold, shortcuts, ignored }
 
     // one touch on the address: a tap, a hold or a drag, told apart by the touch itself so none of them waits on another.
     private struct Press {
@@ -49,6 +49,11 @@ struct PhoneChrome: View {
     @State private var showsActions = false
     @State private var showsQuickActions = false
     @State private var holdTicks = 0
+    // how far a finger that went up from the actions button has travelled, while its shortcuts are showing.
+    @State private var shortcutPull: CGFloat?
+    // how much of the window the keyboard covers, read from the keyboard's own frame rather than the safe area.
+    @State private var keyboardInset: CGFloat = 0
+    @State private var sharedLink: SharedLink?
     @GestureState private var isDragging = false
 
     private static let holdDuration: Duration = .milliseconds(350)
@@ -58,8 +63,15 @@ struct PhoneChrome: View {
     // the finger's travel that draws the pill all the way in, and the share of it that commits the fold.
     private static let foldDistance: CGFloat = 130
     private static let foldCommit: CGFloat = 0.32
+    // the shortcuts rise in a column above the actions button; the finger's travel picks the one level with it.
+    private static let shortcutHeight: CGFloat = 46
+    private static let shortcutGap: CGFloat = 20
+    private static let shortcutDeadZone: CGFloat = 32
+    private static var shortcutPitch: CGFloat { shortcutHeight + shortcutGap }
 
     private var live: WebPageState? { browser.pageState(for: tab?.id) }
+
+    private var windowBottomInset: CGFloat { browser.windowScene?.keyWindow?.safeAreaInsets.bottom ?? safe.bottom }
 
     private var mode: Mode {
         if let request = browser.commandBar { return .command(request) }
@@ -74,7 +86,7 @@ struct PhoneChrome: View {
     var body: some View {
         let mode = mode
         let isCommand = mode.isCommand
-        let showsScrim = mode == .actions || (showsQuickActions && (mode == .expanded || mode == .home))
+        let showsScrim = mode == .actions || (showsQuickActions && (mode == .expanded || mode == .home)) || shortcutIndex != nil
         GlassEffectContainer(spacing: 12) {
             VStack(spacing: 10) {
                 switch mode {
@@ -102,8 +114,7 @@ struct PhoneChrome: View {
             // island themselves.
             .padding(.leading, isCommand ? (safe.leading > 0 ? 8 : 14) : safe.leading + 14)
             .padding(.trailing, isCommand ? (safe.trailing > 0 ? 8 : 14) : safe.trailing + 14)
-            // typing keeps the bottom safe area instead: safe.bottom already holds the keyboard, so padding by it doubled it.
-            .padding(.bottom, isCommand ? 8 : max(safe.bottom, 12) - 2)
+            .padding(.bottom, isCommand ? max(keyboardInset, windowBottomInset) + 8 : max(safe.bottom, 12) - 2)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .background {
                 if showsScrim {
@@ -116,12 +127,14 @@ struct PhoneChrome: View {
                 }
             }
         }
-        // typing keeps the field above the keyboard; otherwise the chrome stays put and the keyboard covers it.
-        .ignoresSafeArea(isCommand ? .container : .all, edges: isCommand ? [.top, .horizontal] : .all)
+        // the chrome never reads the safe area itself: typing lifts the field by the keyboard's frame, otherwise it stays put.
+        .ignoresSafeArea()
+        .modifier(KeyboardInsetReader(inset: $keyboardInset, window: { browser.windowScene?.keyWindow }))
         .animation(MobileMotion.bar, value: mode == .collapsed)
         .animation(MobileMotion.morph, value: mode == .home)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: holdTicks)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: foldProgress >= Self.foldCommit)
+        .sensoryFeedback(trigger: shortcutIndex) { _, index in index == nil ? nil : .selection }
         .onChange(of: isDragging) { _, dragging in
             guard !dragging else { return }
             holdTask?.cancel()
@@ -132,6 +145,7 @@ struct PhoneChrome: View {
             if axis == .horizontal { browser.cancelBarSwipe() }
             if axis == .vertical { browser.cancelOverviewPull() }
             if axis == .fold { unfoldPill() }
+            if axis == .shortcuts { hideShortcuts() }
         }
         .onChange(of: mode == .collapsed) { _, folded in
             // the pill is gone once the bar folds, so its draw-in is put back with nothing to see.
@@ -143,6 +157,9 @@ struct PhoneChrome: View {
         .onChange(of: browser.presentation) { _, _ in resetPanels() }
         .onChange(of: browser.commandBar?.id) { _, _ in resetPanels() }
         .onChange(of: tab?.id) { _, _ in resetPanels() }
+        .sheet(item: $sharedLink) { link in
+            ShareSheet(url: link.url).presentationDetents([.medium, .large])
+        }
     }
 
     private func dismissActions() {
@@ -217,12 +234,106 @@ struct PhoneChrome: View {
         withAnimation(MobileMotion.bar) { foldProgress = 0 }
     }
 
+    private struct Shortcut: Identifiable {
+        var id: String
+        var title: String
+        var symbol: String
+        var perform: () -> Void
+    }
+
+    private struct SharedLink: Identifiable {
+        var url: URL
+        var id: URL { url }
+    }
+
+    // nearest the button first: what a short swipe up reaches, then what a longer one does.
+    private var shortcuts: [Shortcut] {
+        guard let web = browser.webTabForActive() else { return [] }
+        var items = [Shortcut(id: "reload", title: "Reload", symbol: "arrow.clockwise") { web.webView.reload() }]
+        if let url = live?.url ?? tab?.url, !StartPage.isInternal(url) {
+            items.append(Shortcut(id: "share", title: "Share", symbol: "square.and.arrow.up") { sharedLink = SharedLink(url: url) })
+            items.append(Shortcut(id: "copy", title: "Copy Link", symbol: "link") {
+                UIPasteboard.general.url = url
+                browser.toasts.show("Link Copied", symbol: "link")
+            })
+        }
+        items.append(Shortcut(id: "find", title: "Find on Page", symbol: "doc.text.magnifyingglass") {
+            web.webView.findInteraction?.presentFindNavigator(showingReplace: false)
+        })
+        return items
+    }
+
+    private var shortcutIndex: Int? {
+        guard let pull = shortcutPull, pull > Self.shortcutDeadZone else { return nil }
+        let count = shortcuts.count
+        guard count > 0 else { return nil }
+        return min(Int((pull - Self.shortcutDeadZone) / Self.shortcutPitch), count - 1)
+    }
+
+    private func hideShortcuts() {
+        withAnimation(MobileMotion.morph) { shortcutPull = nil }
+    }
+
+    private func finishShortcuts() {
+        let items = shortcuts
+        let index = shortcutIndex
+        hideShortcuts()
+        if let index, items.indices.contains(index) { items[index].perform() }
+    }
+
+    @ViewBuilder
+    private var shortcutStrip: some View {
+        let items = shortcuts
+        let selected = shortcutIndex
+        if shortcutPull != nil, !items.isEmpty {
+            let height = CGFloat(items.count) * Self.shortcutHeight + CGFloat(items.count) * Self.shortcutGap
+            VStack(alignment: .trailing, spacing: Self.shortcutGap) {
+                ForEach(items.indices.reversed(), id: \.self) { index in
+                    let isSelected = selected == index
+                    HStack(spacing: 10) {
+                        Text(items[index].title).font(.body.weight(.medium))
+                        Spacer(minLength: 0)
+                        Image(systemName: items[index].symbol)
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 24)
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 18)
+                    .frame(width: 190, height: Self.shortcutHeight)
+                    .glassEffect(.regular.tint(isSelected ? Color.accentColor.opacity(0.5) : nil), in: .capsule)
+                    .glassEffectID("shortcut-\(items[index].id)", in: glass)
+                    .scaleEffect(isSelected ? 1.06 : 1, anchor: .trailing)
+                    .animation(MobileMotion.morph, value: isSelected)
+                }
+            }
+            .fixedSize()
+            .offset(y: -height)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+        }
+    }
+
     // the favicon takes over from the ellipsis in the second half of the pill's way in.
     private var iconSwap: CGFloat { min(max((foldProgress - 0.3) / 0.5, 0), 1) }
 
     private var expandedBar: some View {
         let tint = space.presentedTheme(for: colorScheme).surface(for: colorScheme)
+        let canGoBack = live?.canGoBack == true
         return HStack(spacing: 10) {
+            Button { browser.webTabForActive()?.webView.goBack() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 50, height: 50)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .opacity(canGoBack ? 1 : 0.45)
+            .disabled(!canGoBack)
+            .glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .circle)
+            .glassEffectID(GlassID.back, in: glass)
+            .accessibilityLabel("Back")
             pill
             // the tab overview is a swipe up away, so this slot holds the page actions instead of a tab count.
             Button(action: openActions) {
@@ -245,6 +356,7 @@ struct PhoneChrome: View {
             .foregroundStyle(.primary)
             .glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .circle)
             .glassEffectID(GlassID.tabs, in: glass)
+            .overlay(alignment: .topTrailing) { shortcutStrip }
             .highPriorityGesture(barDrag)
             .accessibilityLabel("Page Actions")
         }
@@ -344,14 +456,15 @@ struct PhoneChrome: View {
     private var barDrag: some Gesture {
         DragGesture(minimumDistance: Self.tapSlop, coordinateSpace: .global)
             .updating($isDragging) { _, state, _ in state = true }
-            .onChanged(dragChanged)
+            .onChanged { dragChanged($0, fromActionsButton: true) }
             .onEnded(dragEnded)
     }
 
     // the first movement picks an axis: sideways walks the tabs, upward shrinks the page into the overview. both
     // follow the finger exactly and hand its speed to the release spring. with the overview already up (the home paged
     // to inside it) the address only takes taps and holds.
-    private func dragChanged(_ value: DragGesture.Value) {
+    // from the actions button an upward drag raises its shortcuts instead of pulling the overview.
+    private func dragChanged(_ value: DragGesture.Value, fromActionsButton: Bool = false) {
         // a finger of a pinch can land on the bar; with another finger down, or the page zooming, it is not a swipe
         // on the bar, so it neither walks the tabs nor pulls the overview.
         if MultiTouchMonitor.isMultiTouch || browser.webTabForActive()?.webView.scrollView.isZooming == true {
@@ -371,7 +484,7 @@ struct PhoneChrome: View {
                     browser.beginBarSwipe()
                 }
             } else if dy < 0 {
-                axis = .vertical
+                axis = fromActionsButton ? .shortcuts : .vertical
             } else {
                 axis = .ignored
             }
@@ -385,6 +498,13 @@ struct PhoneChrome: View {
             browser.overviewPullProgress = raw <= 1 ? max(raw, 0) : 1 + rubberBanded(raw - 1, dimension: 0.25)
         case .fold:
             foldProgress = min(max(dx / Self.foldDistance, 0), 1)
+        case .shortcuts:
+            let pull = max(-dy, 0)
+            if shortcutPull == nil {
+                withAnimation(MobileMotion.morph) { shortcutPull = pull }
+            } else {
+                shortcutPull = pull
+            }
         case .ignored, nil:
             break
         }
@@ -395,6 +515,7 @@ struct PhoneChrome: View {
         case .horizontal: browser.cancelBarSwipe()
         case .vertical: browser.cancelOverviewPull()
         case .fold: unfoldPill()
+        case .shortcuts: hideShortcuts()
         case .ignored, nil: break
         }
         axis = .ignored
@@ -427,6 +548,8 @@ struct PhoneChrome: View {
             } else {
                 unfoldPill()
             }
+        case .shortcuts:
+            finishShortcuts()
         case .ignored, nil:
             break
         }
@@ -437,6 +560,7 @@ enum GlassID {
     static let address = "address"
     static let spaces = "spaces"
     static let tabs = "tabs"
+    static let back = "back"
     static let newTab = "new-tab"
     static let settings = "settings"
     static let suggestions = "suggestions"
@@ -1035,5 +1159,33 @@ struct QuickAddressActions: View {
             return
         }
         browser.open(url, for: CommandBarRequest(target: target, initialText: ""), typed: true)
+    }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    var url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+// how far up the keyboard reaches into the window, from the frame the keyboard announces, so a field placed above it
+// does not depend on the safe area catching up with a keyboard that arrives while the layout is changing.
+private struct KeyboardInsetReader: ViewModifier {
+    @Binding var inset: CGFloat
+    var window: () -> UIWindow?
+
+    func body(content: Content) -> some View {
+        content.onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let window = window(),
+                  let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
+            let local = window.convert(end, from: window.screen.coordinateSpace)
+            let covered = min(max(window.bounds.maxY - local.minY, 0), window.bounds.height)
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+            withAnimation(.easeOut(duration: duration)) { inset = covered }
+        }
     }
 }

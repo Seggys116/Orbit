@@ -527,6 +527,7 @@ final class MobileBrowser {
         withAnimation(MobileMotion.standard) {
             store.closeTab(tabID)
             pages.discard(tabID)
+            pages.forgetHistory(tabID)
             TabSnapshots.shared.forget(tabID)
             services.webViews.forget(tabID)
             if let successor, let spaceID = store.tab(successor)?.spaceID {
