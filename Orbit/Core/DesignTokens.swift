@@ -324,6 +324,8 @@ enum OrbitMotion {
     static let standard = Animation.spring(response: 0.35, dampingFraction: 0.82)
     static let quick = Animation.spring(response: 0.22, dampingFraction: 0.86)
     static let dramatic = Animation.spring(response: 0.48, dampingFraction: 0.78)
+    /// Rows settling into a new order: nearly critically damped, so a moved row glides to its place without overshooting its neighbours.
+    static let reorder = Animation.spring(response: 0.3, dampingFraction: 0.92)
     static let interactive = Animation.interactiveSpring(response: 0.3, dampingFraction: 0.8)
 
     static let fade = Animation.easeOut(duration: 0.16)

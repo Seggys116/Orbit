@@ -41,23 +41,34 @@ struct SideRail: View {
                 bottomInset: bottomInset(in: frame),
                 wantsScrubber: scrubber != nil
             )
+            let centerX = Self.centerX(in: frame, occlusions: screen.occlusions)
             ZStack(alignment: .topLeading) {
                 if let scrubber, let range = plan.scrubber {
                     scrubber
                         .frame(height: range.upperBound - range.lowerBound)
-                        .position(x: proxy.size.width / 2, y: (range.lowerBound + range.upperBound) / 2)
+                        .position(x: centerX, y: (range.lowerBound + range.upperBound) / 2)
                         .zIndex(1)
                 }
                 ForEach(Array(controls.enumerated()), id: \.element.id) { index, control in
                     if index < plan.positions.count {
                         control.view
                             .frame(width: Self.controlSize, height: Self.controlSize)
-                            .position(x: proxy.size.width / 2, y: plan.positions[index])
+                            .position(x: centerX, y: plan.positions[index])
                     }
                 }
             }
         }
         .frame(width: width)
+    }
+
+    // the controls line up with the camera: the system reports it together with the larger region round it, and the
+    // camera is the smaller of the two. without one the controls sit in the middle of the column.
+    static func centerX(in frame: CGRect, occlusions: [CGRect]) -> CGFloat {
+        let camera = occlusions
+            .filter { $0.maxX > frame.minX && $0.minX < frame.maxX }
+            .min { $0.width * $0.height < $1.width * $1.height }
+        let middle = camera.map { $0.midX - frame.minX } ?? frame.width / 2
+        return min(max(middle, controlSize / 2), max(frame.width - controlSize / 2, controlSize / 2))
     }
 
     // vertical ranges, in the rail's own coordinates, where a control must not go.
@@ -68,7 +79,7 @@ struct SideRail: View {
         }
         var ranges = rects
             .filter { $0.minX < frame.maxX && $0.maxX > frame.minX }
-            .map { ($0.minY - frame.minY - 8)...($0.maxY - frame.minY + 8) }
+            .map { ($0.minY - frame.minY)...($0.maxY - frame.minY) }
         // before ios 27.1 the os does not report the island, which sits mid-edge on a phone in landscape.
         if !screen.reportsOcclusions, frame.width >= 44, frame.height < 520 {
             let middle = frame.height / 2
@@ -450,8 +461,34 @@ struct BrowserRail: View {
     var showsScrubber = true
 
     var body: some View {
-        let tab = browser.activeTab
+        if browser.presentation == .tabOverview {
+            overviewRail
+        } else {
+            pageRail
+        }
+    }
+
+    // the overview fills the page's area, so the rail carries what its header would: done at the top, then new tab.
+    private var overviewRail: some View {
         SideRail(controls: [
+            RailControl("done") {
+                RailControls.glassIcon("checkmark", label: "Done") { browser.dismissTabOverview() }
+            },
+            RailControl("new") {
+                RailControls.glassIcon("plus", label: "New Tab") {
+                    browser.dismissTabOverview()
+                    browser.beginNewTab(in: space.id)
+                }
+            },
+        ], width: width)
+        .foregroundStyle(chrome.foreground)
+        .environment(\.colorScheme, chrome.colorScheme)
+        .zIndex(1)
+    }
+
+    private var pageRail: some View {
+        let tab = browser.activeTab
+        return SideRail(controls: [
             RailControl("sidebar") {
                 RailControls.glassIcon("sidebar.left", label: "Show Sidebar", action: onToggleSidebar)
             },
@@ -485,6 +522,12 @@ struct OverviewRail: View {
 
     var body: some View {
         let controls: [RailControl] = [
+            RailControl("done") {
+                RailControls.glassIcon("checkmark", label: "Done") {
+                    if let id = shown?.id, id != browser.activeSpace?.id { browser.switchSpace(id) }
+                    browser.dismissTabOverview()
+                }
+            },
             RailControl("new") {
                 RailControls.glassIcon("plus", label: "New Tab") {
                     if let id = shown?.id {
@@ -492,12 +535,6 @@ struct OverviewRail: View {
                         browser.dismissTabOverview()
                         browser.beginNewTab(in: id)
                     }
-                }
-            },
-            RailControl("done") {
-                RailControls.glassIcon("checkmark", label: "Done") {
-                    if let id = shown?.id, id != browser.activeSpace?.id { browser.switchSpace(id) }
-                    browser.dismissTabOverview()
                 }
             },
         ]

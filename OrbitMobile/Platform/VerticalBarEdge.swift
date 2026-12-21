@@ -19,6 +19,9 @@ struct ScreenGeometry: Equatable {
     // the status bar's frame in window points, when the os reports one.
     var statusBar: CGRect?
     var interfaceOrientation = UIInterfaceOrientation.unknown
+    // the display this window is on, whatever the window's own size: the duo's inner display is the large one.
+    var displaySize: CGSize = .zero
+    var isOnLargeDisplay: Bool { max(displaySize.width, displaySize.height) > 800 }
 
     // room for the time and indicators beside a bare camera hole.
     static let statusClusterAllowance: CGFloat = 72
@@ -130,13 +133,23 @@ struct ScreenGeometry: Equatable {
     // what sits in it, and every cut-out there keeps to its top or bottom third, where the page flows around it.
     func pageMayFill(rightColumn: Bool, inset: CGFloat) -> Bool {
         guard reportsOcclusions, inset > 0, windowSize.width > 0, windowSize.height > 0 else { return false }
+        let third = windowSize.height / 3
+        return cutouts(inRightColumn: rightColumn, inset: inset)
+            .allSatisfy { $0.maxY <= third || $0.minY >= windowSize.height - third }
+    }
+
+    private func cutouts(inRightColumn rightColumn: Bool, inset: CGFloat) -> [CGRect] {
         let column = rightColumn
             ? CGRect(x: windowSize.width - inset, y: 0, width: inset, height: windowSize.height)
             : CGRect(x: 0, y: 0, width: inset, height: windowSize.height)
-        let third = windowSize.height / 3
-        return statusClusters
-            .filter { $0.intersects(column) }
-            .allSatisfy { $0.maxY <= third || $0.minY >= windowSize.height - third }
+        return statusClusters.filter { $0.intersects(column) }
+    }
+
+    // whether the system keeps anything in the side column on the trailing side, so a page running into it has to flow round it.
+    func columnHoldsCutout(trailingOf direction: LayoutDirection) -> Bool {
+        let rightColumn = direction != .rightToLeft
+        let inset = rightColumn ? safeInsets.right : safeInsets.left
+        return !cutouts(inRightColumn: rightColumn, inset: inset).isEmpty
     }
 
     func pageMayFill(trailingOf direction: LayoutDirection) -> Bool {
@@ -296,6 +309,8 @@ final class ScreenGeometryProbeView: UIView {
                 geometry = Self.measure(window, through: self)
             }
         }
+        // the inner display gives up the vertical bar (see BrowserHostingController), so nothing is laid out for one there.
+        if posture.hinge != .unknown, geometry.isOnLargeDisplay { geometry.railEdge = .none }
         let callback = onChange
         DispatchQueue.main.async { callback?(geometry, posture) }
     }
@@ -306,6 +321,7 @@ final class ScreenGeometryProbeView: UIView {
         geometry.windowSize = window.bounds.size
         geometry.safeInsets = window.safeAreaInsets
         geometry.interfaceOrientation = window.windowScene?.effectiveGeometry.interfaceOrientation ?? .unknown
+        geometry.displaySize = window.windowScene?.screen.bounds.size ?? .zero
         if #available(iOS 27.1, *) {
             switch window.traitCollection.verticalBarEdge {
             case .leading: geometry.railEdge = .leading
@@ -351,6 +367,17 @@ extension View {
     func stepsAroundCutouts() -> some View { modifier(StepsAroundCutouts()) }
 }
 
+enum CutoutClearance {
+    // how far a row spanning `band` (window y) must start in from `minX` to clear the cut-outs beside it. the system's
+    // frames already hold their margins, so nothing is added to them.
+    static func leadingInset(for band: ClosedRange<CGFloat>, from minX: CGFloat, cutouts: [CGRect]) -> CGFloat {
+        cutouts
+            .filter { $0.maxY > band.lowerBound && $0.minY < band.upperBound && $0.maxX > minX }
+            .map { $0.maxX - minX }
+            .max() ?? 0
+    }
+}
+
 private struct StepsAroundCutouts: ViewModifier {
     @Environment(\.cutoutClearance) private var cutouts
     @State private var frame: CGRect = .zero
@@ -365,9 +392,6 @@ private struct StepsAroundCutouts: ViewModifier {
     // the outer frame does not move with the padding, so the inset never feeds back into itself.
     private var inset: CGFloat {
         guard frame.width > 0 else { return 0 }
-        return cutouts
-            .filter { $0.maxY + 4 > frame.minY && $0.minY - 4 < frame.maxY && $0.maxX > frame.minX }
-            .map { $0.maxX + 8 - frame.minX }
-            .max() ?? 0
+        return CutoutClearance.leadingInset(for: frame.minY...frame.maxY, from: frame.minX, cutouts: cutouts)
     }
 }

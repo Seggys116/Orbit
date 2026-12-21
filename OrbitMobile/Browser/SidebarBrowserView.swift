@@ -11,6 +11,8 @@ struct SidebarBrowserView: View {
     @Environment(\.screenGeometry) private var screen
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.duoPosture) private var posture
+    private let pageFit = PageFitSettings.shared
     var width: CGFloat
     var height: CGFloat
     var safe: EdgeInsets
@@ -54,6 +56,14 @@ struct SidebarBrowserView: View {
             // corner to keep clear of.
             let cutout = SideColumn.resolve(screen: screen, safe: safe, size: CGSize(width: width, height: height), isRightToLeft: layoutDirection == .rightToLeft)
             let column = sidebarIsPinned ? SideColumn.none : cutout
+            // a docked sidebar already holds every control, so the cut-out column beside the page carries no rail. with
+            // page fit on the card runs into it and the page flows around the camera; with it off the column stays a gap.
+            // beside the duo's leading cut-out column the docked sidebar's rows run into the column below the camera, so
+            // the page starts where the sidebar's content ends rather than a column further on.
+            let sidebarReach = sidebarIsPinned && screen.railEdge != .none && !cutoutIsTrailing(cutout) ? safe.leading : 0
+            let fillsCutout = sidebarIsPinned && isWebPage && cutoutIsTrailing(cutout)
+                && (pageFit.isEnabled || !screen.columnHoldsCutout(trailingOf: layoutDirection))
+                && screen.pageMayFill(trailingOf: layoutDirection)
             let canGoBack = browser.pageState(for: browser.activeTab?.id)?.canGoBack ?? false
             let strip: SidebarEdgeStrip? = sidebarIsPinned || canGoBack
                 ? nil
@@ -87,7 +97,8 @@ struct SidebarBrowserView: View {
                         .frame(width: sidebarWidth)
                         .frame(width: sidebarWidth * dockFraction, alignment: .trailing)
                         .clipped()
-                        .ignoresSafeArea(.container, edges: statusRow?.spansSidebar == true ? [.leading, .top] : .leading)
+                        .padding(.leading, -min(sidebarReach, sidebarWidth * dockFraction))
+                        .ignoresSafeArea(.container, edges: sidebarReach > 0 ? (statusRow?.spansSidebar == true ? .top : []) : (statusRow?.spansSidebar == true ? [.leading, .top] : .leading))
                         .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                     sideSlot(column: column, trailing: false, space: space, chrome: chrome, isWebPage: isWebPage)
@@ -99,6 +110,7 @@ struct SidebarBrowserView: View {
                         showsSidebarToggle: !sidebarIsPinned,
                         showsDomainPill: showsPill,
                         edgeStrip: strip,
+                        hasRail: column != .none,
                         onToggleSidebar: toggleSidebar
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { pageMinX = $0 }
@@ -106,7 +118,7 @@ struct SidebarBrowserView: View {
                     .padding(.leading, column == .none && !sidebarIsPinned ? cardInset : 0)
                     .padding(.trailing, column == .none ? cardInset : 0)
                     .padding(.bottom, cardInset)
-                    .ignoresSafeArea(.container, edges: column == .none ? toolbarLayoutBleed(isWebPage: isWebPage, cutout: cutout).union(statusRow == nil ? [] : .top) : [])
+                    .ignoresSafeArea(.container, edges: column == .none ? toolbarLayoutBleed(isWebPage: isWebPage, cutout: cutout, fillsCutout: fillsCutout).union(statusRow == nil ? [] : .top) : [])
                     sideSlot(column: column, trailing: true, space: space, chrome: chrome, isWebPage: isWebPage)
                 }
                 // with a side column the row runs to the window's top edge and the card steps down by its own top
@@ -127,13 +139,19 @@ struct SidebarBrowserView: View {
 
     // the toolbar layout's card reaches past the safe area at the bottom, and on the side away from a cut-out, where
     // the safe area only mirrors the other side's.
-    private func toolbarLayoutBleed(isWebPage: Bool, cutout: SideColumn) -> Edge.Set {
+    private func toolbarLayoutBleed(isWebPage: Bool, cutout: SideColumn, fillsCutout: Bool) -> Edge.Set {
         guard isWebPage else { return .bottom }
         switch cutout {
         case .leading: return [.bottom, .trailing]
-        case .trailing: return [.bottom, .leading]
+        case .trailing: return fillsCutout ? [.bottom, .leading, .trailing] : [.bottom, .leading]
         case .none: return .bottom
         }
+    }
+
+    // the column on the window's trailing side, where a docked sidebar on the leading side leaves nothing to fill it.
+    private func cutoutIsTrailing(_ cutout: SideColumn) -> Bool {
+        if case .trailing = cutout { return true }
+        return false
     }
 
     // the side opposite the cut-out column has nothing to keep clear of but the rounded corner, so a web page runs
@@ -189,12 +207,18 @@ struct SidebarBrowserView: View {
         }
     }
 
-    // how far the docked sidebar's rows step in from the screen's leading edge. the list clears the whole cut-out
-    // column; the top controls and the bottom switcher only clear the screen's rounded corner unless a cut-out
-    // (a camera at the top of the column, say) actually sits beside them.
+    // how far the docked sidebar's rows step in from the screen's leading edge. the list runs the full width and its
+    // rows step round a cut-out only where one sits beside them; the top controls and the bottom switcher only clear
+    // the screen's rounded corner unless a cut-out (a camera at the top of the column, say) actually sits beside them.
     private func columnInsets() -> SidebarColumnInsets {
         let column = safe.leading
-        guard column > 0 else { return SidebarColumnInsets() }
+        // the duo's inner display has no safe inset to its rounded corners, so the corner controls step in to the
+        // distance the toolbar keeps.
+        guard column > 0 else {
+            guard posture.hinge != .unknown, screen.isOnLargeDisplay else { return SidebarColumnInsets() }
+            let step = PageCard.cornerStep - SidebarView.controlInset
+            return SidebarColumnInsets(top: step, list: 0, bottom: step)
+        }
         // beside an iphone's island only the rows level with it step around it; the rest of the list runs into the
         // column, and the controls above and below only clear the rounded corners.
         if screen.railEdge == .none {
@@ -210,13 +234,16 @@ struct SidebarBrowserView: View {
         let bottom: ClosedRange<CGFloat> = max(0, height - safe.bottom - 70)...max(height, 1)
         return SidebarColumnInsets(
             top: isClear(top) ? cornerClearance : column,
-            list: column,
+            list: 0,
             bottom: isClear(bottom) ? cornerClearance : column
         )
     }
 
     // the island the docked sidebar's rows step around, when it sits on the sidebar's side.
     private func islandClearance() -> [CGRect] {
+        if screen.railEdge != .none {
+            return screen.statusClusters.filter { $0.minX < safe.leading }
+        }
         guard screen.railEdge == .none, safe.leading >= SideColumn.minimumWidth, width > height,
               let onLeft = screen.landscapeIslandIsOnLeft, onLeft != (layoutDirection == .rightToLeft) else { return [] }
         return [screen.landscapeIsland(onLeft: onLeft, fallbackHeight: height)]
@@ -466,7 +493,6 @@ private struct SidebarSpaceList: View {
                 FirstSyncCard(chrome: chrome)
                 if !space.isTemporary, !space.favorites.isEmpty {
                     FavoritesGrid(space: space, chrome: chrome, columns: 3, isCompact: true)
-                        .stepsAroundCutouts()
                 }
                 SpaceHeader(space: space, chrome: chrome)
                     .padding(.horizontal, 6)
@@ -601,6 +627,7 @@ private struct PageCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.screenGeometry) private var screen
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.duoPosture) private var posture
     var space: Space
     var chrome: SpaceChrome
     var showsToolbar: Bool
@@ -610,13 +637,17 @@ private struct PageCard: View {
     var showsSidebarToggle = true
     var showsDomainPill: Bool
     var edgeStrip: SidebarEdgeStrip?
+    // a side rail is beside the card, so the overview leaves its new tab and done to the rail.
+    var hasRail = false
     var onToggleSidebar: () -> Void
 
     @State private var pageFrame: CGRect = .zero
     @State private var cardFrame: CGRect = .zero
 
     static let swipeGap: CGFloat = 16
-    static let cornerStep: CGFloat = 12
+    static let cornerStep: CGFloat = 24
+    // the card's own inset from the window's edge.
+    static let cardGap: CGFloat = 8
 
     var body: some View {
         let tab = browser.activeTab
@@ -630,7 +661,7 @@ private struct PageCard: View {
                     .padding(.trailing, clearance.trailing)
             }
             ZStack {
-                ContentAreaOverview(space: space, width: pageFrame.width)
+                ContentAreaOverview(space: space, width: pageFrame.width, showsControls: !hasRail)
                     .environment(\.overviewZoomsIntoCards, true)
                     .environment(\.pageAspect, PhoneBrowserView.aspect(width: pageFrame.width, height: pageFrame.height))
                     .modifier(OverviewRevealEffect(progress: browser.overviewPullProgress))
@@ -641,9 +672,9 @@ private struct PageCard: View {
                     space: space,
                     tab: tab,
                     insets: EdgeInsets(top: 0, leading: 0, bottom: hasToolbar || !isWebPage ? 0 : 52, trailing: 0),
-                    cameraExclusions: isWebPage ? PageCardShape.cutOutAreas(screen.cameraExclusions(in: pageFrame)) : []
+                    cameraExclusions: isWebPage ? screen.cameraExclusions(in: pageFrame) : []
                 )
-                    .pageCardClip(isCard: isWebPage, notches: isWebPage ? screen.cameraExclusions(in: pageFrame) : [])
+                    .clipShape(PageCardShape(isCard: isWebPage))
                     .shadow(color: .black.opacity(isWebPage ? (chrome.isDark ? 0.35 : 0.14) : 0), radius: 10, y: 2)
                     .overlay(alignment: .bottom) {
                         if showsDomainPill, !hasToolbar, isWebPage {
@@ -698,6 +729,12 @@ private struct PageCard: View {
         // end buttons clear the corner's curve; the safe area itself only mirrors the cut-out on the other side.
         let window = screen.windowSize
         if window.width > 0 {
+            // the duo's inner display has no safe inset to a rounded corner, so a toolbar near its edge keeps the same
+            // distance from it that the corner needs.
+            if posture.hinge != .unknown && screen.isOnLargeDisplay {
+                if showsSidebarToggle { left = max(left, Self.cornerStep - Self.cardGap) }
+                right = max(right, Self.cornerStep - Self.cardGap)
+            }
             if band.maxX > window.width - screen.safeInsets.right { right = max(right, Self.cornerStep) }
             if band.minX < screen.safeInsets.left { left = max(left, Self.cornerStep) }
         }
@@ -709,79 +746,11 @@ private struct PageCard: View {
 // never cuts across the page, and a plain card radius elsewhere. pages drawn straight onto the backdrop stay square.
 struct PageCardShape: Shape {
     var isCard: Bool
-    // camera and status clusters over the card, in its own coordinates. the card steps around each one: its edge
-    // curves smoothly into the cut-out and out again, so the time and indicators sit on the space colour and the
-    // card reads as shaped around them rather than bitten.
-    var notches: [CGRect] = []
-
-    static let notchMargin: CGFloat = 6
-
-    // what the page must flow around for these clusters: the cut-out with its margin and a little air, so content
-    // lands clear of the card's new edge rather than against it.
-    static func cutOutAreas(_ clusters: [CGRect]) -> [CGRect] {
-        clusters.map { $0.insetBy(dx: -(notchMargin + 4), dy: -(notchMargin + 4)) }
-    }
-    private static let fillet: CGFloat = 14
-    private static let innerRadius: CGFloat = 16
 
     func path(in rect: CGRect) -> Path {
-        let base = isCard
+        isCard
             ? ConcentricRectangle(corners: Edge.Corner.Style.concentric(minimum: Edge.Corner.Style.fixed(14)), isUniform: false).path(in: rect)
             : Rectangle().path(in: rect)
-        guard isCard, !notches.isEmpty else { return base }
-        var cut = Path()
-        for notch in notches {
-            cut.addPath(cutOut(for: notch.insetBy(dx: -Self.notchMargin, dy: -Self.notchMargin), in: rect))
-        }
-        return base.subtracting(cut)
-    }
-
-    // the notch itself, pushed well past every card edge it touches so only its inner corners are rounded, plus a
-    // fillet at each point where its sides meet the card's edges.
-    private func cutOut(for notch: CGRect, in card: CGRect) -> Path {
-        let touchesTop = notch.minY <= card.minY + 1
-        let touchesBottom = notch.maxY >= card.maxY - 1
-        let touchesLeading = notch.minX <= card.minX + 1
-        let touchesTrailing = notch.maxX >= card.maxX - 1
-        guard touchesTop || touchesBottom || touchesLeading || touchesTrailing else {
-            return Path(roundedRect: notch, cornerRadius: min(Self.innerRadius, min(notch.width, notch.height) / 2), style: .continuous)
-        }
-        let reach: CGFloat = 40
-        var body = notch
-        if touchesTop { body = CGRect(x: body.minX, y: body.minY - reach, width: body.width, height: body.height + reach) }
-        if touchesBottom { body.size.height += reach }
-        if touchesLeading { body = CGRect(x: body.minX - reach, y: body.minY, width: body.width + reach, height: body.height) }
-        if touchesTrailing { body.size.width += reach }
-        let radius = min(Self.innerRadius, min(notch.width, notch.height) / 2)
-        var path = Path(roundedRect: body, cornerRadius: radius, style: .continuous)
-        let f = min(Self.fillet, min(notch.width, notch.height) / 2)
-        func ear(square: CGRect, centre: CGPoint) {
-            path.addPath(Path(square).subtracting(Path(ellipseIn: CGRect(x: centre.x - f, y: centre.y - f, width: f * 2, height: f * 2))))
-        }
-        if touchesTop {
-            if notch.minX > card.minX + f { ear(square: CGRect(x: notch.minX - f, y: card.minY, width: f, height: f), centre: CGPoint(x: notch.minX - f, y: card.minY + f)) }
-            if notch.maxX < card.maxX - f { ear(square: CGRect(x: notch.maxX, y: card.minY, width: f, height: f), centre: CGPoint(x: notch.maxX + f, y: card.minY + f)) }
-        }
-        if touchesBottom {
-            if notch.minX > card.minX + f { ear(square: CGRect(x: notch.minX - f, y: card.maxY - f, width: f, height: f), centre: CGPoint(x: notch.minX - f, y: card.maxY - f)) }
-            if notch.maxX < card.maxX - f { ear(square: CGRect(x: notch.maxX, y: card.maxY - f, width: f, height: f), centre: CGPoint(x: notch.maxX + f, y: card.maxY - f)) }
-        }
-        if touchesTrailing {
-            if notch.minY > card.minY + f { ear(square: CGRect(x: card.maxX - f, y: notch.minY - f, width: f, height: f), centre: CGPoint(x: card.maxX - f, y: notch.minY - f)) }
-            if notch.maxY < card.maxY - f { ear(square: CGRect(x: card.maxX - f, y: notch.maxY, width: f, height: f), centre: CGPoint(x: card.maxX - f, y: notch.maxY + f)) }
-        }
-        if touchesLeading {
-            if notch.minY > card.minY + f { ear(square: CGRect(x: card.minX, y: notch.minY - f, width: f, height: f), centre: CGPoint(x: card.minX + f, y: notch.minY - f)) }
-            if notch.maxY < card.maxY - f { ear(square: CGRect(x: card.minX, y: notch.maxY, width: f, height: f), centre: CGPoint(x: card.minX + f, y: notch.maxY + f)) }
-        }
-        return path
-    }
-}
-
-extension View {
-    // clips a page card with the cut-outs around its camera and status clusters.
-    func pageCardClip(isCard: Bool, notches: [CGRect]) -> some View {
-        clipShape(PageCardShape(isCard: isCard, notches: notches))
     }
 }
 
@@ -852,6 +821,11 @@ private struct PageToolbar: View {
     // squeezed into the status bar's row: the address takes every point the buttons leave.
     var fillsRow = false
     var onToggleSidebar: () -> Void
+    @Environment(\.duoPosture) private var posture
+    @Environment(\.screenGeometry) private var screen
+
+    // the duo hides the system status bar, so its clock, connection and battery sit in the toolbar's row instead.
+    private var showsStatus: Bool { posture.hinge != .unknown && screen.isOnLargeDisplay }
 
     // a sideways drag on the address moves between tabs the way the phone's bar does: the page slides under the finger
     // with the next tab coming in beside it, and past the last tab a new one.
@@ -880,14 +854,19 @@ private struct PageToolbar: View {
     var body: some View {
         let tab = browser.activeTab
         let live = browser.pageState(for: tab?.id)
+        // outside the status row the two button groups share what the address leaves, so the address sits in the
+        // middle of the bar whatever each side holds.
         HStack(spacing: fillsRow ? 0 : 2) {
-            if showsSidebarToggle {
-                ControlButton(symbol: "sidebar.left", label: sidebarIsShown ? "Hide Sidebar" : "Show Sidebar", action: onToggleSidebar)
+            HStack(spacing: fillsRow ? 0 : 2) {
+                if showsSidebarToggle {
+                    ControlButton(symbol: "sidebar.left", label: sidebarIsShown ? "Hide Sidebar" : "Show Sidebar", action: onToggleSidebar)
+                }
+                ControlButton(symbol: "chevron.left", label: "Back") { browser.webTabForActive()?.webView.goBack() }
+                    .disabled(live?.canGoBack != true)
+                ControlButton(symbol: "chevron.right", label: "Forward") { browser.webTabForActive()?.webView.goForward() }
+                    .disabled(live?.canGoForward != true)
             }
-            ControlButton(symbol: "chevron.left", label: "Back") { browser.webTabForActive()?.webView.goBack() }
-                .disabled(live?.canGoBack != true)
-            ControlButton(symbol: "chevron.right", label: "Forward") { browser.webTabForActive()?.webView.goForward() }
-                .disabled(live?.canGoForward != true)
+            .frame(maxWidth: fillsRow ? nil : .infinity, alignment: .leading)
             Button(action: browser.beginEditingAddress) {
                 HStack(spacing: 6) {
                     if let url = live?.url ?? tab?.url, url.scheme == "https" {
@@ -896,7 +875,7 @@ private struct PageToolbar: View {
                     SwipingHost(tab: tab, live: live)
                 }
                 .frame(maxWidth: fillsRow ? .infinity : 420)
-                .frame(maxWidth: .infinity)
+                .frame(minWidth: fillsRow ? nil : 120, maxWidth: fillsRow ? .infinity : 420)
                 .frame(height: 36)
                 .background(chrome.rowFill, in: .capsule)
                 .overlay(alignment: .bottom) {
@@ -909,18 +888,27 @@ private struct PageToolbar: View {
             .buttonStyle(PressableStyle())
             .highPriorityGesture(addressSwipe)
             .padding(.horizontal, fillsRow ? 2 : 6)
+            .layoutPriority(1)
             .accessibilityLabel("Address")
             .accessibilityAction(named: "Next Tab") { browser.stepTab(by: 1) }
             .accessibilityAction(named: "Previous Tab") { browser.stepTab(by: -1) }
             .accessibilityValue(AddressText.host(for: live?.url ?? tab?.url, fallback: "Search or enter website"))
-            ControlButton(symbol: "square.on.square", label: browser.presentation == .tabOverview ? "Hide Tab Overview" : "Tab Overview") {
-                if browser.presentation == .tabOverview {
-                    browser.dismissTabOverview()
-                } else {
-                    browser.showTabOverview()
+            HStack(spacing: fillsRow ? 0 : 2) {
+                ControlButton(symbol: "square.on.square", label: browser.presentation == .tabOverview ? "Hide Tab Overview" : "Tab Overview") {
+                    if browser.presentation == .tabOverview {
+                        browser.dismissTabOverview()
+                    } else {
+                        browser.showTabOverview()
+                    }
+                }
+                PageMenu(tab: tab)
+                if showsStatus {
+                    StatusIndicators(foreground: chrome.foreground)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 8)
                 }
             }
-            PageMenu(tab: tab)
+            .frame(maxWidth: fillsRow ? nil : .infinity, alignment: .trailing)
         }
         .foregroundStyle(chrome.foreground)
         .environment(\.colorScheme, chrome.colorScheme)
@@ -944,7 +932,7 @@ private struct SwipeNeighbourCard: View {
             if let neighbour {
                 if PageSurface.showsWebPage(neighbour) {
                     TabPlaceholder(tab: neighbour, space: space)
-                        .pageCardClip(isCard: true, notches: [])
+                        .clipShape(PageCardShape(isCard: true))
                 } else {
                     PageSurface(space: space, tab: neighbour, insets: EdgeInsets())
                 }

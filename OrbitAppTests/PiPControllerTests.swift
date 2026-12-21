@@ -279,6 +279,31 @@ final class PiPControllerTests: XCTestCase {
         XCTAssertEqual(presented, 1)
     }
 
+    func test_theWindowAskingForItsPageBack_showsTheTabAndLeavesTheExitToWebKit() throws {
+        let tabs = try videoTabAndAnother()
+        floatTheVideoTab(tabs)
+        env.extensionPoints.returnFromPictureInPicture = { [weak env] tabID in
+            guard let env else { return }
+            PiPController.shared.windowReturnRequested(for: tabID, env: env)
+        }
+        defer { env.extensionPoints.returnFromPictureInPicture = nil }
+        var presented = 0
+        controller.presentApp = { _ in presented += 1 }
+        let togglesBefore = tabs.contents.togglePictureInPictureCallCount
+
+        env.webContentsDidRequestReturnFromPictureInPicture(tabs.contents)
+        controller.tick(env: env)
+        controller.tick(env: env)
+
+        XCTAssertEqual(env.activeTabID, tabs.video, "WebKit waits for the page to show before it takes the window down.")
+        XCTAssertEqual(presented, 1, "Orbit must come to the front for the person pressing the window's button.")
+        XCTAssertEqual(
+            tabs.contents.togglePictureInPictureCallCount, togglesBefore,
+            "A second exit sent while WebKit is already exiting races it."
+        )
+        XCTAssertEqual(controller.pipTabID, tabs.video, "The window is still open until WebKit reports it closed.")
+    }
+
     func test_leavingATabThatAlreadyFloats_doesNotAskItAgain() throws {
         let tabs = try videoTabAndAnother()
         reportPictureInPicture(true, for: tabs.video, contents: tabs.contents)

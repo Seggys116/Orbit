@@ -43,6 +43,7 @@ struct ReadAloudMiniPlayerHost: View {
         )) { request in
             VoiceDownloadSheet(request: request)
                 .presentationDetents([.medium])
+                .hidesStatusBarOnDuo()
         }
     }
 

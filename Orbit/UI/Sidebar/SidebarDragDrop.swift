@@ -50,9 +50,24 @@ enum SidebarDragPasteboardType {
     }
 }
 
+/// Whether a drag that began in the sidebar is still running, for views that make room for a drop zone only while one is.
+@MainActor
+@Observable
+final class SidebarDragActivity {
+    static let shared = SidebarDragActivity()
+
+    private(set) var isActive = false
+
+    func update(_ active: Bool) {
+        if isActive != active { isActive = active }
+    }
+}
+
 @MainActor
 enum SidebarDragSession {
-    private static var record: (payload: SidebarDragPayload, changeCount: Int?)?
+    private static var record: (payload: SidebarDragPayload, changeCount: Int?)? {
+        didSet { SidebarDragActivity.shared.update(record != nil) }
+    }
     private static var generation: UInt64 = 0
 
     static func begin(_ payload: SidebarDragPayload) {
@@ -161,25 +176,27 @@ private struct SplitSideHint: View {
     var edge: SplitEdge
     var color: Color
 
+    // the half the dropped tab would take is tinted lightly and the seam it would be split along is drawn as a line, with no label over the row's own title and icon.
     var body: some View {
         GeometryReader { proxy in
+            let size = proxy.size
             let horizontal = edge == .left || edge == .right
-            let width = horizontal ? proxy.size.width * 0.5 : proxy.size.width
-            let height = horizontal ? proxy.size.height : proxy.size.height * 0.5
-            let x: CGFloat = edge == .right ? proxy.size.width - width / 2 : (horizontal ? width / 2 : proxy.size.width / 2)
-            let y: CGFloat = edge == .bottom ? proxy.size.height - height / 2 : (horizontal ? proxy.size.height / 2 : height / 2)
+            let half = CGSize(width: horizontal ? size.width / 2 : size.width, height: horizontal ? size.height : size.height / 2)
+            let center = CGPoint(
+                x: horizontal ? (edge == .right ? size.width * 0.75 : size.width * 0.25) : size.width / 2,
+                y: horizontal ? size.height / 2 : (edge == .bottom ? size.height * 0.75 : size.height * 0.25)
+            )
             ZStack {
-                Rectangle().fill(color.opacity(0.2))
-                VStack(spacing: 2) {
-                    Image(systemName: edge.symbolName)
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(edge.label)
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundStyle(color)
+                Rectangle()
+                    .fill(color.opacity(0.14))
+                    .frame(width: half.width, height: half.height)
+                    .position(center)
+                Capsule()
+                    .fill(color.opacity(0.9))
+                    .frame(width: horizontal ? 2.5 : max(size.width - 16, 0), height: horizontal ? max(size.height - 10, 0) : 2.5)
+                    .position(x: size.width / 2, y: size.height / 2)
             }
-            .frame(width: width, height: height)
-            .position(x: x, y: y)
+            .animation(OrbitMotion.quick, value: edge)
         }
         // Clipped to the pill's own rounded shape and inset the way the pill is, so the tint neither spills past the border nor lets the border touch the row's edge.
         .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarRowCornerRadius))

@@ -679,11 +679,16 @@ extension AppEnvironment: WebContentsDelegate {
 
     func webContents(_ contents: WebContents, didChangeFullscreen isFullscreen: Bool) {}
 
-    // The picture-in-picture window's "back to tab" control, not its X.
     // activateTab already switches Spaces if the tab lives outside the currently active one.
     func webContentsDidRequestActivation(_ contents: WebContents) {
         guard let tabID = tabID(for: contents) else { return }
         activateTab(tabID)
+    }
+
+    func webContentsDidRequestReturnFromPictureInPicture(_ contents: WebContents) {
+        guard let tabID = tabID(for: contents) else { return }
+        activateTab(tabID)
+        extensionPoints.returnFromPictureInPicture?(tabID)
     }
 
     // MARK: Zoom

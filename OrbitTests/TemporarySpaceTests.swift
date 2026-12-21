@@ -139,6 +139,26 @@ final class TemporarySpaceTests: XCTestCase {
         XCTAssertNotNil(store.tab(other))
     }
 
+    func testAWeekOfRetentionCountsFromTheLastVisitNotFromCreation() throws {
+        let store = makeStore()
+        let temporaryID = store.ensureTemporarySpace()
+        let week: TimeInterval = 7 * 24 * 60 * 60
+        let reused = store.openTab(url: url("reused"), in: temporaryID)
+        let forgotten = store.openTab(url: url("forgotten"), in: temporaryID)
+        let fresh = store.openTab(url: url("fresh"), in: temporaryID)
+        store.state.tabs[reused]?.lastAccessedAt = Date(timeIntervalSinceNow: -week * 3)
+        store.state.tabs[forgotten]?.lastAccessedAt = Date(timeIntervalSinceNow: -week * 3)
+        store.selectTab(reused)
+        store.selectTab(fresh)
+
+        let swept = store.state.strippingTemporaryTabs(keepingAccessedSince: Date(timeIntervalSinceNow: -week))
+
+        XCTAssertNotNil(swept.tabs[reused], "a tab opened again today was closed for being old")
+        XCTAssertNotNil(swept.tabs[fresh])
+        XCTAssertNil(swept.tabs[forgotten], "a tab nobody opened for three weeks was kept")
+        XCTAssertFalse(swept.spaces.first { $0.id == temporaryID }?.today.contains(forgotten) ?? true)
+    }
+
     func testAnOldStateFileWithoutTheFieldStillLoadsAsOrdinarySpaces() throws {
         let store = makeStore()
         try store.saveNow()

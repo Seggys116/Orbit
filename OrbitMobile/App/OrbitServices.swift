@@ -83,6 +83,7 @@ final class OrbitServices {
         }
         if launch.isDemo {
             if let pageFit = launch.pageFit { PageFitSettings.shared.isEnabled = pageFit }
+            if let intelligence = launch.pageFitIntelligence { PageFitSettings.shared.usesAppleIntelligence = intelligence }
         } else {
             // on this device orbit opens into the temporary space unless the person turned that off.
             OrbitDefaults.standard.register(defaults: [TemporarySpaceSettings.opensAtLaunchKey: true])

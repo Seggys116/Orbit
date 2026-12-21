@@ -7,22 +7,61 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A newer push to main does not cancel the run before it: a cancelled run would leave a commit nothing verified, and the
+# docs-only check below compares each push with the one before.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  # The verification jobs live in a reusable workflow so release.yml gates on
-  # the identical checks: a tag push does not trigger this workflow.
+  # A change that touches only documentation does not need the macOS jobs. Anything unclear (a first push, a base
+  # the checkout does not have, a manual run) counts as code.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether code changed
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          code=true
+          if [ "$EVENT" != "workflow_dispatch" ] \
+            && [ -n "$BASE_SHA" ] \
+            && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Ev '(\.md$|^docs/|^LICENSE$|^\.github/assets/)' | grep -q .; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code changed: $code"
+
+  # The verification jobs live in a reusable workflow so a release can fall back to the identical checks.
   verify:
     name: Verify
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/build-test.yml
 
   release-build:
     name: Release build
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -31,6 +70,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Restore the Swift package checkouts
         id: swiftpm
@@ -67,3 +108,45 @@ jobs:
         run: |
           APP="$RUNNER_TEMP/Orbit.xcarchive/Products/Applications/Orbit.app"
           codesign --verify --deep --strict --verbose=2 "$APP"
+
+  # The iOS app has no other check before it is archived for TestFlight, so a break shows up here instead.
+  ios-build:
+    name: iOS build
+    needs: [changes]
+    # disabled for now. it ran when needs.changes.outputs.code == 'true'.
+    if: false
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      NSUnbufferedIO: "YES"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the Swift package checkouts
+        id: swiftpm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('Orbit.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Build for the simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Orbit.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Save the Swift package checkouts
+        if: always() && steps.swiftpm.outputs.cache-hit != 'true' && hashFiles('DerivedData/SourcePackages/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: ${{ steps.swiftpm.outputs.cache-primary-key }}

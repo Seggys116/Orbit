@@ -373,8 +373,11 @@ public protocol WebContentsDelegate: AnyObject {
     func webContents(_ contents: WebContents, didChangeMediaState state: MediaState)
     func webContents(_ contents: WebContents, didChangeFullscreen isFullscreen: Bool)
 
-    /// Fired by the picture-in-picture window's "back to tab" control, not its X, which closes without activating.
+    /// A request to show the tab, such as a clicked notification.
     func webContentsDidRequestActivation(_ contents: WebContents)
+
+    /// The picture-in-picture window's return or close control was pressed; the page's exit waits until the page is showing.
+    func webContentsDidRequestReturnFromPictureInPicture(_ contents: WebContents)
 
     func webContents(_ contents: WebContents, didChangeZoomFactor factor: Double)
 
@@ -503,6 +506,7 @@ public extension WebContentsDelegate {
     func webContents(_ contents: WebContents, didChangeMediaState state: MediaState) {}
     func webContents(_ contents: WebContents, didChangeFullscreen isFullscreen: Bool) {}
     func webContentsDidRequestActivation(_ contents: WebContents) {}
+    func webContentsDidRequestReturnFromPictureInPicture(_ contents: WebContents) {}
     func webContents(_ contents: WebContents, didChangeZoomFactor factor: Double) {}
     func webContents(_ contents: WebContents, didChangePreferredSize size: CGSize) {}
 

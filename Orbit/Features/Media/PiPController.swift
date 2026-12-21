@@ -258,6 +258,17 @@ final class PiPController {
         return true
     }
 
+    /// WebKit is already taking the window down and is waiting for the page to show, so a second exit sent from here would race it.
+    func windowReturnRequested(for tabID: TabID, env: AppEnvironment) {
+        if pipTabID == tabID { floatingLeftScreen = false }
+        if var pending = pendingRequest, pending.tabID == tabID {
+            pending.leftScreen = false
+            pendingRequest = pending
+        }
+        returnCandidate = nil
+        presentApp(env)
+    }
+
     func dismissPiP(for tabID: TabID, env: AppEnvironment) {
         if returnCandidate == tabID { returnCandidate = nil }
         if let contents = env.webContents[tabID], contents.mediaState.isPictureInPictureActive {

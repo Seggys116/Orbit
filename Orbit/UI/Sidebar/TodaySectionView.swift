@@ -77,7 +77,7 @@ struct TodaySectionView: View {
                 }
                 .transition(.opacity)
             }
-            .orbitAnimation(OrbitMotion.standard, value: listedTabs.map(\.id))
+            .orbitAnimation(OrbitMotion.reorder, value: listedTabs.map(\.id))
         }
         .orbitRightClickMenu {
             [.item(OrbitContextMenuItem(title: "Clear All Today Tabs", systemImage: "trash") {
@@ -148,9 +148,9 @@ struct TodaySectionView: View {
         return .createSplit(group.axis)
     }
 
-    // OrbitMotion.quick, not .interactive: interactiveSpring is tuned for tracking a pointer that is still moving, and a drop is a settle. It left rows lagging behind the release.
+    // OrbitMotion.reorder, not .interactive: interactiveSpring is tuned for tracking a pointer that is still moving, and a drop is a settle. It left rows lagging behind the release.
     private func handleInsertion(_ payload: SidebarDragPayload, _ insertion: DropInsertion) {
-        withOrbitAnimation(OrbitMotion.quick) {
+        withOrbitAnimation(OrbitMotion.reorder) {
             // A .favorite payload's nodeID is a Favorite.id, never a TabID; resolvedTab(forFavorite:in:) resolves it.
             let resolvedNodeID: TabID
             var needsUnpin = false

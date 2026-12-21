@@ -117,7 +117,7 @@ struct BoostSheetPresenter: ViewModifier {
             get: { center.request.flatMap { $0.windowID == browser.id ? $0 : nil } },
             set: { center.request = $0 }
         )) { request in
-            BoostSheet(request: request).environment(browser)
+            BoostSheet(request: request).environment(browser).hidesStatusBarOnDuo()
         }
     }
 }

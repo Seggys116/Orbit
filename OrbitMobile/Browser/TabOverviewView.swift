@@ -79,9 +79,10 @@ struct TabOverviewView: View {
                 .padding(.bottom, 10)
             }
         }
-        // where the screen has a cut-out column (the duo), the overview's controls run down it instead of floating.
+        // where the screen has a cut-out column (the duo), the overview's controls run down it instead of floating, unless the host
+        // draws the controls itself.
         .overlay(alignment: column.isLeading ? .leading : .trailing) {
-            if column != .none {
+            if showsControls, column != .none {
                 // the overlay is laid out inside the safe area, so the rail steps out by its own width into the column.
                 OverviewRail(spaces: spaces, shown: shown, chrome: chrome, width: column.width, calloutEdge: column.isLeading ? .trailing : .leading) { id in
                     withAnimation(MobileMotion.dramatic) { scrolledID = id }
@@ -320,6 +321,8 @@ struct ContentAreaOverview: View {
     @Environment(\.colorScheme) private var colorScheme
     var space: Space
     var width: CGFloat
+    // false where a side rail already carries new tab and done.
+    var showsControls = true
 
     static let cardWidth: CGFloat = 220
 
@@ -331,23 +334,28 @@ struct ContentAreaOverview: View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
                         SpaceHeader(space: space, chrome: chrome, size: .large)
                         Spacer(minLength: 8)
-                        Button {
-                            browser.dismissTabOverview()
-                            browser.beginNewTab(in: space.id)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 40, height: 40)
-                        }
-                        .buttonStyle(.glass)
-                        .accessibilityLabel("New Tab")
-                        Button("Done") { browser.dismissTabOverview() }
-                            .font(.subheadline.weight(.semibold))
+                        if showsControls {
+                            Button {
+                                browser.dismissTabOverview()
+                                browser.beginNewTab(in: space.id)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .frame(width: 40, height: 40)
+                            }
                             .buttonStyle(.glass)
-                            .frame(height: 40)
+                            .accessibilityLabel("New Tab")
+                            Button { browser.dismissTabOverview() } label: {
+                                Text("Done")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .frame(height: 40)
+                            }
+                            .buttonStyle(.glass)
+                        }
                     }
                     FirstSyncCard(chrome: chrome)
                     if space.isTemporary, today.isEmpty {
@@ -399,7 +407,7 @@ private struct TabCard: View {
                     .clipShape(.rect(cornerRadius: PageZoomEffect.cardRadius, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: PageZoomEffect.cardRadius, style: .continuous)
-                            .strokeBorder(isActive ? chrome.foreground.opacity(0.85) : chrome.hairline, lineWidth: isActive ? 2.5 : 1)
+                            .strokeBorder(chrome.hairline, lineWidth: 1)
                     }
                     .shadow(color: .black.opacity(chrome.isDark ? 0.3 : 0.12), radius: 8, y: 3)
                     .task(id: tab.id) { await TabSnapshots.shared.capture(browser.pages.existing(tab.id)) }

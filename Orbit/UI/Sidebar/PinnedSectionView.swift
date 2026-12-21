@@ -44,14 +44,15 @@ struct PinnedSectionView: View {
                 }
             }
         }
+        .orbitAnimation(OrbitMotion.reorder, value: nodes.flatMap { [$0.id] + $0.allTabIDs })
         .orbitRightClickMenu {
             PinnedSectionMenu.newFolderEntries(env: env, spaceID: spaceID)
         }
     }
 
-    // OrbitMotion.quick, not .interactive: interactiveSpring is tuned for tracking a pointer that is still moving, and a drop is a settle. It left rows lagging behind the release.
+    // OrbitMotion.reorder, not .interactive: interactiveSpring is tuned for tracking a pointer that is still moving, and a drop is a settle. It left rows lagging behind the release.
     private func handleInsertion(_ payload: SidebarDragPayload, _ insertion: DropInsertion) {
-        withOrbitAnimation(OrbitMotion.quick) {
+        withOrbitAnimation(OrbitMotion.reorder) {
             // A .favorite payload's nodeID is a Favorite.id, never a TabID; resolvedTab(forFavorite:in:) resolves it.
             let resolvedNodeID: UUID
             var needsPin = false

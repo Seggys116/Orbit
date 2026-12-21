@@ -207,6 +207,7 @@ struct SingleTabContentView: View {
                 SplitDropHighlight(edge: zone.edge)
             }
         }
+        .animation(reduceMotion ? OrbitMotion.fade : OrbitMotion.standard, value: env.activeSplitDropZone.flatMap { $0.targetTabID == tab.id ? $0.edge : nil })
         .overlay {
             if let preview = PeekState.shared.activePreview, preview.sourceTabID == tab.id {
                 peekOverlay(preview)
@@ -449,31 +450,37 @@ struct SplitDropZoneOverlay: View {
 
 struct SplitDropHighlight: View {
     var edge: SplitEdge
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // the half the dragged page would take, drawn as a pane lifted off the page with the page still showing through it.
+    static func paneFrame(for edge: SplitEdge, in size: CGSize) -> CGRect {
+        let inset: CGFloat = 6
+        let width = (edge == .left || edge == .right) ? size.width / 2 : size.width
+        let height = (edge == .top || edge == .bottom) ? size.height / 2 : size.height
+        let originX = edge == .right ? size.width - width : 0
+        let originY = edge == .bottom ? size.height - height : 0
+        return CGRect(x: originX, y: originY, width: width, height: height).insetBy(dx: inset, dy: inset)
+    }
 
     var body: some View {
         GeometryReader { proxy in
-            let size = proxy.size
-            let horizontal = edge == .left || edge == .right
-            let width = horizontal ? size.width * 0.5 : size.width
-            let height = horizontal ? size.height : size.height * 0.5
-            let x: CGFloat = edge == .right ? size.width - width / 2 : (horizontal ? width / 2 : size.width / 2)
-            let y: CGFloat = edge == .bottom ? size.height - height / 2 : (horizontal ? size.height / 2 : height / 2)
+            let frame = Self.paneFrame(for: edge, in: proxy.size)
+            let shape = RoundedRectangle(cornerRadius: max(OrbitMetrics.cardCornerRadius - 4, 6), style: .continuous)
             ZStack {
-                RoundedRectangle(cornerRadius: OrbitMetrics.cardCornerRadius, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.28))
-                RoundedRectangle(cornerRadius: OrbitMetrics.cardCornerRadius, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 2)
-                VStack(spacing: 6) {
-                    Image(systemName: edge.symbolName)
-                        .font(.system(size: 22, weight: .semibold))
-                    Text(edge.label)
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .foregroundStyle(Color.accentColor)
+                shape.fill(Color.accentColor.opacity(0.12))
+                shape.strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                Label(edge.label, systemImage: edge.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
             }
-            .padding(8)
-            .frame(width: width, height: height)
-            .position(x: x, y: y)
+            .frame(width: frame.width, height: frame.height)
+            .position(x: frame.midX, y: frame.midY)
+            .animation(reduceMotion ? nil : OrbitMotion.standard, value: edge)
         }
         .allowsHitTesting(false)
         .transition(.opacity)

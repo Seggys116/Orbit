@@ -10,21 +10,53 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # A tag push does not trigger ci.yml, so the same verification runs here.
-  # Nothing is signed, notarised or published until it passes.
+  # A tag push does not trigger ci.yml. The release flow tags a commit CI has already passed, so that run is the
+  # verification; only a commit with no green CI run of its own is verified again below.
+  gate:
+    name: CI result for this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      green: ${{ steps.ci.outputs.green }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look up the CI run
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if Scripts/require-green-ci "$GITHUB_SHA"; then
+            echo "green=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "green=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No green CI run covers this commit, so the verification runs again before anything is signed."
+          fi
+
+  # Nothing is signed, notarised or published until verification has passed.
   verify:
     name: Verify
+    needs: [gate]
+    if: needs.gate.outputs.green != 'true'
     uses: ./.github/workflows/build-test.yml
     permissions:
       contents: read
 
   release:
     name: Build, notarise and publish
-    needs: [verify]
+    needs: [gate, verify]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: xcode-27
+    permissions:
+      contents: write
     timeout-minutes: 120
     environment: release
     env:
@@ -35,11 +67,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Require the tag to be on main
         run: |
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
             echo "::error::$GITHUB_REF_NAME points at a commit that is not on main."
             exit 1
           fi
@@ -197,7 +229,7 @@ jobs:
 
       - name: Upload the release launch-smoke evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v6.0.0
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-launch-smoke
           path: ${{ runner.temp }}/smoke-release

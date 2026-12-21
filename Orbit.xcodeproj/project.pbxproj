@@ -351,6 +351,7 @@
 		25EC8181E26FBE69F2EECBD0 /* ModalHangGuardInstallationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0477478E31C28868BA66539E /* ModalHangGuardInstallationTests.swift */; };
 		25EF2ACA922EE7E424D6ACE9 /* EaselExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B488B588939185165D9839FE /* EaselExporter.swift */; };
 		26034C5EA3363C712BB86413 /* BrowserStore+SiteProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4774A3B16B1AA09C6326E46 /* BrowserStore+SiteProfiles.swift */; };
+		2638243ACDAA412BA69B5659 /* DeviceStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B24EF9452B9C58F9F1BDB1C9 /* DeviceStatus.swift */; };
 		267DDC2A13CC459E9DF81531 /* DownloadsFlyoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C12CF779C7F1D4D1F5EE6CA /* DownloadsFlyoutTests.swift */; };
 		26A1D937A254651673EFD7B4 /* FuzzyMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 970339BF17FCC61C9DD7AD62 /* FuzzyMatcher.swift */; };
 		27028F19D3DB6DB06840910A /* AppEnvironment+WebStoreManagementEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9236076F4B05BE2411040859 /* AppEnvironment+WebStoreManagementEvents.swift */; };
@@ -1409,6 +1410,7 @@
 		A2631B3D04922AF6217724CA /* ExtensionPermissionsConsentRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5083D70C47BC1EEB7B9808A8 /* ExtensionPermissionsConsentRequest.swift */; };
 		A2B43A571D073B6095F718E7 /* SpaceVisualPrefsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858CFC04B1EF199347466704 /* SpaceVisualPrefsStore.swift */; };
 		A2E120325D06491AA2935FFA /* ReaderTemplateBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E652C2ACCC866AF3C8B1CB /* ReaderTemplateBuilder.swift */; };
+		A2FB0342A66D83AB8F29B1C5 /* AddressSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5E421B708F47240C0D004AC /* AddressSelectionTests.swift */; };
 		A341411CDE443F6A7D3C2464 /* OnboardingPlanetMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFBB7BA0BC63BCB9862FCD42 /* OnboardingPlanetMathTests.swift */; };
 		A344FCEF7C23641CAE49FEEB /* ExtensionPermissionWarnings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D90AED1A05F58DB0FE40318 /* ExtensionPermissionWarnings.swift */; };
 		A37BFA51E60F8D83A51FB02E /* PinnedNodeTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42349FF71B6BBF4666FCCA18 /* PinnedNodeTree.swift */; };
@@ -1855,6 +1857,7 @@
 		D99B4F0C9340C95704876C30 /* OrbitAppDelegateTerminationDecisionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624A4AFDDF968DA1452CA83E /* OrbitAppDelegateTerminationDecisionTests.swift */; };
 		D99FAFE7E16BC5120022CFE5 /* OrbitHoverPopoverDismissalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C892BF975E2957E762B09E3 /* OrbitHoverPopoverDismissalTests.swift */; };
 		D9AFCE6463A3EBC6095EEE7E /* PlatformCodecLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A881DDDE1DA385940ED3021 /* PlatformCodecLiveTests.swift */; };
+		D9CBB3E5154E42C1B158D5C0 /* DemoCutoutOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C8CC43A372802ADBC42025 /* DemoCutoutOverlay.swift */; };
 		D9DDEEB5874738761A5CCCD3 /* ImportProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C9602221BA103CBAFF8A541 /* ImportProgress.swift */; };
 		D9F58EE289EE0713F647FDA2 /* ArcImportCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17933C68755A78A80E896553 /* ArcImportCoordinatorTests.swift */; };
 		D9FA251289F37711EF31738A /* VerticalBarEdge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B97AB9F3E14422372CCCEDB /* VerticalBarEdge.swift */; };
@@ -2035,6 +2038,7 @@
 		EB9DCAB1FC3BD6E69300EA52 /* SettingsSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A7CC4A511CC14B36F42088B /* SettingsSidebarView.swift */; };
 		EBA5EDE2B096C5421029733F /* GitHubLiveFolderSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 277A2A03BD3A9C078E700F28 /* GitHubLiveFolderSourceTests.swift */; };
 		EBC2BC93C62764CFD91A35A0 /* SpaceSwipeGestureCatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15FB402D21F1A4A949FC81AA /* SpaceSwipeGestureCatcher.swift */; };
+		EBD8224474E39730C2D45AB9 /* BarCollapseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 813672B81349D591C330B115 /* BarCollapseTests.swift */; };
 		EBED6FD1EDD67A763E80B3FA /* ArcFaviconReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E977250E8A172A35F2EABA3D /* ArcFaviconReaderTests.swift */; };
 		EC3125BE51523F88555F1727 /* EngineTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEA71299362552006972B565 /* EngineTypes.swift */; };
 		EC4F278D26B00FF9438AA3C8 /* AssistSettingsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7084B230E2287EB9E78112EC /* AssistSettingsPane.swift */; };
@@ -2947,6 +2951,7 @@
 		80BB4ED4CF53B6D48882D076 /* OrbitTooltipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitTooltipTests.swift; sourceTree = "<group>"; };
 		80C5DEE8E07248353CFA0DCB /* MobilePasswords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobilePasswords.swift; sourceTree = "<group>"; };
 		80E43CD42EE1B11813BAFA3C /* ChromeAPIWrapperModules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeAPIWrapperModules.swift; sourceTree = "<group>"; };
+		813672B81349D591C330B115 /* BarCollapseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BarCollapseTests.swift; sourceTree = "<group>"; };
 		814B010D43866CB3678C9D1E /* AdBlockerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdBlockerTests.swift; sourceTree = "<group>"; };
 		81A403F442C0AFA58D29DD0E /* BrowserEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserEngine.swift; sourceTree = "<group>"; };
 		81C85C4C0FF8F09F7A07C949 /* LibraryEaselsNotesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryEaselsNotesView.swift; sourceTree = "<group>"; };
@@ -3226,6 +3231,7 @@
 		B1CAB0AC7628CF41FF7251BD /* AppEnvironment+ExternalLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppEnvironment+ExternalLinks.swift"; sourceTree = "<group>"; };
 		B1D79EB122B825A38AA18118 /* SpaceIconChooserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceIconChooserView.swift; sourceTree = "<group>"; };
 		B24D8304352413589EFD5B4C /* SidebarChromeDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarChromeDrag.swift; sourceTree = "<group>"; };
+		B24EF9452B9C58F9F1BDB1C9 /* DeviceStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceStatus.swift; sourceTree = "<group>"; };
 		B2918B6177B102856CC82D6E /* ReaderIngredientParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderIngredientParserTests.swift; sourceTree = "<group>"; };
 		B2BB5EE136EF12555969B699 /* WebKitEngine+CacheReload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WebKitEngine+CacheReload.swift"; sourceTree = "<group>"; };
 		B3128A953250CC240076FB1B /* WebKitExtensionWebNavigationPermissionLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitExtensionWebNavigationPermissionLiveTests.swift; sourceTree = "<group>"; };
@@ -3347,6 +3353,7 @@
 		C4B2970523FAE8AACFFF6301 /* DownloadThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadThumbnail.swift; sourceTree = "<group>"; };
 		C5273EFC3FB7468243EEA2DA /* OrbitContextMenuVisualTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitContextMenuVisualTests.swift; sourceTree = "<group>"; };
 		C534561CA05252FF408CBD7B /* ArcSettingsReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArcSettingsReader.swift; sourceTree = "<group>"; };
+		C5E421B708F47240C0D004AC /* AddressSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddressSelectionTests.swift; sourceTree = "<group>"; };
 		C628C21C044AF47202ED234A /* WebPlatformSiteTypesLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPlatformSiteTypesLiveTests.swift; sourceTree = "<group>"; };
 		C6372AD10BE3C5A1B8439F3A /* DevToolsDockingLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevToolsDockingLiveTests.swift; sourceTree = "<group>"; };
 		C63CA4B986DE2F48747C9587 /* ContentBlockingBindingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentBlockingBindingTests.swift; sourceTree = "<group>"; };
@@ -3573,6 +3580,7 @@
 		F00BED6130189DA653AA4DBD /* DownloadsFolderIndexTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsFolderIndexTests.swift; sourceTree = "<group>"; };
 		F05BE4D2DD10154111E1BE6C /* SystemPasswords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemPasswords.swift; sourceTree = "<group>"; };
 		F08E7CA775A0EB193B78C452 /* OrbitInspectApplicationLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitInspectApplicationLogic.swift; sourceTree = "<group>"; };
+		F0C8CC43A372802ADBC42025 /* DemoCutoutOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoCutoutOverlay.swift; sourceTree = "<group>"; };
 		F0EEB8678B2913698B5100B9 /* PageIntelligence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageIntelligence.swift; sourceTree = "<group>"; };
 		F0FA6AC626CB8780F9F79C25 /* TabHoverPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabHoverPreviewView.swift; sourceTree = "<group>"; };
 		F139C41B78C92FA67222FBA2 /* TornOffWindowSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TornOffWindowSessionTests.swift; sourceTree = "<group>"; };
@@ -4861,6 +4869,8 @@
 			isa = PBXGroup;
 			children = (
 				814B010D43866CB3678C9D1E /* AdBlockerTests.swift */,
+				C5E421B708F47240C0D004AC /* AddressSelectionTests.swift */,
+				813672B81349D591C330B115 /* BarCollapseTests.swift */,
 				04BA4C539ED676E35D1CCB5F /* CertificateWarningTests.swift */,
 				B560BFB7AA136DE91D74B342 /* DuoTabletopListTests.swift */,
 				04B2AA79A777515CA3A85659 /* EdgeSwipeTests.swift */,
@@ -5699,6 +5709,7 @@
 		E49B586053D75DCE6CC457C4 /* Platform */ = {
 			isa = PBXGroup;
 			children = (
+				B24EF9452B9C58F9F1BDB1C9 /* DeviceStatus.swift */,
 				B31A6FC3A9A3EFBBA0750ACA /* DuoPosture.swift */,
 				5882A6CF24E99B554C798A2E /* EmbeddedEntitlements.swift */,
 				7D69399B78C3DB66E11AD124 /* MobileToastCenter.swift */,
@@ -5844,6 +5855,7 @@
 			children = (
 				2FB223441B6313A913C78684 /* AddressBar.swift */,
 				C8FB868DEFEC0E5C4AF74E03 /* CommandBar.swift */,
+				F0C8CC43A372802ADBC42025 /* DemoCutoutOverlay.swift */,
 				678CE46939F9A24DA84206FA /* DuoLayouts.swift */,
 				7046477FA685EB9682483247 /* IslandRail.swift */,
 				02B94003E26BBC63E0D54074 /* PageFitBadge.swift */,
@@ -6164,6 +6176,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				8E339DB8E5A3DDF7596E887D /* AdBlockerTests.swift in Sources */,
+				A2FB0342A66D83AB8F29B1C5 /* AddressSelectionTests.swift in Sources */,
+				EBD8224474E39730C2D45AB9 /* BarCollapseTests.swift in Sources */,
 				F6D612C654AB1CF518EE44D5 /* CertificateWarningTests.swift in Sources */,
 				1567B92EA3EBE4B71DB0B434 /* DuoTabletopListTests.swift in Sources */,
 				B421BF4E2429D24CE19D4F10 /* EdgeSwipeTests.swift in Sources */,
@@ -6196,6 +6210,7 @@
 				0B06CFFFA3831EB2D702305D /* MobileBoostRuntime.swift in Sources */,
 				9B1532D4800CE74082DE0032 /* AddressBar.swift in Sources */,
 				E62130AFB97A2C12A655D224 /* CommandBar.swift in Sources */,
+				D9CBB3E5154E42C1B158D5C0 /* DemoCutoutOverlay.swift in Sources */,
 				71C9E45E543CFCECBD46D619 /* DuoLayouts.swift in Sources */,
 				356C2D1C071D416B70BB1BAF /* IslandRail.swift in Sources */,
 				2502471FB78DA78ACF5EE263 /* PageFitBadge.swift in Sources */,
@@ -6215,6 +6230,7 @@
 				AFCA283F52D9D6929A62AEA0 /* NotePageView.swift in Sources */,
 				1A043B48F506103BCA75BB99 /* OrbitInternalPage.swift in Sources */,
 				7651CFA7A798C754E88B9A10 /* OrbitMobileApp.swift in Sources */,
+				2638243ACDAA412BA69B5659 /* DeviceStatus.swift in Sources */,
 				DFFA36E24BC6CFD0B7BCCE2C /* DuoPosture.swift in Sources */,
 				F2652710F289D143C4A227E7 /* EmbeddedEntitlements.swift in Sources */,
 				1A9B821547A1121E5B87C8AB /* MobileToastCenter.swift in Sources */,
@@ -8418,14 +8434,17 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = OrbitMobile/OrbitMobile.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = H2X57PJPJ6;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = OrbitMobile/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Orbit;
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -8437,6 +8456,7 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.zak-noble-clarke.Orbit";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -8925,15 +8945,18 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = OrbitMobile/OrbitMobile.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = H2X57PJPJ6;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_TESTABILITY = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = OrbitMobile/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Orbit;
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -8945,6 +8968,7 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.zak-noble-clarke.Orbit";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;

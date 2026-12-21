@@ -5,6 +5,7 @@
 
 import AppKit
 import Foundation
+import WebKit
 import XCTest
 @testable import Orbit
 
@@ -467,6 +468,29 @@ final class WebKitPictureInPictureLiveTests: LiveEnvironmentTestCase {
             outcome.strayPanels, 0,
             "entering Picture-in-Picture opened a floating NSPanel owned by Orbit beside WebKit's own window"
         )
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testWebKitAskingForTheFloatingPageBackReachesTheDelegate
+
+    /// WebKit postpones a floating page's exit until the embedder shows the page, and asks for that through this private delegate method.
+    func testWebKitAskingForTheFloatingPageBackReachesTheDelegate() throws {
+        let outcome = try WebKitLiveEngineHost.runLive(timeout: 90) { () -> (responds: Bool, asked: Int) in
+            final class Recorder: WebContentsDelegate {
+                var asked = 0
+                func webContentsDidRequestReturnFromPictureInPicture(_ contents: WebContents) { asked += 1 }
+            }
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+            let recorder = Recorder()
+            contents.delegate = recorder
+            let selector = NSSelectorFromString("_webViewFullscreenMayReturnToInline:")
+            let target = try XCTUnwrap(contents.webView.uiDelegate as? NSObject)
+            let responds = target.responds(to: selector)
+            _ = target.perform(selector, with: contents.webView)
+            return (responds, recorder.asked)
+        }
+        XCTAssertTrue(outcome.responds, "WebKit's UI delegate has no answer for the picture-in-picture window's return request.")
+        XCTAssertEqual(outcome.asked, 1, "The return request never reached the web contents' delegate.")
     }
 
     // MARK: - Teardown

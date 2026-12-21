@@ -1,9 +1,8 @@
 name: Build and test
 run-name: ${{ inputs.run_marker || 'Build and test' }}
 
-# The verification half of CI, factored out so that ci.yml and release.yml run
-# the identical checks. A tag push does not trigger ci.yml, and `needs:` does
-# not reach across workflows, so without this the release path would drift.
+# The verification half of CI. ci.yml calls it, and release.yml falls back to it only when the commit has no passing
+# CI run of its own. The jobs share nothing but the sources, so they run in parallel.
 on:
   workflow_call:
   # Dispatched, not called, for a branch whose content is not trusted yet: the
@@ -25,6 +24,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Byte-compile the Python scripts
         run: |
@@ -34,16 +35,13 @@ jobs:
             Scripts/app_launch_smoke.py \
             Scripts/extension_schemas.py
 
-      # The guard that decides whether the test job really ran anything is
-      # itself derived from the sources, so a parse it cannot handle has to
-      # fail here, cheaply, rather than as a mismatch after a full build.
+      # The guard that decides whether a test job really ran anything is itself derived from the sources, so a parse
+      # it cannot handle has to fail here, cheaply, rather than as a mismatch after a full build.
       - name: The test inventory can be read from the sources
         run: Scripts/test-verdict declared --target OrbitTests --target OrbitAppTests
 
-      # Same rule for the launch smoke: the stages and checks every launch has
-      # to reach are read out of Orbit/Core/AppSmokeProbe.swift, so a renamed
-      # enum has to fail here rather than as an unparseable inventory after a
-      # full build on a macOS runner.
+      # Same rule for the launch smoke: the stages and checks every launch has to reach are read out of
+      # Orbit/Core/AppSmokeProbe.swift.
       - name: The launch-smoke inventory can be read from the sources
         run: Scripts/app-launch-smoke declared
 
@@ -61,28 +59,46 @@ jobs:
             Scripts/sign-app.sh \
             Scripts/package-dmg.sh \
             Scripts/notarize.sh \
-            Scripts/security-guards
+            Scripts/security-guards \
+            Scripts/require-green-ci
 
-  test:
-    name: Build and test
+      # The workflows hold the signing keys, so a mistake in one (an injectable expression, a wrong context) is worth
+      # catching before it runs. The release is pinned by checksum, like the Sparkle download in release.yml.
+      - name: Lint the workflows
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tar.gz" | sha256sum --check --status \
+            || { echo "::error::actionlint checksum mismatch"; exit 1; }
+          tar -xzf actionlint.tar.gz actionlint
+          "$RUNNER_TEMP/actionlint" -color "$GITHUB_WORKSPACE"/.github/workflows/*.yml
+
+  # OrbitTestsOnly builds the test target alone, with no app, so it starts at once and finishes first.
+  unit-tests:
+    name: Unit tests
     runs-on: xcode-27
-    timeout-minutes: 150
+    timeout-minutes: 60
     env:
       NSUnbufferedIO: "YES"
       # the macos 27 sdk: reader's on-device image description needs foundationmodels' vision api.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Show toolchain
         run: |
           sw_vers
           xcodebuild -version
 
-      # Orbit.xcodeproj lists every file explicitly rather than using Xcode's
-      # synchronized folders, whose build-time file-type inference mistyped
-      # .swift files as plain text and silently dropped them from compilation.
-      # This catches a source file added without re-running the synchroniser.
+      # Orbit.xcodeproj lists every file explicitly rather than using Xcode's synchronized folders, whose build-time
+      # file-type inference mistyped .swift files as plain text and silently dropped them from compilation. This
+      # catches a source file added without re-running the synchroniser. It needs plutil, so it runs on the Mac jobs.
       - name: Project file lists match the working tree
         run: Scripts/xcodeproj-sync --check
 
@@ -93,17 +109,13 @@ jobs:
           path: DerivedData/SourcePackages
           key: swiftpm-${{ runner.os }}-${{ hashFiles('Orbit.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
-      # This job runs every hosted test, the live WebKit suites included, in one shared test process; only tests declared
-      # CANNOT-RUN are excluded. .github/workflows/live-engine.yml re-runs the live suites nightly through
-      # Scripts/live-engine-tests.
       - name: Test
         run: |
           set -o pipefail
-          # Generated from the '// ORBIT-HOSTED-RUNNER: CANNOT-RUN' declarations in the
-          # sources, so the excluded set lives next to the tests rather than in this file.
-          # while-read, not mapfile: the runner's /bin/bash is 3.2 and has no mapfile.
-          # Written to a file first: reading a process substitution drops its exit code, so a stale marker silently emptied the skip list.
-          Scripts/test-verdict excluded --target OrbitTests --target OrbitAppTests > skip-args.txt
+          # Generated from the '// ORBIT-HOSTED-RUNNER: CANNOT-RUN' declarations in the sources, so the excluded set
+          # lives next to the tests rather than in this file. Written to a file first: reading a process substitution
+          # drops its exit code. while-read, not mapfile: the runner's /bin/bash is 3.2.
+          Scripts/test-verdict excluded --target OrbitTests > skip-args.txt
           SKIP_ARGS=()
           while IFS= read -r arg; do SKIP_ARGS+=("$arg"); done < skip-args.txt
           printf 'skipping %d test(s) declared unrunnable on a hosted runner\n' "${#SKIP_ARGS[@]}"
@@ -111,7 +123,7 @@ jobs:
           xcodebuild test \
             "${SKIP_ARGS[@]}" \
             -project Orbit.xcodeproj \
-            -scheme Orbit \
+            -scheme OrbitTestsOnly \
             -configuration Debug \
             -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath DerivedData \
@@ -135,10 +147,9 @@ jobs:
           path: DerivedData/SourcePackages
           key: ${{ steps.swiftpm.outputs.cache-primary-key }}
 
-      # xcodebuild exits 0 for a run that built and executed nothing, so the
-      # step above cannot tell a green suite from an absent one. This compares
-      # the executed tests against the tests declared in the sources, and runs
-      # even when xcodebuild failed so that the reason is named.
+      # xcodebuild exits 0 for a run that built and executed nothing, so the step above cannot tell a green suite
+      # from an absent one. This compares the executed tests against the tests declared in the sources, and runs even
+      # when xcodebuild failed so that the reason is named.
       - name: Verify the test run
         if: always()
         run: |
@@ -146,6 +157,91 @@ jobs:
             --result-bundle TestResults.xcresult \
             --log TestResults.log \
             --target OrbitTests \
+            --allow-hosted-runner-exclusions \
+            --max-retries-allowed 0
+
+      - name: Upload the result bundle
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: UnitTestResults
+          path: |
+            TestResults.xcresult
+            TestResults.log
+          retention-days: 14
+
+  # The app-hosted tests share one test process (see the scheme: not parallelizable), so they stay one job. The
+  # launch smoke follows in the same job and reuses the build it just made.
+  app-tests:
+    name: App tests and launch smoke
+    runs-on: xcode-27
+    timeout-minutes: 150
+    env:
+      NSUnbufferedIO: "YES"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Project file lists match the working tree
+        run: Scripts/xcodeproj-sync --check
+
+      - name: Restore the Swift package checkouts
+        id: swiftpm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('Orbit.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      # Every hosted test, the live WebKit suites included, in one shared test process; only tests declared
+      # CANNOT-RUN are excluded. .github/workflows/live-engine.yml re-runs the live suites nightly through
+      # Scripts/live-engine-tests.
+      - name: Test
+        run: |
+          set -o pipefail
+          Scripts/test-verdict excluded --target OrbitAppTests > skip-args.txt
+          SKIP_ARGS=()
+          while IFS= read -r arg; do SKIP_ARGS+=("$arg"); done < skip-args.txt
+          printf 'skipping %d test(s) declared unrunnable on a hosted runner\n' "${#SKIP_ARGS[@]}"
+
+          xcodebuild test \
+            "${SKIP_ARGS[@]}" \
+            -project Orbit.xcodeproj \
+            -scheme OrbitAppTestsOnly \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath DerivedData \
+            -resultBundlePath TestResults.xcresult \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 300 \
+            -maximum-test-execution-time-allowance 600 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY=- \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            2>&1 | tee TestResults.log
+
+      - name: Save the Swift package checkouts
+        if: always() && steps.swiftpm.outputs.cache-hit != 'true' && hashFiles('DerivedData/SourcePackages/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: ${{ steps.swiftpm.outputs.cache-primary-key }}
+
+      - name: Verify the test run
+        if: always()
+        run: |
+          Scripts/test-verdict \
+            --result-bundle TestResults.xcresult \
+            --log TestResults.log \
             --target OrbitAppTests \
             --allow-hosted-runner-exclusions \
             --max-retries-allowed 0
@@ -154,20 +250,18 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: TestResults
+          name: AppTestResults
           path: |
             TestResults.xcresult
             TestResults.log
           retention-days: 14
 
-      # Everything above runs inside an XCTest host: a different principal
-      # class, a different applicationDidFinishLaunching order and no
-      # window-server session of its own. Nothing above has ever launched the
-      # app bundle a user launches, which is why a crash on the AppKit
-      # window-creation path shipped with 1722 unit tests and 155 live tests
-      # green. This launches both bundles through LaunchServices, three times
-      # each because that crash is intermittent, and fails unless every launch
-      # reached a painted page, left the real profile alone and quit cleanly.
+      # Everything above runs inside an XCTest host: a different principal class, a different
+      # applicationDidFinishLaunching order and no window-server session of its own. Nothing above has ever launched
+      # the app bundle a user launches, which is why a crash on the AppKit window-creation path shipped with 1722 unit
+      # tests and 155 live tests green. This launches both bundles through LaunchServices, three times each because
+      # that crash is intermittent, and fails unless every launch reached a painted page, left the real profile alone
+      # and quit cleanly.
       - name: Real app launch smoke
         run: |
           Scripts/app-launch-smoke \

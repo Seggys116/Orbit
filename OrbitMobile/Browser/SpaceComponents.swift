@@ -84,29 +84,98 @@ struct FavoritesGrid: View {
 
     static let compactTileHeight: CGFloat = 40
 
+    @Environment(\.cutoutClearance) private var cutouts
+    @State private var frame: CGRect = .zero
+
     var body: some View {
-        let grid = isCompact
-            ? [GridItem(.adaptive(minimum: 40, maximum: 52), spacing: 8)]
-            : Array(repeating: GridItem(.flexible(), spacing: 10), count: columns)
-        LazyVGrid(columns: grid, spacing: isCompact ? 8 : 10) {
-            ForEach(space.favorites) { favorite in
-                let isActive = favorite.liveTabID != nil && favorite.liveTabID == browser.activeTabID(in: space.id)
-                Button {
-                    browser.activateFavorite(favorite, in: space.id)
-                } label: {
-                    FavoriteTile(favorite: favorite, chrome: chrome, isActive: isActive, isCompact: isCompact)
+        if isCompact {
+            // the tiles flow row by row: a row beside a camera starts after it and holds fewer, the rows below use the
+            // full width.
+            CutoutFlowLayout(
+                tileHeight: Self.compactTileHeight, minimumTile: 40, maximumTile: 52, spacing: 8,
+                inset: { band in
+                    CutoutClearance.leadingInset(for: (frame.minY + band.lowerBound)...(frame.minY + band.upperBound), from: frame.minX, cutouts: cutouts)
                 }
-                .buttonStyle(PressableStyle())
-                .accessibilityLabel(favorite.title)
-                .contextMenu {
-                    Button("Open", systemImage: "arrow.up.right.square") { browser.activateFavorite(favorite, in: space.id) }
-                    ShareLink(item: favorite.url) { Label("Share", systemImage: "square.and.arrow.up") }
-                    Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = favorite.url }
-                    Divider()
-                    Button("Remove from Favorites", systemImage: "star.slash", role: .destructive) {
-                        withAnimation(MobileMotion.standard) { browser.store.removeFavorite(favorite.id, from: space.id) }
-                    }
+            ) {
+                tiles
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+        } else {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columns), spacing: 10) {
+                tiles
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tiles: some View {
+        ForEach(space.favorites) { favorite in
+            let isActive = favorite.liveTabID != nil && favorite.liveTabID == browser.activeTabID(in: space.id)
+            Button {
+                browser.activateFavorite(favorite, in: space.id)
+            } label: {
+                FavoriteTile(favorite: favorite, chrome: chrome, isActive: isActive, isCompact: isCompact)
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel(favorite.title)
+            .contextMenu {
+                Button("Open", systemImage: "arrow.up.right.square") { browser.activateFavorite(favorite, in: space.id) }
+                ShareLink(item: favorite.url) { Label("Share", systemImage: "square.and.arrow.up") }
+                Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = favorite.url }
+                Divider()
+                Button("Remove from Favorites", systemImage: "star.slash", role: .destructive) {
+                    withAnimation(MobileMotion.standard) { browser.store.removeFavorite(favorite.id, from: space.id) }
                 }
+            }
+        }
+    }
+}
+
+// lays square tiles out in rows like an adaptive grid, but a row beside a cut-out starts after it, so a camera takes
+// tiles from the rows it touches and nothing else. `inset` gives the leading inset a row needs for its band of y.
+private struct CutoutFlowLayout: Layout {
+    var tileHeight: CGFloat
+    var minimumTile: CGFloat
+    var maximumTile: CGFloat
+    var spacing: CGFloat
+    var inset: (ClosedRange<CGFloat>) -> CGFloat
+
+    private struct Row {
+        var y: CGFloat
+        var inset: CGFloat
+        var tile: CGFloat
+        var count: Int
+    }
+
+    private func rows(count: Int, width: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var placed = 0
+        var y: CGFloat = 0
+        while placed < count {
+            let start = min(inset(y...(y + tileHeight)), max(width - minimumTile, 0))
+            let available = max(width - start, minimumTile)
+            let fit = max(Int((available + spacing) / (minimumTile + spacing)), 1)
+            let tile = min((available - CGFloat(fit - 1) * spacing) / CGFloat(fit), maximumTile)
+            rows.append(Row(y: y, inset: start, tile: tile, count: min(fit, count - placed)))
+            placed += fit
+            y += tileHeight + spacing
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? minimumTile
+        guard let last = rows(count: subviews.count, width: width).last else { return CGSize(width: width, height: 0) }
+        return CGSize(width: width, height: last.y + tileHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var index = 0
+        for row in rows(count: subviews.count, width: bounds.width) {
+            for column in 0..<row.count {
+                let x = bounds.minX + row.inset + CGFloat(column) * (row.tile + spacing)
+                subviews[index].place(at: CGPoint(x: x, y: bounds.minY + row.y), proposal: ProposedViewSize(width: row.tile, height: tileHeight))
+                index += 1
             }
         }
     }

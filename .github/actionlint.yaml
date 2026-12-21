@@ -1,0 +1,12 @@
+self-hosted-runner:
+  labels:
+    - xcode-27
+
+# the iOS jobs are switched off with a constant false until iOS signing is sorted out.
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+      - 'constant expression "false" in condition'
+  .github/workflows/ios-app-store-connect.yml:
+    ignore:
+      - 'constant expression "false" in condition'

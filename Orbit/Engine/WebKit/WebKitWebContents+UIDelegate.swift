@@ -132,6 +132,13 @@ extension WebKitWebContents {
         webViewWebContentProcessDidTerminate(webView)
     }
 
+    // webkit holds a picture-in-picture window's return until the embedder shows the page
+    @objc(_webViewFullscreenMayReturnToInline:)
+    func webViewFullscreenMayReturnToInline(_ webView: WKWebView) {
+        guard !isClosed else { return }
+        delegate?.webContentsDidRequestReturnFromPictureInPicture(self)
+    }
+
     // MARK: - Element fullscreen
 
     func fullscreenStateDidChange() {

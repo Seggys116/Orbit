@@ -230,6 +230,12 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
 @Observable
 final class StatusBarAppearance {
     var style: UIStatusBarStyle = .default
+    // the duo's inner display is used like an ipad's, so the system status bar is hidden there and the toolbar carries
+    // its own clock, connection and battery. the outer display keeps the system's, which fits its vertical bar column.
+    var isHidden = false
+    // the duo's inner display is used like an ipad's: no vertical bar column, and the status bar (hidden anyway) never
+    // moves to a side. the outer display keeps the system's vertical layout, where its short side is worth saving.
+    var disablesVerticalBar = false
 }
 
 final class BrowserHostingController: UIHostingController<AnyView> {
@@ -246,14 +252,21 @@ final class BrowserHostingController: UIHostingController<AnyView> {
     required init?(coder: NSCoder) { fatalError("BrowserHostingController is created in code") }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { appearance.style }
+    override var prefersStatusBarHidden: Bool { appearance.isHidden }
+
+    @available(iOS 27.1, *)
+    override var preferredVerticalBarBehavior: UIVerticalBarBehavior { appearance.disablesVerticalBar ? .disabled : .automatic }
 
     private func observeAppearance() {
         withObservationTracking {
             _ = appearance.style
+            _ = appearance.isHidden
+            _ = appearance.disablesVerticalBar
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 UIView.animate(withDuration: 0.25) { self.setNeedsStatusBarAppearanceUpdate() }
+                if #available(iOS 27.1, *) { self.setNeedsUpdateOfVerticalBarConfiguration() }
                 self.observeAppearance()
             }
         }
@@ -317,6 +330,9 @@ struct BrowserRootView: View {
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .overlay {
+            if browser.services.launch.showsCutouts { DemoCutoutOverlay() }
+        }
+        .overlay {
             if let request = browser.commandBar {
                 CommandBarView(request: request)
                     .id(request.id)
@@ -339,7 +355,7 @@ struct BrowserRootView: View {
         .pageDialogs()
         .modifier(StatusBarStyleDriver())
         .sheet(isPresented: Bindable(browser).isSettingsPresented) {
-            MobileSettingsView().environment(browser)
+            MobileSettingsView().environment(browser).hidesStatusBarOnDuo()
         }
         .downloadsSheet()
         .boostSheet()
@@ -391,15 +407,32 @@ private struct DemoWindowSafeArea: ViewModifier {
 }
 
 // picks light or dark status bar text for whatever sits under the status bar right now.
+// a sheet answers for the status bar itself, so it hides it on the duo just as the browser does.
+private struct HidesStatusBarOnDuo: ViewModifier {
+    @Environment(\.duoPosture) private var posture
+    @Environment(\.screenGeometry) private var screen
+
+    func body(content: Content) -> some View { content.statusBarHidden(posture.hinge != .unknown && screen.isOnLargeDisplay) }
+}
+
+extension View {
+    func hidesStatusBarOnDuo() -> some View { modifier(HidesStatusBarOnDuo()) }
+}
+
 private struct StatusBarStyleDriver: ViewModifier {
     @Environment(MobileBrowser.self) private var browser
     @Environment(StatusBarAppearance.self) private var appearance
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.duoPosture) private var posture
+    @Environment(\.screenGeometry) private var screen
 
     func body(content: Content) -> some View {
-        content.onChange(of: desiredStyle, initial: true) { _, style in appearance.style = style }
+        let isDuo = posture.hinge != .unknown
+        content
+            .onChange(of: desiredStyle, initial: true) { _, style in appearance.style = style }
+            .onChange(of: isDuo && screen.isOnLargeDisplay, initial: true) { _, inner in appearance.isHidden = inner }
+            .onChange(of: isDuo && screen.isOnLargeDisplay, initial: true) { _, inner in appearance.disablesVerticalBar = inner }
     }
 
     private var desiredStyle: UIStatusBarStyle {

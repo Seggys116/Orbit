@@ -36,6 +36,8 @@ final class UIExtensionPoints {
 
     var dismissPictureInPicture: ((_ tabID: TabID) -> Void)?
 
+    var returnFromPictureInPicture: ((_ tabID: TabID) -> Void)?
+
     // MARK: Capture tool
 
     var presentCaptureTool: ((_ tabID: TabID, _ fullPage: Bool) -> Void)?

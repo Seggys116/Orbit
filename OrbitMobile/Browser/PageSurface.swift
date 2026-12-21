@@ -8,6 +8,8 @@ struct PageSurface: View {
     var insets: EdgeInsets
     // camera cut-outs over the page, in its own points, for the page to flow around.
     var cameraExclusions: [CGRect] = []
+    // the floating bar sits over the web page instead of pushing its content up; other content keeps clear of it.
+    var webPageRunsUnderBar = false
 
     // only a real web page sits in a page card; the start page and an empty space are drawn on the backdrop itself.
     static func showsWebPage(_ tab: Tab?) -> Bool {
@@ -19,7 +21,7 @@ struct PageSurface: View {
             if let tab, WebTabRegistry.loadableURL(for: tab) != nil, !browser.showsLivePage(for: tab.id) {
                 WindowPageStandIn(tab: tab, insets: insets)
             } else if let tab, WebTabRegistry.loadableURL(for: tab) != nil, let live = browser.webTab(for: tab) {
-                WebContentView(webTab: live, obscuredInsets: insets, cameraExclusions: cameraExclusions)
+                WebContentView(webTab: live, obscuredInsets: webPageRunsUnderBar ? EdgeInsets(top: insets.top, leading: insets.leading, bottom: 0, trailing: insets.trailing) : insets, cameraExclusions: cameraExclusions)
                     .id(tab.id)
                 if let message = live.state.lastError, !live.state.isLoading {
                     PageErrorView(message: message, url: live.state.url ?? tab.url, retry: { live.load(live.state.url ?? tab.url) })

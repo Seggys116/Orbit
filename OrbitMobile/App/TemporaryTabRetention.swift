@@ -1,8 +1,9 @@
 import Foundation
 
-// how long a tab in the temporary space lasts once it stops being used. until quit is the mac's behaviour; the
-// windows keep tabs across a quit and close each one when it has gone unused that long. a per-device choice, it
-// never syncs.
+// how long a tab in the temporary space lasts once it stops being used. the clock is the tab's last visit, not its
+// creation: opening a tab or navigating in it starts the window again. until quit is the mac's behaviour; the
+// other choices keep tabs across a quit and close each one when it has gone unused that long. a per-device
+// choice, it never syncs.
 enum TemporaryTabRetention: String, CaseIterable, Identifiable {
     case untilQuit
     case hour
@@ -13,8 +14,10 @@ enum TemporaryTabRetention: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    static let defaultChoice = TemporaryTabRetention.week
+
     static var current: TemporaryTabRetention {
-        OrbitDefaults.standard.string(forKey: key).flatMap(TemporaryTabRetention.init(rawValue:)) ?? .untilQuit
+        OrbitDefaults.standard.string(forKey: key).flatMap(TemporaryTabRetention.init(rawValue:)) ?? defaultChoice
     }
 
     var title: String {
@@ -40,9 +43,9 @@ enum TemporaryTabRetention: String, CaseIterable, Identifiable {
     var explanation: String {
         switch self {
         case .untilQuit: "Tabs here close when you quit Orbit and don't sync"
-        case .hour: "Tabs here close after an hour unused and don't sync"
-        case .day: "Tabs here close after a day unused and don't sync"
-        case .week: "Tabs here close after a week unused and don't sync"
+        case .hour: "Tabs here close an hour after you last open them and don't sync"
+        case .day: "Tabs here close a day after you last open them and don't sync"
+        case .week: "Tabs here close a week after you last open them and don't sync"
         }
     }
 }

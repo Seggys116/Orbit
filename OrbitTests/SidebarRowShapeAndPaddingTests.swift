@@ -90,4 +90,29 @@ final class SidebarRowShapeAndPaddingTests: XCTestCase {
             "only collapse the *empty* case to zero height, not every case."
         )
     }
+    func test_emptyFavoritesZone_holdsItsOwnRowOnlyWhileASidebarDragRuns() {
+        let env = AppEnvironment()
+        let theme = SpaceTheme()
+        let rowHeight = OrbitMetrics.sidebarRowHeight
+        func stack() -> some View {
+            VStack(alignment: .leading, spacing: 0) {
+                FavoritesGridView(spaceID: SpaceID(), theme: theme)
+                Rectangle().fill(Color.red).frame(height: 20)
+            }
+            .environment(env)
+            .environment(\.orbitScreenshotModeDragDisabled, true)
+        }
+        let size = CGSize(width: 200, height: 160)
+        let red = render(Rectangle().fill(Color.red).frame(height: 20), size: CGSize(width: 200, height: 20)).color(atX: 100, y: 3)
+
+        SidebarDragActivity.shared.update(true)
+        defer { SidebarDragActivity.shared.update(false) }
+        let dragging = render(stack(), size: size)
+        XCTAssertFalse(dragging.color(atX: 100, y: 3).isApproximately(red, tolerance: 0.05), "the zone did not take a row while a sidebar drag ran, so it sat over the rows below")
+        XCTAssertTrue(dragging.color(atX: 100, y: Int(rowHeight) + 3).isApproximately(red, tolerance: 0.05), "the rows below were not pushed down by one row")
+
+        SidebarDragActivity.shared.update(false)
+        let idle = render(stack(), size: size)
+        XCTAssertTrue(idle.color(atX: 100, y: 3).isApproximately(red, tolerance: 0.05), "the empty zone kept its row after the drag ended")
+    }
 }

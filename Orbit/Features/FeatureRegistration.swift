@@ -87,6 +87,9 @@ enum FeatureRegistration {
         env.extensionPoints.dismissPictureInPicture = { tabID in
             PiPController.shared.dismissPiP(for: tabID, env: env)
         }
+        env.extensionPoints.returnFromPictureInPicture = { tabID in
+            PiPController.shared.windowReturnRequested(for: tabID, env: env)
+        }
         PiPController.shared.start(env: env)
     }
 

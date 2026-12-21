@@ -31,7 +31,7 @@ struct PhoneChrome: View {
         }
     }
 
-    private enum DragAxis { case horizontal, vertical, ignored }
+    private enum DragAxis { case horizontal, vertical, fold, ignored }
 
     // one touch on the address: a tap, a hold or a drag, told apart by the touch itself so none of them waits on another.
     private struct Press {
@@ -40,6 +40,10 @@ struct PhoneChrome: View {
     }
 
     @State private var axis: DragAxis?
+    @State private var addressFrame: CGRect = .zero
+    // how far the pill has been drawn into the button beside it, 0 (whole) to 1 (gone), following the finger.
+    @State private var foldProgress: CGFloat = 0
+    @State private var pillWidth: CGFloat = 0
     @State private var press: Press?
     @State private var holdTask: Task<Void, Never>?
     @State private var showsActions = false
@@ -49,6 +53,11 @@ struct PhoneChrome: View {
 
     private static let holdDuration: Duration = .milliseconds(350)
     private static let tapSlop: CGFloat = 10
+    // a rightward drag that starts this close to the address's end folds the bar into the button beside it.
+    private static let foldZone: CGFloat = 96
+    // the finger's travel that draws the pill all the way in, and the share of it that commits the fold.
+    private static let foldDistance: CGFloat = 130
+    private static let foldCommit: CGFloat = 0.32
 
     private var live: WebPageState? { browser.pageState(for: tab?.id) }
 
@@ -82,7 +91,7 @@ struct PhoneChrome: View {
                 case .actions:
                     PageActionsPanel(tab: tab, glass: glass, onDismiss: dismissActions)
                 case .collapsed:
-                    collapsedPill
+                    faviconButton
                 case .expanded:
                     quickActions
                     expandedBar
@@ -91,10 +100,10 @@ struct PhoneChrome: View {
             .padding(.top, isCommand ? safe.top + 8 : 0)
             // typing in landscape runs the field and results into the cut-out columns; their rows step around the
             // island themselves.
-            .padding(.leading, isCommand ? (safe.leading > 0 ? 8 : 14) : safe.leading + (mode == .collapsed ? 0 : 14))
-            .padding(.trailing, isCommand ? (safe.trailing > 0 ? 8 : 14) : safe.trailing + (mode == .collapsed ? 0 : 14))
+            .padding(.leading, isCommand ? (safe.leading > 0 ? 8 : 14) : safe.leading + 14)
+            .padding(.trailing, isCommand ? (safe.trailing > 0 ? 8 : 14) : safe.trailing + 14)
             // typing keeps the bottom safe area instead: safe.bottom already holds the keyboard, so padding by it doubled it.
-            .padding(.bottom, isCommand ? 8 : max(safe.bottom, 12) - (mode == .collapsed ? 6 : 2))
+            .padding(.bottom, isCommand ? 8 : max(safe.bottom, 12) - 2)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .background {
                 if showsScrim {
@@ -112,6 +121,7 @@ struct PhoneChrome: View {
         .animation(MobileMotion.bar, value: mode == .collapsed)
         .animation(MobileMotion.morph, value: mode == .home)
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: holdTicks)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: foldProgress >= Self.foldCommit)
         .onChange(of: isDragging) { _, dragging in
             guard !dragging else { return }
             holdTask?.cancel()
@@ -121,6 +131,14 @@ struct PhoneChrome: View {
             self.axis = nil
             if axis == .horizontal { browser.cancelBarSwipe() }
             if axis == .vertical { browser.cancelOverviewPull() }
+            if axis == .fold { unfoldPill() }
+        }
+        .onChange(of: mode == .collapsed) { _, folded in
+            // the pill is gone once the bar folds, so its draw-in is put back with nothing to see.
+            guard folded else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { foldProgress = 0 }
         }
         .onChange(of: browser.presentation) { _, _ in resetPanels() }
         .onChange(of: browser.commandBar?.id) { _, _ in resetPanels() }
@@ -156,29 +174,51 @@ struct PhoneChrome: View {
         }
     }
 
-    private var collapsedPill: some View {
-        Button {
-            withAnimation(MobileMotion.bar) { live?.isScrolledIntoContent = false }
-        } label: {
-            HStack(spacing: 5) {
-                if live?.hasOnlySecureContent == false {
-                    Image(systemName: "lock.slash").font(.caption2)
-                }
-                Text(AddressText.host(for: live?.url ?? tab?.url))
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+    // the bar folded away: only the button where the actions sat, showing the site's icon until it is pressed.
+    private var faviconButton: some View {
+        let tint = space.presentedTheme(for: colorScheme).surface(for: colorScheme)
+        let host = AddressText.host(for: live?.url ?? tab?.url)
+        return HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            Button(action: expandBar) {
+                SiteIcon(url: live?.url ?? tab?.url, size: 26)
+                    .frame(width: 50, height: 50)
+                    .overlay(alignment: .bottomTrailing) {
+                        if live?.hasOnlySecureContent == false {
+                            Image(systemName: "lock.slash")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(4)
+                                .background(.regularMaterial, in: .circle)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .contentShape(.circle)
             }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: pageWidth * 0.6)
-            .frame(height: 30)
-            .contentShape(.capsule)
+            .buttonStyle(.plain)
+            .glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .circle)
+            .glassEffectID(GlassID.tabs, in: glass)
+            .accessibilityLabel("Show toolbar, \(host)")
         }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .glassEffectID(GlassID.address, in: glass)
-        .accessibilityLabel("Show toolbar, \(AddressText.host(for: live?.url ?? tab?.url))")
     }
+
+    private func expandBar() {
+        withAnimation(MobileMotion.bar) { live?.isScrolledIntoContent = false }
+    }
+
+    private func foldBar() {
+        guard live != nil else { return }
+        withAnimation(MobileMotion.bar) {
+            foldProgress = 1
+            live?.isScrolledIntoContent = true
+        }
+    }
+
+    private func unfoldPill() {
+        withAnimation(MobileMotion.bar) { foldProgress = 0 }
+    }
+
+    // the favicon takes over from the ellipsis in the second half of the pill's way in.
+    private var iconSwap: CGFloat { min(max((foldProgress - 0.3) / 0.5, 0), 1) }
 
     private var expandedBar: some View {
         let tint = space.presentedTheme(for: colorScheme).surface(for: colorScheme)
@@ -186,10 +226,20 @@ struct PhoneChrome: View {
             pill
             // the tab overview is a swipe up away, so this slot holds the page actions instead of a tab count.
             Button(action: openActions) {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 50, height: 50)
-                    .contentShape(.circle)
+                ZStack {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .semibold))
+                        .opacity(1 - iconSwap)
+                        .scaleEffect(1 - 0.3 * iconSwap)
+                    if iconSwap > 0 {
+                        SiteIcon(url: live?.url ?? tab?.url, size: 26)
+                            .opacity(iconSwap)
+                            .scaleEffect(0.7 + 0.3 * iconSwap)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: 50, height: 50)
+                .contentShape(.circle)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.primary)
@@ -202,12 +252,16 @@ struct PhoneChrome: View {
 
     private var pill: some View {
         let showsReader = browser.barSwipeOffset == 0 && ReaderAddressButton.isVisible(tab: tab, browser: browser)
+        // the words and buttons are gone well before the glass is, so nothing is squeezed as it narrows.
+        let contentOpacity = max(0, 1 - foldProgress * 2.4)
         return HStack(spacing: 0) {
             SlidingAddress(tab: tab, pageWidth: pageWidth)
                 .padding(.horizontal, showsReader ? 30 : 0)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
+                .opacity(contentOpacity)
                 .contentShape(.rect)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { addressFrame = $0 }
                 .highPriorityGesture(addressGesture)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Address")
@@ -223,19 +277,24 @@ struct PhoneChrome: View {
 
         }
         .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: foldProgress > 0 ? max(pillWidth * (1 - foldProgress), 50) : .infinity)
+        .clipped()
         .overlay(alignment: .trailing) {
-            if showsReader { ReaderAddressButton(tab: tab).padding(.trailing, 2) }
+            if showsReader { ReaderAddressButton(tab: tab).padding(.trailing, 2).opacity(contentOpacity) }
         }
         .overlay(alignment: .bottom) {
             if let live, live.isLoading {
                 ProgressBar(progress: live.progress)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 3)
+                    .opacity(contentOpacity)
             }
         }
         .glassEffect(.regular.interactive(), in: .capsule)
         .glassEffectID(GlassID.address, in: glass)
+        // the pill narrows towards the button, so the slot it sits in keeps its full width and holds it to the trailing side.
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pillWidth = $0 }
     }
 
     // the address answers a tap, a hold and a drag from the one touch: moving past the slop makes it a drag (and the
@@ -305,8 +364,12 @@ struct PhoneChrome: View {
             if browser.presentation == .tabOverview {
                 axis = .ignored
             } else if abs(dx) > abs(dy) {
-                axis = .horizontal
-                browser.beginBarSwipe()
+                if dx > 0, live != nil, ((addressFrame.maxX - Self.foldZone)...addressFrame.maxX).contains(value.startLocation.x) {
+                    axis = .fold
+                } else {
+                    axis = .horizontal
+                    browser.beginBarSwipe()
+                }
             } else if dy < 0 {
                 axis = .vertical
             } else {
@@ -320,6 +383,8 @@ struct PhoneChrome: View {
         case .vertical:
             let raw = -dy / pullDistance
             browser.overviewPullProgress = raw <= 1 ? max(raw, 0) : 1 + rubberBanded(raw - 1, dimension: 0.25)
+        case .fold:
+            foldProgress = min(max(dx / Self.foldDistance, 0), 1)
         case .ignored, nil:
             break
         }
@@ -329,6 +394,7 @@ struct PhoneChrome: View {
         switch axis {
         case .horizontal: browser.cancelBarSwipe()
         case .vertical: browser.cancelOverviewPull()
+        case .fold: unfoldPill()
         case .ignored, nil: break
         }
         axis = .ignored
@@ -354,6 +420,12 @@ struct PhoneChrome: View {
                 browser.commitOverviewPull(velocity: velocity)
             } else {
                 browser.cancelOverviewPull(velocity: velocity)
+            }
+        case .fold:
+            if foldProgress > Self.foldCommit || (value.velocity.width > 350 && value.translation.width > 12) {
+                foldBar()
+            } else {
+                unfoldPill()
             }
         case .ignored, nil:
             break

@@ -13,6 +13,7 @@ struct MobileLaunchOptions {
         case collapsed
         case menu
         case temporary
+        case settings
         // `-OrbitScene reader -OrbitPage URL`: the page, then its reader once the text has been extracted.
         case reader
         // `-OrbitScene boost -OrbitPage URL`: the page, then its Boost sheet once it has loaded.
@@ -27,6 +28,9 @@ struct MobileLaunchOptions {
     var commandText: String
     var orientation: UIInterfaceOrientationMask?
     var pageFit: Bool?
+    var pageFitIntelligence: Bool?
+    // `-OrbitShowCutouts YES`: draws the camera, status cluster and fold over the window, for screenshots. demo builds only.
+    var showsCutouts = false
     var journey: DemoJourney?
     // `-OrbitWindowFrame x,y,w,h` in screen points: the browser runs in a window of that frame, as beside another app
     // in split view, with the rest of the screen left to a plain stand-in. demo builds only.
@@ -56,6 +60,8 @@ struct MobileLaunchOptions {
             commandText: value("OrbitCommandText") ?? "",
             orientation: value("OrbitOrientation").flatMap { $0 == "landscape" ? .landscapeRight : $0 == "landscape-left" ? .landscapeLeft : $0 == "portrait" ? .portrait : nil },
             pageFit: value("OrbitPageFit").map { ["yes", "1", "true", "on"].contains($0.lowercased()) },
+            pageFitIntelligence: value("OrbitPageFitIntelligence").map { ["yes", "1", "true", "on"].contains($0.lowercased()) },
+            showsCutouts: isDemo && flag("OrbitShowCutouts"),
             journey: value("OrbitJourney").flatMap(DemoJourney.init(rawValue:)),
             windowFrame: isDemo ? value("OrbitWindowFrame").flatMap(Self.frame(from:)) : nil,
             secondWindowURL: isDemo ? value("OrbitSecondWindow").flatMap(URL.init(string:)) : nil
@@ -120,6 +126,8 @@ struct MobileLaunchOptions {
             browser.isSidebarPresented = true
         case .collapsed:
             browser.isSidebarCollapsed = true
+        case .settings:
+            browser.isSettingsPresented = true
         case .temporary:
             // the empty temporary space orbit opens into, with a page open on a mac for its continue strip.
             let id = browser.store.ensureTemporarySpace()

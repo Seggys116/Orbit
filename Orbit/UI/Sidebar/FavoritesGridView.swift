@@ -95,6 +95,8 @@ struct FavoritesGridView: View {
 
     private var favorites: [Favorite] { env.favorites(for: spaceID) }
 
+    private var dragIsActive: Bool { SidebarDragActivity.shared.isActive }
+
     @State private var measuredWidth: CGFloat = 0
 
     @State private var hoveredID: UUID?
@@ -110,14 +112,19 @@ struct FavoritesGridView: View {
     var body: some View {
         Group {
             if favorites.isEmpty {
-                Color.clear
-                    .frame(height: 0)
-                    .overlay(alignment: .top) { emptyDropZone }
+                // the zone holds its own row while a sidebar drag runs, so the rows below step down for it instead of the zone sitting over them.
+                emptyDropZone
+                    .frame(height: dragIsActive ? OrbitMetrics.sidebarRowHeight : 0, alignment: .top)
+                    .clipped()
+                    .opacity(dragIsActive ? 1 : 0)
+                    .allowsHitTesting(dragIsActive)
+                    .accessibilityHidden(!dragIsActive)
             } else {
                 populatedGrid
             }
         }
         .orbitAnimation(OrbitMotion.quick, value: isDropTargeted)
+        .orbitAnimation(OrbitMotion.standard, value: dragIsActive)
         .overlay(alignment: .bottom) {
             SidebarToastView(theme: theme, presenter: favoritesToastPresenter)
         }
@@ -170,10 +177,24 @@ struct FavoritesGridView: View {
     }
 
     private var emptyDropZone: some View {
-        let shape = RoundedRectangle(cornerRadius: OrbitMetrics.favoriteTileCornerRadius, style: .continuous)
-            .fill(isDropTargeted ? theme.readableForeground.opacity(0.10) : .clear)
-            .frame(height: OrbitMetrics.sidebarRowHeight)
+        let outline = RoundedRectangle(cornerRadius: OrbitMetrics.favoriteTileCornerRadius, style: .continuous)
+        let shape = outline
+            .fill(theme.readableForeground.opacity(isDropTargeted ? 0.14 : 0.04))
+            .overlay(
+                outline.strokeBorder(
+                    theme.readableForeground.opacity(isDropTargeted ? 0.55 : 0.22),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                )
+            )
+            .overlay {
+                Label("Add to Favorites", systemImage: "star")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.readableForeground.opacity(isDropTargeted ? 0.95 : 0.6))
+                    .lineLimit(1)
+            }
+            .frame(height: OrbitMetrics.sidebarRowHeight - 2 * OrbitMetrics.sidebarRowPillVerticalInset)
             .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding)
+            .frame(height: OrbitMetrics.sidebarRowHeight)
             .contentShape(Rectangle())
         #if DEBUG
         return Group {

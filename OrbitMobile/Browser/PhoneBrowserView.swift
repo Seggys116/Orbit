@@ -88,10 +88,8 @@ struct PhoneBrowserView: View {
             height: proxy.size.height + safe.bottom
         )
         let cameras = cameraExclusions(pageOrigin: pageFrame.origin, pageSize: pageFrame.size)
-        // the bar expands while a swipe is under way, but the page keeps its inset so it never shifts mid-slide.
-        let collapsed = (live?.isScrolledIntoContent ?? false) && browser.presentation == .page
         // the temporary home stacks the space controls under the address.
-        let barHeight: CGFloat = collapsed ? 30 : browser.showsTemporaryHome(in: space, showing: tab) ? 108 : 50
+        let barHeight: CGFloat = browser.showsTemporaryHome(in: space, showing: tab) ? 108 : 50
         let bottomInset = safe.bottom + barHeight + 14
         let swipe = browser.barSwipeOffset
         let neighbour = swipe == 0 ? nil : browser.adjacentTab(offset: swipe < 0 ? 1 : -1)
@@ -110,7 +108,8 @@ struct PhoneBrowserView: View {
                 space: space,
                 tab: tab,
                 insets: EdgeInsets(top: 0, leading: 0, bottom: bottomInset, trailing: 0),
-                cameraExclusions: cameras
+                cameraExclusions: cameras,
+                webPageRunsUnderBar: true
             )
             .clipped()
             .modifier(PageZoomEffect(

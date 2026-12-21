@@ -346,12 +346,17 @@ private struct CommandField: View {
     @Bindable var model: CommandBarModel
     var focused: FocusState<Bool>.Binding
     var request: CommandBarRequest
+    @State private var selection: TextSelection?
+    @State private var selectedOnOpen = false
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search or enter website", text: $model.text)
+            TextField("Search or enter website", text: $model.text, selection: $selection)
                 .focused(focused)
+                .onChange(of: focused.wrappedValue, initial: true) { _, isFocused in
+                    selectAllOnFirstFocus(isFocused)
+                }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.webSearch)
@@ -375,6 +380,15 @@ private struct CommandField: View {
         .padding(.horizontal, 16)
         .modifier(OcclusionAvoidance())
         .frame(height: 52)
+    }
+
+    // the address opens fully selected so typing replaces it; a new tab starts empty and has nothing to select.
+    private func selectAllOnFirstFocus(_ isFocused: Bool) {
+        guard isFocused, !selectedOnOpen, !model.text.isEmpty else { return }
+        selectedOnOpen = true
+        Task { @MainActor in
+            selection = TextSelection(range: model.text.startIndex..<model.text.endIndex)
+        }
     }
 }
 

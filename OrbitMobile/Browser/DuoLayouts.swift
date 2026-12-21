@@ -81,6 +81,7 @@ struct DuoBookBrowserView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.screenGeometry) private var screen
     @Environment(\.layoutDirection) private var layoutDirection
+    private let pageFit = PageFitSettings.shared
     var fold: DuoFold
     @State private var spaceSwipe: CGFloat = 0
     @State private var pageFrame: CGRect = .zero
@@ -91,34 +92,22 @@ struct DuoBookBrowserView: View {
                 let safe = proxy.safeAreaInsets
                 let size = CGSize(width: proxy.size.width + safe.leading + safe.trailing, height: proxy.size.height + safe.top + safe.bottom)
                 let chrome = space.presentedChrome(for: colorScheme)
-                let column = SideColumn.resolve(screen: screen, safe: safe, size: size)
+                // the sidebar pane always shows, with every control, so the cut-out column carries no rail: with page fit on
+                // the page runs into the column on its side and flows around the camera, with it off the column stays a gap.
                 ZStack(alignment: .topLeading) {
                     SpaceBackdrop(theme: space.presentedTheme(for: colorScheme))
                         .animation(MobileMotion.dramatic, value: space.id)
-                    DuoPanes(fold: fold, size: size, safe: Self.insets(safe, clearing: column)) {
+                    DuoPanes(fold: fold, size: size, safe: safe) {
                         sidePane(space: space, chrome: chrome)
+                            .overlay(alignment: .topTrailing) { PaneStatus(chrome: chrome) }
                     } second: {
-                        pagePane(space: space, chrome: chrome, fillsColumn: column == .none && screen.pageMayFill(trailingOf: layoutDirection))
-                    }
-                    if column != .none {
-                        BrowserRail(space: space, chrome: chrome, width: column.width, onToggleSidebar: toggleOverview)
-                            .frame(width: size.width, height: size.height, alignment: column.isLeadingColumn ? .leading : .trailing)
+                        pagePane(space: space, chrome: chrome, fillsColumn: (pageFit.isEnabled || !screen.columnHoldsCutout(trailingOf: layoutDirection)) && screen.pageMayFill(trailingOf: layoutDirection))
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
                 .ignoresSafeArea()
             }
         }
-    }
-
-    static func insets(_ safe: EdgeInsets, clearing column: SideColumn) -> EdgeInsets {
-        var insets = safe
-        switch column {
-        case .leading(let width): insets.leading = max(insets.leading, width)
-        case .trailing(let width): insets.trailing = max(insets.trailing, width)
-        case .none: break
-        }
-        return insets
     }
 
     @ViewBuilder
@@ -135,8 +124,7 @@ struct DuoBookBrowserView: View {
         }
     }
 
-    // with no rail on the page's side its cut-out column would stay empty, so the card runs into it and the page
-    // flows around the camera.
+    // the card runs into the cut-out column when page fit lets the page flow around the camera.
     private func pagePane(space: Space, chrome: SpaceChrome, fillsColumn: Bool) -> some View {
         let tab = browser.activeTab
         // a web page sits in a card; the start page and an empty space are drawn straight onto the backdrop.
@@ -145,10 +133,10 @@ struct DuoBookBrowserView: View {
             space: space,
             tab: tab,
             insets: EdgeInsets(top: 0, leading: 0, bottom: isWebPage ? 52 : 0, trailing: 0),
-            cameraExclusions: isWebPage ? PageCardShape.cutOutAreas(screen.cameraExclusions(in: pageFrame)) : []
+            cameraExclusions: isWebPage ? screen.cameraExclusions(in: pageFrame) : []
         )
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageFrame = $0 }
-            .pageCardClip(isCard: isWebPage, notches: isWebPage ? screen.cameraExclusions(in: pageFrame) : [])
+            .clipShape(PageCardShape(isCard: isWebPage))
             .shadow(color: .black.opacity(isWebPage ? (chrome.isDark ? 0.35 : 0.14) : 0), radius: 10, y: 2)
             .overlay(alignment: .bottom) {
                 if isWebPage {
@@ -174,6 +162,7 @@ struct DuoTabletopBrowserView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.screenGeometry) private var screen
     @Environment(\.layoutDirection) private var layoutDirection
+    fileprivate let pageFit = PageFitSettings.shared
     var fold: DuoFold
     @State private var pageFrame: CGRect = .zero
 
@@ -187,7 +176,7 @@ struct DuoTabletopBrowserView: View {
                 ZStack(alignment: .topLeading) {
                     SpaceBackdrop(theme: space.presentedTheme(for: colorScheme))
                         .animation(MobileMotion.dramatic, value: space.id)
-                    // side cut-out columns hold nothing but the camera, so the page and the deck run into them.
+                    // side cut-out columns hold nothing but the camera, so the deck runs into them, and the page too when page fit flows it around the camera.
                     let columns = sideColumns()
                     DuoPanes(fold: fold, size: size, safe: safe) {
                         ZStack {
@@ -199,18 +188,22 @@ struct DuoTabletopBrowserView: View {
                                 cameraExclusions: PageSurface.showsWebPage(tab) ? screen.cameraExclusions(in: pageFrame) : []
                             )
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageFrame = $0 }
-                                .ignoresSafeArea(.container, edges: PageSurface.showsWebPage(tab) ? columns : [])
+                                .ignoresSafeArea(.container, edges: PageSurface.showsWebPage(tab) && (pageFit.isEnabled || !screen.columnHoldsCutout(trailingOf: layoutDirection)) ? columns : [])
                         }
                     } second: {
-                        if browser.presentation == .tabOverview {
-                            TabOverviewView()
-                                .environment(\.screenGeometry, ScreenGeometry(reportsOcclusions: true))
-                                .transition(.opacity)
-                        } else {
-                            DuoControlDeck(space: space, chrome: chrome)
-                                .ignoresSafeArea(.container, edges: columns)
-                                .transition(.opacity)
+                        Group {
+                            if browser.presentation == .tabOverview {
+                                TabOverviewView()
+                                    .environment(\.screenGeometry, ScreenGeometry(reportsOcclusions: true))
+                                    .transition(.opacity)
+                            } else {
+                                DuoControlDeck(space: space, chrome: chrome)
+                                    .ignoresSafeArea(.container, edges: columns)
+                                    .transition(.opacity)
+                            }
                         }
+                        // the status bar is hidden, and the lower pane has the room, so its clock, connection and battery sit there.
+                        .overlay(alignment: .topTrailing) { PaneStatus(chrome: chrome) }
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -312,9 +305,18 @@ struct DuoControlDeck: View {
     }
 }
 
-private extension SideColumn {
-    var isLeadingColumn: Bool {
-        if case .leading = self { return true }
-        return false
+
+// the duo's inner display hides the system status bar, so a pane with room for it carries the clock, connection and
+// battery in its top corner, in the space's own chrome colour.
+private struct PaneStatus: View {
+    @Environment(\.screenGeometry) private var screen
+    var chrome: SpaceChrome
+
+    var body: some View {
+        if screen.isOnLargeDisplay {
+            StatusIndicators(foreground: chrome.foreground)
+                .padding(.top, 12)
+                .padding(.trailing, 28)
+        }
     }
 }

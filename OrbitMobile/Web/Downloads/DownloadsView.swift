@@ -296,7 +296,7 @@ struct DownloadsSheetPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content.sheet(isPresented: $manager.isPresented) {
-            DownloadsView()
+            DownloadsView().hidesStatusBarOnDuo()
         }
     }
 }

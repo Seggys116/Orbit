@@ -1,0 +1,194 @@
+name: iOS to App Store Connect
+
+# Archives the iPhone, iPad and Duo app and uploads the build to App Store Connect. It stops there: submitting a
+# build for review and releasing it is done by hand in App Store Connect.
+#
+# Signing is cloud managed. xcodebuild signs with an Apple Distribution certificate and an App Store profile that
+# Apple holds, authenticating with the App Store Connect API key (the same key notarisation uses), so no certificate
+# or profile is stored in this repository's secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version of this build, such as 1.0.3"
+        required: true
+        type: string
+
+concurrency:
+  group: ios-app-store-connect
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Only main, and only a commit CI has already passed, is ever archived.
+  gate:
+    name: Main and CI green
+    # disabled for now: the notary key cannot sign for distribution. remove this line to turn the workflow back on.
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main. It was started on $GITHUB_REF."
+            exit 1
+          fi
+
+      - name: Require the version to look like one
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::The version must look like 1.2 or 1.2.3."
+            exit 1
+          fi
+
+      - name: Require a green CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: Scripts/require-green-ci "$GITHUB_SHA"
+
+  upload:
+    name: Archive and upload
+    needs: [gate]
+    if: false
+    runs-on: xcode-27
+    timeout-minutes: 90
+    # Add required reviewers to this environment in the repository settings, so a person approves every upload.
+    environment: app-store
+    env:
+      NSUnbufferedIO: "YES"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Restore the Swift package checkouts
+        id: swiftpm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('Orbit.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Install the App Store Connect API key
+        env:
+          API_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          umask 077
+          printf '%s' "$API_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Archive
+        env:
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Orbit.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/OrbitMobile.xcarchive" \
+            -derivedDataPath DerivedData \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            MARKETING_VERSION="$VERSION"
+
+      - name: Save the Swift package checkouts
+        if: always() && steps.swiftpm.outputs.cache-hit != 'true' && hashFiles('DerivedData/SourcePackages/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: DerivedData/SourcePackages
+          key: ${{ steps.swiftpm.outputs.cache-primary-key }}
+
+      # destination upload sends the build to App Store Connect from this step; Xcode numbers the build after the
+      # latest one App Store Connect already has, so repeated runs never collide.
+      - name: Sign for the App Store and upload
+        env:
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>app-store-connect</string>
+              <key>destination</key>
+              <string>upload</string>
+              <key>teamID</key>
+              <string>${TEAM_ID}</string>
+              <key>signingStyle</key>
+              <string>automatic</string>
+              <key>uploadSymbols</key>
+              <true/>
+              <key>manageAppVersionAndBuildNumber</key>
+              <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$RUNNER_TEMP/ExportOptions.plist"
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/OrbitMobile.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            2>&1 | tee "$RUNNER_TEMP/upload.log"
+
+      - name: Summarise
+        if: success()
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          {
+            echo "## Uploaded to App Store Connect"
+            echo ""
+            echo "- Version: $VERSION"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- The build is processing; it appears in TestFlight when Apple finishes. Nothing was submitted for review."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the export logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: IOSExportLogs
+          path: |
+            ${{ runner.temp }}/upload.log
+            ${{ runner.temp }}/export
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove the API key
+        if: always()
+        run: /bin/rm -f "$RUNNER_TEMP/AuthKey.p8"

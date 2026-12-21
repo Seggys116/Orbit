@@ -410,7 +410,7 @@ private struct TemporarySpaceSection: View {
     @Environment(MobileBrowser.self) private var browser
     @AppStorage(TemporarySpaceSettings.enabledKey, store: OrbitDefaults.standard) private var isEnabled = true
     @AppStorage(TemporarySpaceSettings.opensAtLaunchKey, store: OrbitDefaults.standard) private var opensAtLaunch = true
-    @AppStorage(TemporaryTabRetention.key, store: OrbitDefaults.standard) private var retention = TemporaryTabRetention.untilQuit
+    @AppStorage(TemporaryTabRetention.key, store: OrbitDefaults.standard) private var retention = TemporaryTabRetention.defaultChoice
 
     var body: some View {
         Section {

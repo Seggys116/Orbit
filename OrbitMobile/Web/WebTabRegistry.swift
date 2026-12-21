@@ -55,6 +55,10 @@ final class WebTab: NSObject {
     let state = WebPageState()
     private var observations: [NSKeyValueObservation] = []
     private var lastScrollY: CGFloat = 0
+    // signed distance scrolled since the direction last changed, so the bar answers a swipe and not one fast or dropped frame.
+    private var scrollTravel: CGFloat = 0
+    private static let foldTravel: CGFloat = 32
+    private static let unfoldTravel: CGFloat = 24
     private var lastSampledY: CGFloat = -1000
     private var sampling = false
     private var hasCommitted = false
@@ -522,15 +526,23 @@ extension WebTab: UIScrollViewDelegate {
         if abs(y - lastSampledY) > 36 { sampleTopColor() }
         guard scrollView.isTracking || scrollView.isDecelerating else { return }
         let delta = y - lastScrollY
+        let inset = scrollView.adjustedContentInset
+        let maxY = max(scrollView.contentSize.height + inset.bottom - scrollView.bounds.height, -inset.top) + inset.top
         if y <= 8 {
+            scrollTravel = 0
             setScrolledIntoContent(false)
-        } else if delta > 6 {
+            return
+        }
+        // the bounce at either end is the page settling, not the reader reversing.
+        if y > maxY + 1 || delta == 0 { return }
+        if (delta > 0) != (scrollTravel > 0) { scrollTravel = 0 }
+        scrollTravel += delta
+        if scrollTravel > Self.foldTravel {
             setScrolledIntoContent(true)
-        } else if delta < -10 {
+        } else if scrollTravel < -Self.unfoldTravel {
             setScrolledIntoContent(false)
         }
     }
-
 
     // pinching out stops hard where the page fits the width, so nothing beyond the page ever opens up at the sides;
     // pinching in past the maximum still springs back.
