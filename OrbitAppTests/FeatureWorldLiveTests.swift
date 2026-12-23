@@ -3,6 +3,7 @@
 //  dark mode engine and reader walk.
 
 import Foundation
+import WebKit
 import XCTest
 @testable import Orbit
 
@@ -98,6 +99,17 @@ final class FeatureWorldLiveTests: XCTestCase {
 
     func testTheFeatureWorldsAreTheTwoTheAppsUse() {
         XCTAssertEqual(WebKitWebContents.featureWorldNames, ["OrbitDarkMode", "OrbitReader"])
+    }
+
+    func testTheWorldMarkersRunInTheMainFrameOnly() {
+        let controller = WKUserContentController()
+        WebKitWebContents.installFeatureWorlds(on: controller)
+        WebKitWebContents.installIsolatedWorld(on: controller)
+        XCTAssertEqual(controller.userScripts.count, WebKitWebContents.featureWorldNames.count + 1)
+        XCTAssertTrue(
+            controller.userScripts.allSatisfy(\.isForMainFrameOnly),
+            "a marker in every frame gives each ad iframe another JavaScript global"
+        )
     }
 
     // MARK: dark mode engine

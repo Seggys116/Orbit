@@ -59,7 +59,8 @@ final class LiveHTTPSTestServer {
         issuerCommonName: String = "Orbit Test Untrusted CA",
         subjectCommonName: String = "127.0.0.1",
         notBefore: Date = Date(timeIntervalSince1970: 1_262_304_000),  // 2010-01-01
-        notAfter: Date = Date(timeIntervalSince1970: 1_293_840_000)    // 2011-01-01
+        notAfter: Date = Date(timeIntervalSince1970: 1_293_840_000),   // 2011-01-01
+        port requestedPort: UInt16? = nil
     ) throws {
         certificate = CertificateFacts(
             issuerCommonName: issuerCommonName,
@@ -85,7 +86,8 @@ final class LiveHTTPSTestServer {
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secIdentity)
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
         let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: requestedPort.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+        parameters.allowLocalEndpointReuse = requestedPort != nil
 
         let listener: NWListener
         do {

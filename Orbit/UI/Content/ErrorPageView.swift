@@ -84,7 +84,9 @@ struct CertificateInterstitialView: View {
                 .foregroundStyle(.red)
             Text("This connection isn't private")
                 .font(.system(size: 20, weight: .semibold))
-            Text("Orbit couldn't verify the identity of \(problem.host).")
+            Text(problem.isOutdatedEncryption
+                ? "Orbit can't open a properly encrypted connection to \(problem.host)."
+                : "Orbit couldn't verify the identity of \(problem.host).")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -92,16 +94,20 @@ struct CertificateInterstitialView: View {
                 Text(problem.reason)
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                if !problem.issuer.isEmpty { detailRow("Issuer", problem.issuer) }
-                if !problem.subject.isEmpty { detailRow("Subject", problem.subject) }
-                if let validUntil = problem.validUntil {
-                    detailRow("Valid until", validUntil.formatted(date: .abbreviated, time: .omitted))
+            if hasCertificateDetails {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !problem.issuer.isEmpty { detailRow("Issuer", problem.issuer) }
+                    if !problem.subject.isEmpty { detailRow("Subject", problem.subject) }
+                    if let validUntil = problem.validUntil {
+                        detailRow("Valid until", validUntil.formatted(date: .abbreviated, time: .omitted))
+                    }
                 }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: OrbitRadius.md).fill(.quaternary))
             }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: OrbitRadius.md).fill(.quaternary))
 
             HStack(spacing: 12) {
                 Button("Go Back") { env.resolveCertificateDecision(for: tabID, proceed: false) }
@@ -115,15 +121,30 @@ struct CertificateInterstitialView: View {
             }
             .padding(.top, 6)
             // Explains the missing Proceed button above.
-            if !problem.isOverridable {
-                Text("This site requires a valid certificate, so there is no way to continue.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
+            Text(problem.isOverridable
+                ? Self.rememberedNote(for: problem, isPrivate: env.webContents[tabID]?.session.isPersistent == false)
+                : "This site requires a valid certificate, so there is no way to continue.")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private var hasCertificateDetails: Bool {
+        !problem.issuer.isEmpty || !problem.subject.isEmpty || problem.validUntil != nil
+    }
+
+    static func rememberedNote(for problem: CertificateProblem, isPrivate: Bool) -> String {
+        let remembered = "If you proceed, Orbit will remember this for \(problem.host)"
+        switch (problem.isOutdatedEncryption, isPrivate) {
+        case (false, false): return "\(remembered) until its certificate changes."
+        case (false, true): return "\(remembered) until its certificate changes or this private session ends."
+        case (true, false): return "\(remembered)."
+        case (true, true): return "\(remembered) until this private session ends."
+        }
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {

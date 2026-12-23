@@ -350,6 +350,7 @@ struct BrowserRootView: View {
         }
         .passwordSavePrompt()
         .overlay { ReadAloudMiniPlayerHost() }
+        .overlay { FloatingVideoOverlay() }
         .modifier(ReaderVoiceOverDriver())
         .animation(MobileMotion.standard, value: browser.commandBar)
         .pageDialogs()

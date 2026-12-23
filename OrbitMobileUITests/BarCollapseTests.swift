@@ -175,6 +175,45 @@ final class BarCollapseTests: XCTestCase {
         XCTAssertFalse(app.buttons["Done"].exists, "a short swipe opened the tab overview")
     }
 
+    // the folded button takes the drags the three dots take: up for the shortcuts, sideways for the next tab.
+    func testTheFoldedButtonTakesTheSameDragsAsTheThreeDots() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-OrbitDemo", "YES", "-OrbitAppearance", "light", "-OrbitOrientation", "portrait", "-OrbitScene", "page", "-OrbitPage", "https://example.com/"]
+        app.launch()
+        let address = app.buttons["Address"].firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 30), "no address bar")
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 60), "no page")
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        let end = address.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.5))
+        end.press(forDuration: 0.05, thenDragTo: end.withOffset(CGVector(dx: 90, dy: 0)))
+        let folded = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show toolbar'")).firstMatch
+        XCTAssertTrue(folded.waitForExistence(timeout: 5), "the bar did not fold")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+
+        let start = folded.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let heldShot = DispatchQueue(label: "held-shot")
+        var held: XCTAttachment?
+        heldShot.asyncAfter(deadline: .now() + 2.0) { held = XCTAttachment(screenshot: XCUIScreen.main.screenshot()) }
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -190)), withVelocity: .slow, thenHoldForDuration: 2.5)
+        heldShot.sync {}
+        if let held {
+            held.name = "shortcuts raised from the folded button"
+            held.lifetime = .keepAlways
+            add(held)
+        }
+        XCTAssertTrue(app.staticTexts["Link Copied"].waitForExistence(timeout: 5), "releasing level with copy link did not copy the link")
+        XCTAssertTrue(folded.exists, "the drag unfolded the bar")
+        XCTAssertFalse(app.buttons["Done"].exists, "the drag opened the tab overview")
+
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: -40, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertTrue(folded.waitForExistence(timeout: 5), "a short sideways drag that sprang back unfolded the bar")
+
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: -260, dy: 0)), withVelocity: .default, thenHoldForDuration: 0.05)
+        XCTAssertTrue(waitUntil { !folded.exists }, "the bar stayed folded on the tab the swipe opened")
+        XCTAssertTrue(address.waitForExistence(timeout: 5))
+        XCTAssertFalse((address.value as? String)?.contains("example.com") == true, "the sideways drag did not change tab")
+    }
+
     private func waitUntil(timeout: TimeInterval = 15, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

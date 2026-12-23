@@ -314,6 +314,7 @@ struct ProfileSettingsDetailView: View {
         isClearingData = true
         clearOutcome = nil
         let dataStore = WKWebsiteDataStore(forIdentifier: profileID)
+        CertificateExceptionStore.shared.removeAll(profile: profileID.uuidString)
         Task {
             await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
             isClearingData = false
@@ -323,6 +324,7 @@ struct ProfileSettingsDetailView: View {
 
     private func delete() {
         guard browser.store.deleteProfile(profileID) else { return }
+        CertificateExceptionStore.shared.removeAll(profile: profileID.uuidString)
         dismiss()
     }
 }

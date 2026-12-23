@@ -125,8 +125,7 @@ public extension BrowserStore {
     }
 
     /// Every navigation commit used to stamp the tab, and each stamp is a whole-state write that reschedules
-    /// autosave and a CloudKit reconcile. The finest idle policy reading lastAccessedAt is the 120 s
-    /// renderer-release threshold; a 30 s stamp keeps its worst-case error to a quarter of that, and the
+    /// autosave and a CloudKit reconcile. A 30 s stamp is a sixtieth of the 30 minute renderer-release threshold, and the
     /// archive sweep's shortest interval is 12 hours.
     static let tabAccessedStampInterval: TimeInterval = 30
 
@@ -641,8 +640,6 @@ public extension BrowserStore {
             }
             newState.splitGroups.removeValue(forKey: groupID)
         } else {
-            let evenFraction = 1.0 / Double(group.tabIDs.count)
-            group.fractions = Array(repeating: evenFraction, count: group.tabIDs.count)
             for (index, tabID) in group.tabIDs.enumerated() {
                 newState.tabs[tabID]?.splitIndex = index
             }

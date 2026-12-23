@@ -207,7 +207,7 @@ extension AppEnvironment: WebContentsDelegate {
         refusedCertificateTabIDs.remove(tabID)
         applyStoredZoomFactor(to: contents, tabID: tabID, url: url)
         applyStoredMuteState(to: contents, tabID: tabID)
-        store.noteTabAccessed(tabID)
+        if !isWarmed(contents) { store.noteTabAccessed(tabID) }
         guard let tab = state.tabs[tabID] else { return }
         // A page coming back (woken, gone back to, reloaded) is not a new visit: counting it made the page the person left
         // look like the one they last visited, and put it first in the Command Bar.
@@ -238,6 +238,7 @@ extension AppEnvironment: WebContentsDelegate {
         // Still on the interstitial: it, not a generic error page, is what
         // this tab is showing and what is waiting to be answered.
         guard certificateProblems[tabID] == nil else { return }
+        if abandonWarmup(of: contents) { return }
         tabErrors[tabID] = error
     }
 
@@ -387,7 +388,7 @@ extension AppEnvironment: WebContentsDelegate {
         _ contents: WebContents,
         runJavaScriptDialog request: JavaScriptDialogRequest
     ) async -> JavaScriptDialogResponse {
-        guard !DebugFlags.isRunningUnderTests else {
+        guard !abandonWarmup(of: contents), !DebugFlags.isRunningUnderTests else {
             return JavaScriptDialogResponse(accepted: false, promptText: nil)
         }
         let alert = NSAlert()
@@ -419,7 +420,7 @@ extension AppEnvironment: WebContentsDelegate {
         _ contents: WebContents,
         requestsHTTPCredentials request: HTTPCredentialRequest
     ) async -> HTTPCredentialResponse? {
-        guard !DebugFlags.isRunningUnderTests else { return nil }
+        guard !abandonWarmup(of: contents), !DebugFlags.isRunningUnderTests else { return nil }
         let alert = NSAlert()
         let subject = request.isProxy ? "the proxy \(request.host)" : request.host
         alert.messageText = "Sign in to \(subject)"
@@ -460,6 +461,7 @@ extension AppEnvironment: WebContentsDelegate {
         requestsPermission request: PermissionRequest
     ) async -> PermissionDecision {
         if let refusal = Self.refusalWithoutPrompting(for: request) { return refusal }
+        if abandonWarmup(of: contents) { return .deny }
         guard !DebugFlags.isRunningUnderTests else { return .denyAlways }
         let kinds = request.kinds
         let alert = NSAlert()
@@ -646,7 +648,7 @@ extension AppEnvironment: WebContentsDelegate {
     // MARK: Media & fullscreen
 
     func webContents(_ contents: WebContents, didChangeMediaState state: MediaState) {
-        guard let tabID = tabID(for: contents) else { return }
+        guard !isWarmed(contents), let tabID = tabID(for: contents) else { return }
         let previous = mediaStates[tabID]
         // Decided against the previous state, so it has to run before mediaStates is overwritten.
         if MiniPlayerVisibility.pausedByOrbit(
@@ -681,7 +683,7 @@ extension AppEnvironment: WebContentsDelegate {
 
     // activateTab already switches Spaces if the tab lives outside the currently active one.
     func webContentsDidRequestActivation(_ contents: WebContents) {
-        guard let tabID = tabID(for: contents) else { return }
+        guard !isWarmed(contents), let tabID = tabID(for: contents) else { return }
         activateTab(tabID)
     }
 
@@ -744,6 +746,7 @@ extension AppEnvironment: WebContentsDelegate {
         sourceURL: URL,
         downloadID: UUID
     ) async -> URL? {
+        if abandonWarmup(of: contents) { return nil }
         let downloadsDirectory = (try? FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
         // DownloadStore.uniqueDestination directly, not a private twin — it

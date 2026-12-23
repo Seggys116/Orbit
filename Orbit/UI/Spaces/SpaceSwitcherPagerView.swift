@@ -4,10 +4,13 @@ import UniformTypeIdentifiers
 
 struct SpaceSwitcherPagerView: View {
     @Environment(AppEnvironment.self) private var env
-    @Environment(\.spaceSwipeProgress) private var swipeProgress
+    @Environment(SpaceSwitchState.self) private var switching: SpaceSwitchState?
     var theme: SpaceTheme
 
     var sizeScale: CGFloat = 1
+
+    @State private var restTask: Task<Void, Never>?
+    @State private var restingSpaceID: SpaceID?
 
     @State private var tabDropTargetID: SpaceID?
     @State private var isEditPresented = false
@@ -78,17 +81,16 @@ struct SpaceSwitcherPagerView: View {
 
 
     private func dot(for space: Space, index: Int) -> some View {
-        let isActive = space.id == env.activeSpace?.id
-        let highlight = highlightIntensity(forIndex: index, isActive: isActive)
-
         // Plain .onTapGesture, not Button: a Button's tap raced .onDrag below on a click's few points of jitter and lost (measured in SpacePagerClickReliabilityTests); .onTapGesture is what coexists with a drag source.
         let base = SpacePagerIconButton(
             space: space,
             theme: theme,
-            highlight: highlight,
+            index: index,
+            activeIndex: orderedSpaces.firstIndex { $0.id == env.activeSpace?.id },
             sizeScale: sizeScale,
             isDropTarget: tabDropTargetID == space.id
         )
+        .onHover { hoverChanged($0, over: space.id) }
         .onTapGesture {
             withOrbitAnimation(OrbitMotion.dramatic) { env.selectSpace(space.id) }
         }
@@ -198,13 +200,12 @@ struct SpaceSwitcherPagerView: View {
         env.openTab(url: url, in: spaceID)
     }
 
-    private func highlightIntensity(forIndex index: Int, isActive: Bool) -> Double {
-        guard swipeProgress.isDragging,
-              let activeIndex = orderedSpaces.firstIndex(where: { $0.id == env.activeSpace?.id }) else {
-            return isActive ? 1 : 0
-        }
-        let livePosition = CGFloat(activeIndex) - swipeProgress.fraction
-        return max(0, 1 - abs(livePosition - CGFloat(index)))
+    // Moving between icons can report the new one's entry before the old one's exit, which must not cancel it.
+    private func hoverChanged(_ hovering: Bool, over spaceID: SpaceID) {
+        guard let switching, hovering || restingSpaceID == spaceID else { return }
+        restTask?.cancel()
+        restTask = hovering ? switching.prepareAfterRest(on: spaceID, in: env) : nil
+        restingSpaceID = hovering ? spaceID : nil
     }
 
 
@@ -289,11 +290,22 @@ struct SpaceSwitcherPagerView: View {
 private struct SpacePagerIconButton: View {
     var space: Space
     var theme: SpaceTheme
-    var highlight: Double
+    var index: Int
+    var activeIndex: Int?
     var sizeScale: CGFloat
     var isDropTarget: Bool
 
+    @Environment(SpaceSwitchState.self) private var switching: SpaceSwitchState?
+
+    private var highlightIntensity: Double {
+        guard let activeIndex else { return 0 }
+        guard let switching, switching.isDragging else { return index == activeIndex ? 1 : 0 }
+        let livePosition = CGFloat(activeIndex) - switching.fraction
+        return max(0, 1 - abs(livePosition - CGFloat(index)))
+    }
+
     var body: some View {
+        let highlight = highlightIntensity
         let side = OrbitMetrics.spacePagerDotSize * sizeScale
         let cornerRadius = OrbitMetrics.spacePagerTileCornerRadius * sizeScale
         SpaceIconView(

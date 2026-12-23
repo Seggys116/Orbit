@@ -281,7 +281,7 @@ final class LinkDropCatcherViewTests: XCTestCase {
         XCTAssertTrue(waitUntil { overlay.isHidden }, "The overlay stayed on screen after the drop.")
     }
 
-    func test_inAVerticalSplit_theTopEdgeIsTaken_andTheSidesAreNot() throws {
+    func test_inAVerticalSplit_theTopAndSideEdgesAreTaken() throws {
         let second = env.openTab(url: URL(string: "https://example.com/second")!, in: spaceID, section: .today, activate: false)
         env.createSplit(existingTabID: targetTabID, newTabID: second, edge: .bottom)
         XCTAssertEqual(env.splitGroup(for: targetTabID)?.axis, .vertical, "Precondition: the group is stacked.")
@@ -290,8 +290,14 @@ final class LinkDropCatcherViewTests: XCTestCase {
         // window coordinates have the origin at the bottom, so y near 400 is the top of the page
         let top = NSPoint(x: 300, y: 390)
 
-        XCTAssertEqual(catcher.draggingEntered(try info(catcher, at: leftEdge, over: pasteboard)), [], "A side drop on a stacked group would flip the whole group's axis.")
+        XCTAssertEqual(catcher.draggingEntered(try info(catcher, at: leftEdge, over: pasteboard)), .copy, "A side drop splits only the targeted row.")
         XCTAssertEqual(catcher.draggingEntered(try info(catcher, at: top, over: pasteboard)), .copy, "The top edge of a stacked group takes a link.")
+        XCTAssertTrue(catcher.performDragOperation(try info(catcher, at: leftEdge, over: pasteboard)))
+        let group = try XCTUnwrap(env.splitGroup(for: targetTabID))
+        XCTAssertEqual(group.axis, .vertical)
+        XCTAssertEqual(group.stackAxis(for: targetTabID), .horizontal)
+        XCTAssertEqual(group.tabIDs.count, 3)
+        XCTAssertEqual(Array(group.tabIDs.suffix(2)), [targetTabID, second])
     }
 
     // MARK: - The drag origin tracker

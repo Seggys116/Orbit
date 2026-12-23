@@ -102,6 +102,7 @@ struct FavoritesGridView: View {
     @State private var hoveredID: UUID?
     @State private var expandedID: UUID?
     @State private var expansionTask: Task<Void, Never>?
+    @State private var warmTask: Task<Void, Never>?
 
     func metrics(for width: CGFloat) -> FavoritesGridMetrics {
         FavoritesGridMetrics(availableWidth: width)
@@ -231,105 +232,45 @@ struct FavoritesGridView: View {
     }
 
     private func favoriteIcon(_ favorite: Favorite, metrics: FavoritesGridMetrics) -> some View {
-        let payload = SidebarDragPayload(nodeID: favorite.id, kind: .favorite, spaceID: spaceID)
-        let shape = RoundedRectangle(cornerRadius: OrbitMetrics.favoriteTileCornerRadius, style: .continuous)
-        let isHovered = hoveredID == favorite.id
-        let isFlashing = flashingID == favorite.id
-        let base = ZStack {
-            shape
-                .fill(theme.readableForeground.opacity(isFlashing ? 0.28 : (isHovered ? 0.16 : 0.09)))
-                .overlay(shape.strokeBorder(theme.readableForeground.opacity(isFlashing ? 0.55 : 0.07), lineWidth: isFlashing ? 2 : 1))
-            tileContent(favorite)
+        FavoriteTile(
+            favorite: favorite,
+            column: (favorites.firstIndex { $0.id == favorite.id } ?? 0) % metrics.columnCount,
+            metrics: metrics,
+            spaceID: spaceID,
+            theme: theme,
+            faviconURL: faviconURL(for: favorite),
+            countdown: calendarCountdown(for: favorite),
+            isHovered: hoveredID == favorite.id,
+            isFlashing: flashingID == favorite.id,
+            isDragging: draggingID == favorite.id,
+            isExpanded: expandedID == favorite.id && draggingID == nil,
+            onHoverChange: { hoverChanged($0, over: favorite) },
+            onActivate: { env.activateFavorite(favorite, in: spaceID) },
+            onDragPreviewShown: { beginDragging(favorite.id) },
+            onDropPayloads: { handleTileDrop($0, favorite: favorite) },
+            menuEntries: { favoriteMenuEntries(for: favorite) }
+        )
+        .equatable()
+        .zIndex(expandedID == favorite.id ? 1 : 0)
+    }
+
+    private func hoverChanged(_ hovering: Bool, over favorite: Favorite) {
+        // Moving between tiles can report the new one's entry before the old one's exit, which must not cancel it.
+        if hovering || hoveredID == favorite.id {
+            warmTask?.cancel()
+            warmTask = hovering ? favorite.liveTabID.map { TabHoverIntent.warm($0, in: env) } : nil
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: metrics.tileHeight)
-        .clipShape(shape)
-        .opacity(draggingID == favorite.id ? 0.35 : 1)
-        .orbitAnimation(OrbitMotion.quick, value: isFlashing)
-        .contentShape(shape)
-        .onHover { hovering in
-            withOrbitAnimation(OrbitMotion.quick) {
-                if hovering {
-                    hoveredID = favorite.id
-                } else if hoveredID == favorite.id {
-                    hoveredID = nil
-                }
+        withOrbitAnimation(OrbitMotion.quick) {
+            if hovering {
+                hoveredID = favorite.id
+            } else if hoveredID == favorite.id {
+                hoveredID = nil
             }
-            updateExpansion(for: favorite.id, hovering: hovering)
         }
-        .overlay(alignment: expansion(for: favorite, metrics: metrics).growsTrailing ? .leading : .trailing) {
-            expandedLabel(for: favorite, metrics: metrics, shape: shape)
-        }
-
-        // Plain .onTapGesture + .draggable, not sidebarRowDragSource: that catcher breaks both clicking and dragging here.
-        let interactiveTile = Group {
-            #if DEBUG
-            if screenshotModeDragDisabled {
-                base
-            } else {
-                base
-                    .sidebarDragSource(payload) { dragPreview(for: favorite) }
-                    .onTapGesture { env.activateFavorite(favorite, in: spaceID) }
-            }
-            #else
-            base
-                .sidebarDragSource(payload) { dragPreview(for: favorite) }
-                .onTapGesture { env.activateFavorite(favorite, in: spaceID) }
-            #endif
-        }
-
-        return reorderDropDestination(interactiveTile, favorite: favorite)
-            .orbitRightClickMenu { favoriteMenuEntries(for: favorite) }
-            .orbitTooltip(favorite.title)
-            .zIndex(expandedID == favorite.id ? 1 : 0)
+        updateExpansion(for: favorite.id, hovering: hovering)
     }
 
-    private func isExpanded(_ favorite: Favorite) -> Bool {
-        expandedID == favorite.id && draggingID == nil
-    }
-
-    private func expansion(for favorite: Favorite, metrics: FavoritesGridMetrics) -> FavoriteTileExpansion {
-        let column = (favorites.firstIndex { $0.id == favorite.id } ?? 0) % metrics.columnCount
-        let textWidth = (favorite.title as NSString).size(withAttributes: [.font: Self.expandedLabelNSFont]).width
-        let labelWidth = OrbitMetrics.favoriteIconGlyphSize + Self.expandedLabelSpacing + ceil(textWidth) + 2 * Self.expandedLabelPadding
-        return metrics.expansion(forColumn: column, labelWidth: labelWidth)
-    }
-
-    private static let expandedLabelNSFont = NSFont.systemFont(ofSize: 12, weight: .medium)
-    private static let expandedLabelSpacing: CGFloat = 8
-    private static let expandedLabelPadding: CGFloat = 14
     private static let expansionHoverDelay: UInt64 = 350_000_000
-
-    private func expandedLabel(for favorite: Favorite, metrics: FavoritesGridMetrics, shape: RoundedRectangle) -> some View {
-        let expanded = isExpanded(favorite)
-        let layout = expansion(for: favorite, metrics: metrics)
-        return HStack(spacing: Self.expandedLabelSpacing) {
-            faviconImage(favorite, glyphBoxSize: OrbitMetrics.favoriteIconGlyphSize)
-                .frame(width: OrbitMetrics.favoriteIconGlyphSize, height: OrbitMetrics.favoriteIconGlyphSize)
-            Text(favorite.title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.readableForeground)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .opacity(expanded ? 1 : 0)
-            Spacer(minLength: 0)
-        }
-        .padding(.leading, expanded ? Self.expandedLabelPadding : max(0, (metrics.tileWidth - OrbitMetrics.favoriteIconGlyphSize) / 2))
-        .padding(.trailing, expanded ? Self.expandedLabelPadding : 0)
-        .frame(width: expanded ? layout.width : metrics.tileWidth, height: metrics.tileHeight, alignment: .leading)
-        .background {
-            ZStack {
-                shape.fill(.regularMaterial)
-                shape.fill(theme.readableForeground.opacity(0.16))
-            }
-        }
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(theme.readableForeground.opacity(0.12), lineWidth: 1))
-        .shadow(color: .black.opacity(expanded ? 0.22 : 0), radius: 8, y: 3)
-        .opacity(expanded ? 1 : 0)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
 
     private func updateExpansion(for id: UUID, hovering: Bool) {
         expansionTask?.cancel()
@@ -344,32 +285,6 @@ struct FavoritesGridView: View {
             guard !Task.isCancelled else { return }
             withOrbitAnimation(OrbitMotion.standard) { expandedID = id }
         }
-    }
-
-    @ViewBuilder
-    private func tileContent(_ favorite: Favorite) -> some View {
-        let glyph = faviconImage(favorite, glyphBoxSize: OrbitMetrics.favoriteIconGlyphSize)
-            .frame(width: OrbitMetrics.favoriteIconGlyphSize, height: OrbitMetrics.favoriteIconGlyphSize)
-
-        if let countdown = calendarCountdown(for: favorite) {
-            VStack(spacing: 2) {
-                glyph
-                LiveCalendarCountdownPill(text: countdown)
-            }
-        } else {
-            glyph
-        }
-    }
-
-    private func dragPreview(for favorite: Favorite) -> some View {
-        let shape = RoundedRectangle(cornerRadius: OrbitMetrics.favoriteTileCornerRadius, style: .continuous)
-        return ZStack {
-            shape.fill(theme.readableForeground.opacity(0.16))
-            tileContent(favorite)
-        }
-        .frame(width: currentMetrics.tileWidth, height: currentMetrics.tileHeight)
-        .clipShape(shape)
-        .onAppear { beginDragging(favorite.id) }
     }
 
     private func favoriteMenuEntries(for favorite: Favorite) -> [OrbitContextMenuEntry] {
@@ -424,23 +339,6 @@ struct FavoritesGridView: View {
         return LiveCalendarCountdown.text(for: event, now: Date())
     }
 
-    @ViewBuilder
-    private func reorderDropDestination<V: View>(_ content: V, favorite: Favorite) -> some View {
-        #if DEBUG
-        if screenshotModeDragDisabled {
-            content
-        } else {
-            content.sidebarPayloadDropDestination { items, _ in
-                handleTileDrop(items, favorite: favorite)
-            }
-        }
-        #else
-        content.sidebarPayloadDropDestination { items, _ in
-            handleTileDrop(items, favorite: favorite)
-        }
-        #endif
-    }
-
     // Must accept both drop kinds: SwiftUI never re-offers a rejected drop to the ancestor .dropDestination.
     private func handleTileDrop(_ items: [SidebarDragPayload], favorite: Favorite) -> Bool {
         endDragging()
@@ -474,16 +372,6 @@ struct FavoritesGridView: View {
         }
     }
 
-    @ViewBuilder
-    private func faviconImage(_ favorite: Favorite, glyphBoxSize: CGFloat) -> some View {
-        if favorite.customIconIsEmoji, let icon = favorite.customIcon {
-            Text(icon).font(.system(size: glyphBoxSize * favoriteEmojiGlyphScale))
-        } else {
-            FaviconView(url: faviconURL(for: favorite), host: favorite.url.host() ?? favorite.url.absoluteString)
-                .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarFaviconCornerRadius))
-        }
-    }
-
     private func faviconURL(for favorite: Favorite) -> URL? {
         guard let liveTabID = favorite.liveTabID else { return nil }
         return env.tab(liveTabID)?.faviconURL
@@ -497,5 +385,169 @@ struct FavoritesGridView: View {
         ids.remove(at: from)
         ids.insert(draggedID, at: index)
         env.reorderFavorites(ids, in: spaceID)
+    }
+}
+
+private struct FavoriteTile: View, Equatable {
+    var favorite: Favorite
+    var column: Int
+    var metrics: FavoritesGridMetrics
+    var spaceID: SpaceID
+    var theme: SpaceTheme
+    var faviconURL: URL?
+    var countdown: String?
+    var isHovered: Bool
+    var isFlashing: Bool
+    var isDragging: Bool
+    var isExpanded: Bool
+
+    var onHoverChange: (Bool) -> Void
+    var onActivate: () -> Void
+    var onDragPreviewShown: () -> Void
+    var onDropPayloads: ([SidebarDragPayload]) -> Bool
+    var menuEntries: () -> [OrbitContextMenuEntry]
+
+    #if DEBUG
+    @Environment(\.orbitScreenshotModeDragDisabled) private var screenshotModeDragDisabled
+    #endif
+
+    static func == (lhs: FavoriteTile, rhs: FavoriteTile) -> Bool {
+        lhs.favorite == rhs.favorite
+            && lhs.column == rhs.column
+            && lhs.metrics == rhs.metrics
+            && lhs.spaceID == rhs.spaceID
+            && lhs.theme == rhs.theme
+            && lhs.faviconURL == rhs.faviconURL
+            && lhs.countdown == rhs.countdown
+            && lhs.isHovered == rhs.isHovered
+            && lhs.isFlashing == rhs.isFlashing
+            && lhs.isDragging == rhs.isDragging
+            && lhs.isExpanded == rhs.isExpanded
+    }
+
+    private static let expandedLabelNSFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let expandedLabelSpacing: CGFloat = 8
+    private static let expandedLabelPadding: CGFloat = 14
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: OrbitMetrics.favoriteTileCornerRadius, style: .continuous)
+    }
+
+    private var expansion: FavoriteTileExpansion {
+        let textWidth = (favorite.title as NSString).size(withAttributes: [.font: Self.expandedLabelNSFont]).width
+        let labelWidth = OrbitMetrics.favoriteIconGlyphSize + Self.expandedLabelSpacing + ceil(textWidth) + 2 * Self.expandedLabelPadding
+        return metrics.expansion(forColumn: column, labelWidth: labelWidth)
+    }
+
+    var body: some View {
+        let _ = SidebarRowEvaluations.note(favorite.id)
+        interactiveTile
+            .orbitRightClickMenu { menuEntries() }
+            .orbitTooltip(favorite.title)
+    }
+
+    // Plain .onTapGesture + .draggable, not sidebarRowDragSource: that catcher breaks both clicking and dragging here.
+    @ViewBuilder
+    private var interactiveTile: some View {
+        #if DEBUG
+        if screenshotModeDragDisabled {
+            base
+        } else {
+            draggableTile
+        }
+        #else
+        draggableTile
+        #endif
+    }
+
+    private var draggableTile: some View {
+        base
+            .sidebarDragSource(SidebarDragPayload(nodeID: favorite.id, kind: .favorite, spaceID: spaceID)) { dragPreview }
+            .onTapGesture { onActivate() }
+            .sidebarPayloadDropDestination { items, _ in onDropPayloads(items) }
+    }
+
+    private var base: some View {
+        let expansion = self.expansion
+        return ZStack {
+            shape
+                .fill(theme.readableForeground.opacity(isFlashing ? 0.28 : (isHovered ? 0.16 : 0.09)))
+                .overlay(shape.strokeBorder(theme.readableForeground.opacity(isFlashing ? 0.55 : 0.07), lineWidth: isFlashing ? 2 : 1))
+            tileContent
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: metrics.tileHeight)
+        .clipShape(shape)
+        .opacity(isDragging ? 0.35 : 1)
+        .orbitAnimation(OrbitMotion.quick, value: isFlashing)
+        .contentShape(shape)
+        .onHover { onHoverChange($0) }
+        .overlay(alignment: expansion.growsTrailing ? .leading : .trailing) {
+            expandedLabel(width: expansion.width)
+        }
+    }
+
+    private func expandedLabel(width: CGFloat) -> some View {
+        HStack(spacing: Self.expandedLabelSpacing) {
+            faviconImage
+                .frame(width: OrbitMetrics.favoriteIconGlyphSize, height: OrbitMetrics.favoriteIconGlyphSize)
+            Text(favorite.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.readableForeground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .opacity(isExpanded ? 1 : 0)
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, isExpanded ? Self.expandedLabelPadding : max(0, (metrics.tileWidth - OrbitMetrics.favoriteIconGlyphSize) / 2))
+        .padding(.trailing, isExpanded ? Self.expandedLabelPadding : 0)
+        .frame(width: isExpanded ? width : metrics.tileWidth, height: metrics.tileHeight, alignment: .leading)
+        .background {
+            ZStack {
+                shape.fill(.regularMaterial)
+                shape.fill(theme.readableForeground.opacity(0.16))
+            }
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(theme.readableForeground.opacity(0.12), lineWidth: 1))
+        .shadow(color: .black.opacity(isExpanded ? 0.22 : 0), radius: 8, y: 3)
+        .opacity(isExpanded ? 1 : 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var tileContent: some View {
+        let glyph = faviconImage
+            .frame(width: OrbitMetrics.favoriteIconGlyphSize, height: OrbitMetrics.favoriteIconGlyphSize)
+
+        if let countdown {
+            VStack(spacing: 2) {
+                glyph
+                LiveCalendarCountdownPill(text: countdown)
+            }
+        } else {
+            glyph
+        }
+    }
+
+    private var dragPreview: some View {
+        ZStack {
+            shape.fill(theme.readableForeground.opacity(0.16))
+            tileContent
+        }
+        .frame(width: metrics.tileWidth, height: metrics.tileHeight)
+        .clipShape(shape)
+        .onAppear { onDragPreviewShown() }
+    }
+
+    @ViewBuilder
+    private var faviconImage: some View {
+        if favorite.customIconIsEmoji, let icon = favorite.customIcon {
+            Text(icon).font(.system(size: OrbitMetrics.favoriteIconGlyphSize * favoriteEmojiGlyphScale))
+        } else {
+            FaviconView(url: faviconURL, host: favorite.url.host() ?? favorite.url.absoluteString)
+                .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarFaviconCornerRadius))
+        }
     }
 }

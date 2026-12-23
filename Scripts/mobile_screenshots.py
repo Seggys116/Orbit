@@ -39,8 +39,9 @@ RECIPE_PAGE = "https://www.bbcgoodfood.com/recipes/easy-pancakes"
 
 # scene name -> (launch arguments, seconds to let it settle)
 SCENES = {
+    "shortcuts": (["-OrbitScene", "shortcuts", "-OrbitPage", DEFAULT_PAGE], 10.0),
     "page": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 9.0),
-    "tabs": (["-OrbitScene", "tabs"], 4.0),
+    "tabs": (["-OrbitScene", "tabs", "-OrbitPage", DEFAULT_PAGE], 4.0),
     "command": (["-OrbitScene", "command", "-OrbitCommandText", "orbit"], 4.0),
     "start": (["-OrbitScene", "start"], 3.5),
     "temporary": (["-OrbitScene", "temporary"], 3.5),
@@ -129,9 +130,33 @@ def capture(udid: str, path: str, display: str | None) -> bool:
     return simctl(*cmd, check=False).returncode == 0
 
 
+# name -> (scene args, hinge angle, event, settle s). Events need a running app and open hinge; landscape-left gives portrait.
+POSES = {
+    "open-page-landscape": (["-OrbitScene", "collapsed", "-OrbitPage", DEFAULT_PAGE], 180, "portrait", 12.0),
+    "open-sidebar-portrait": (["-OrbitScene", "sidebar", "-OrbitPage", DEFAULT_PAGE], 180, "landscape-left", 12.0),
+    "half-tabletop-portrait": (["-OrbitScene", "sidebar", "-OrbitPage", DEFAULT_PAGE], 120, "landscape-left", 12.0),
+    "half-book-landscape": (["-OrbitScene", "sidebar", "-OrbitPage", DEFAULT_PAGE], 120, "portrait", 12.0),
+}
+
+POSE_HELPER_SOURCE = os.path.join(REPO_ROOT, "Scripts", "duo_pose.m")
+POSE_HELPER = os.path.join(REPO_ROOT, "build", "duo_pose")
+
+
+def build_pose_helper() -> str:
+    """The folding helper, built for the simulator SDK and run inside the simulator."""
+    if os.path.exists(POSE_HELPER) and os.path.getmtime(POSE_HELPER) >= os.path.getmtime(POSE_HELPER_SOURCE):
+        return POSE_HELPER
+    os.makedirs(os.path.dirname(POSE_HELPER), exist_ok=True)
+    run(["xcrun", "--sdk", "iphonesimulator", "clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-fobjc-arc",
+         "-framework", "Foundation", "-framework", "IOKit", POSE_HELPER_SOURCE, "-o", POSE_HELPER])
+    run(["codesign", "-f", "-s", "-", POSE_HELPER])
+    return POSE_HELPER
+
+
 JOURNEYS = {
     # journey -> (scene launch arguments, seconds to record)
     "swipe-tabs": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 15.0),
+    "shortcuts": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 12.0),
     "overview": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 14.0),
     "command": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 13.0),
     "sidebar": (["-OrbitScene", "page", "-OrbitPage", DEFAULT_PAGE], 14.0),
@@ -196,7 +221,10 @@ def main() -> int:
     parser.add_argument("--derived-data", default=os.path.join(REPO_ROOT, "DerivedData-agent"))
     parser.add_argument("--page", help="open this url instead of the default page in the page and sidebar scenes")
     parser.add_argument("--page-fit", choices=["on", "off"], help="force Fit to Screen on or off for the run")
+    parser.add_argument("--extra-settle", type=float, default=0.0, help="seconds added to every scene's settle time, for pages and site icons that load slowly")
+    parser.add_argument("--space", type=int, help="show this space of the demo (0 Personal, 1 Reading, 2 Work, 3 Travel) instead of the first")
     parser.add_argument("--tag", default="", help="suffix added to every file name, e.g. to compare runs")
+    parser.add_argument("--poses", default="", help="comma-separated iPhone Duo inner-screen postures: " + ", ".join(POSES))
     parser.add_argument("--journeys", default="", help="comma-separated journeys to record as video: " + ", ".join(JOURNEYS))
     parser.add_argument("--keep-devices", action="store_true", help="leave the simulators created for the run in place")
     args = parser.parse_args()
@@ -237,6 +265,39 @@ def main() -> int:
                         stem = f"{key}-journey-{journey}-{orientation}{suffix}{tag}"
                         if not record_journey(udid, journey, orientation, args.appearance, args.out, stem, display):
                             failures += 1
+            for pose in [p.strip() for p in args.poses.split(",") if p.strip()]:
+                if pose not in POSES:
+                    raise SystemExit(f"error: unknown pose {pose}")
+                if key != "iphone-duo":
+                    raise SystemExit("error: postures need --devices iphone-duo")
+                pose_args, angle, orient, settle = POSES[pose]
+                if args.page and "-OrbitPage" in pose_args:
+                    pose_args = list(pose_args)
+                    pose_args[pose_args.index("-OrbitPage") + 1] = args.page
+                if args.space is not None:
+                    pose_args = [*pose_args, "-OrbitSpace", str(args.space)]
+                helper = build_pose_helper()
+                simctl("terminate", udid, BUNDLE_ID, check=False)
+                result = simctl("launch", udid, BUNDLE_ID, "-OrbitDemo", "YES", "-OrbitAppearance", args.appearance, *pose_args, check=False)
+                if result.returncode != 0:
+                    print(f"mobile-screenshots: FAILED launch {key} {pose}: {result.stderr.strip()}")
+                    failures += 1
+                    continue
+                time.sleep(4)
+                simctl("spawn", udid, helper, "angle", str(angle), check=False)
+                time.sleep(3)
+                simctl("spawn", udid, helper, "orient", orient, check=False)
+                time.sleep(settle + args.extra_settle)
+                tag = f"-{args.tag}" if args.tag else ""
+                for display in screen_names:
+                    suffix = {"primary": "-outer", "primary-1": "-inner"}.get(display, f"-{display}")
+                    path = os.path.join(args.out, f"{key}-{pose}{suffix}{tag}.png")
+                    if capture(udid, path, display):
+                        print(f"mobile-screenshots: {path}")
+                    else:
+                        print(f"mobile-screenshots: FAILED capture {path}")
+                        failures += 1
+                simctl("spawn", udid, helper, "angle", "0", check=False)
             for scene in [s.strip() for s in args.scenes.split(",") if s.strip()]:
                 if scene not in SCENES:
                     raise SystemExit(f"error: unknown scene {scene}")
@@ -246,6 +307,8 @@ def main() -> int:
                     scene_args[scene_args.index("-OrbitPage") + 1] = args.page
                 if args.page_fit:
                     scene_args = [*scene_args, "-OrbitPageFit", "YES" if args.page_fit == "on" else "NO"]
+                if args.space is not None and "-OrbitSpace" not in scene_args:
+                    scene_args = [*scene_args, "-OrbitSpace", str(args.space)]
                 for orientation in orientations:
                     simctl("terminate", udid, BUNDLE_ID, check=False)
                     launch = ["launch", udid, BUNDLE_ID, "-OrbitDemo", "YES", "-OrbitAppearance", args.appearance,
@@ -255,7 +318,7 @@ def main() -> int:
                         print(f"mobile-screenshots: FAILED launch {key} {scene} {orientation}: {result.stderr.strip()}")
                         failures += 1
                         continue
-                    time.sleep(settle)
+                    time.sleep(settle + args.extra_settle)
                     targets = screen_names if len(screen_names) > 1 else [None]
                     for display in targets:
                         suffix = {"primary": "-outer", "primary-1": "-inner"}.get(display or "", f"-{display}" if display else "")

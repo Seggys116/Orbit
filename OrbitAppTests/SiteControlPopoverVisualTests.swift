@@ -459,22 +459,22 @@ final class SpaceThemeChromeTests: XCTestCase {
         XCTAssertNil(noNeighbour.incomingTheme)
     }
 
-    func test_swipeBlendPublisherInterpolatesWithTheAnimatedTranslation() throws {
+    func test_swipeBlendInterpolatesWithTheAnimatedTranslation() throws {
         let (current, previous, next) = stops()
-        var publisher = SpaceSwipeBlendPublisher(
+        var view = SpaceSwipeBlendView(
             translation: 0, width: 200, isDragging: true, current: current, previous: previous, next: next
         )
 
         var sampled: [Double] = []
         for translation in stride(from: CGFloat(0), through: -200, by: -40) {
-            publisher.animatableData = translation
-            sampled.append(try XCTUnwrap(publisher.blend).incomingWeight)
+            view.animatableData = translation
+            sampled.append(try XCTUnwrap(view.blend).incomingWeight)
         }
 
         let expected = [0, 0.2, 0.4, 0.6, 0.8, 1.0]
         XCTAssertEqual(sampled.count, expected.count)
         for (actual, wanted) in zip(sampled, expected) {
-            XCTAssertEqual(actual, wanted, accuracy: 1e-9, "the published weight must track animatableData frame by frame, not jump to the end state")
+            XCTAssertEqual(actual, wanted, accuracy: 1e-9, "the drawn weight must track animatableData frame by frame, not jump to the end state")
         }
         XCTAssertEqual(sampled, sampled.sorted(), "the weight must rise monotonically through a settle")
     }
@@ -573,23 +573,25 @@ final class SpaceThemeChromeTests: XCTestCase {
         )
     }
 
-    func test_swipeBackgroundIsPublishedThroughTheAnimatablePublisher() throws {
+    func test_swipeBackgroundIsDrawnByTheAnimatableBlendOutsideTheWindowsOwnBody() throws {
         let container = try Self.source("Orbit/UI/Spaces/SpaceSwitchingSidebarContainer.swift")
-        XCTAssertTrue(container.contains("SpaceSwipeBlendPublisher("), "the swipe blend must be published through the animatable modifier")
+        let blend = try Self.source("Orbit/UI/Spaces/SpaceGradientBlendView.swift")
+        XCTAssertTrue(blend.contains("SpaceSwipeBlendView("), "the swipe blend must be drawn by the animatable view, or the background jumps to its end state when the settle starts")
         XCTAssertFalse(
             container.contains(".preference("),
-            "publishing the blend with a bare .preference jumps the window background to its end state when the settle animation starts"
+            "publishing the blend as a preference re-evaluates the whole window on every frame of a swipe"
         )
+        let window = try Self.source("Orbit/UI/Root/BrowserWindowView.swift")
+        XCTAssertFalse(window.contains("spaceSwitch.translation"), "the window's own body must not follow the finger")
         XCTAssertTrue(
             container.contains("withAnimation(Self.settleAnimation, completionCriteria: .logicallyComplete) {\n                translation = settleTarget"),
-            "the settle must animate translation, which is what the publisher interpolates"
+            "the settle must animate translation, which is what the blend interpolates"
         )
         XCTAssertTrue(
             container.contains("OrbitMotion.resolved(OrbitMotion.interactive, reduceMotion: OrbitMotion.prefersReducedMotion)"),
             "the settle animation must stay the interactive spring, dropped only under Reduce Motion"
         )
 
-        let blend = try Self.source("Orbit/UI/Spaces/SpaceGradientBlendView.swift")
         XCTAssertTrue(
             blend.contains("isDarkSurface: theme.isDarkSurface(for: colorScheme)"),
             "the swipe's grain must match the at-rest ThemeBackgroundView grain or it pops when the swipe ends"

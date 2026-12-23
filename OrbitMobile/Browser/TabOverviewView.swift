@@ -230,11 +230,13 @@ private struct SpaceOverviewPage: View {
                             .background(chrome.rowFill, in: .capsule)
                     }
                 }
+                .reorderSectionHighlight(.pinned(space.id), chrome: chrome)
+                .reorderDropZone(space.pinned.isEmpty ? .edge(.pinned(space.id), atStart: true) : .backdrop)
                 if !space.isTemporary, !space.favorites.isEmpty {
                     FavoritesGrid(space: space, chrome: chrome, columns: 4)
                 }
                 if !space.isTemporary, !space.pinned.isEmpty {
-                    SectionLabel(title: "Pinned", chrome: chrome)
+                    PinnedHeading(space: space, chrome: chrome)
                     PinnedList(space: space, chrome: chrome, style: .cards)
                 }
                 if space.isTemporary, today.isEmpty {
@@ -249,9 +251,16 @@ private struct SpaceOverviewPage: View {
             .padding(.bottom, 120)
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
+            .reorderDropZone(.backdrop)
             .animation(MobileMotion.standard, value: FirstSyncCard.isShowing(in: browser))
         }
         .scrollPosition($position)
+        // scrolling to a card also lines up its leading edge, which slides this up-and-down list sideways by its margin.
+        .onScrollGeometryChange(for: CGPoint.self) { geometry in
+            CGPoint(x: geometry.contentOffset.x + geometry.contentInsets.leading, y: geometry.contentOffset.y)
+        } action: { _, offset in
+            if abs(offset.x) > 0.5 { position.scrollTo(point: CGPoint(x: 0, y: offset.y)) }
+        }
         .scrollIndicators(.hidden)
         .safeAreaPadding(.top, 8)
         // while the overview is out of sight, it keeps the active card in view so the page always has a card to
@@ -285,6 +294,8 @@ private struct TodaySection: View {
                     .foregroundStyle(chrome.secondary)
             }
         }
+        .reorderSectionHighlight(.today(space.id), chrome: chrome)
+        .reorderDropZone(.edge(.today(space.id), atStart: true))
         if today.isEmpty {
             Text("Tabs you open today appear here and tidy themselves away after a while.")
                 .font(.footnote)
@@ -297,6 +308,8 @@ private struct TodaySection: View {
 
 // a space's tabs as page-shaped cards.
 struct SpaceTabGrid: View {
+    @Environment(MobileBrowser.self) private var browser
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var space: Space
     var tabs: [Tab]
     var chrome: SpaceChrome
@@ -304,12 +317,16 @@ struct SpaceTabGrid: View {
 
     var body: some View {
         let grid = Array(repeating: GridItem(.flexible(), spacing: 14), count: max(columns, 1))
+        let order = TabReorderSession.shared.arranged(tabs.map(\.id), in: .today(space.id))
         LazyVGrid(columns: grid, spacing: 16) {
-            ForEach(tabs) { tab in
+            ForEach(order.compactMap { browser.store.tab($0) }) { tab in
                 TabCard(tab: tab, space: space, chrome: chrome)
+                    .reorderableTile(tab.id, in: .today(space.id))
                     .id(tab.id)
             }
         }
+        .animation(reduceMotion ? nil : MobileMotion.standard, value: order)
+        .reorderDropZone(.grid(.today(space.id)))
     }
 }
 
@@ -365,6 +382,7 @@ struct ContentAreaOverview: View {
                     }
                 }
                 .padding(20)
+                .reorderDropZone(.backdrop)
             }
             .scrollIndicators(.hidden)
             .foregroundStyle(chrome.foreground)
@@ -438,7 +456,9 @@ private struct TabCard: View {
                 .accessibilityLabel("Close \(tab.displayTitle)")
             }
             .contextMenu { TabMenuItems(tab: tab) }
-            .onDrag { browser.dragItem(for: tab) }
+            .accessibilityAction(named: "Move Up") { browser.move(.tab(tab.id), by: -1) }
+            .accessibilityAction(named: "Move Down") { browser.move(.tab(tab.id), by: 1) }
+            .onDrag { browser.reorderDragItem(for: tab) }
             .modifier(CardHandoffEffect(
                 progress: zoomsIntoCards && isActive ? browser.overviewPullProgress : 1,
                 isHandingOff: zoomsIntoCards && isActive && !reduceMotion

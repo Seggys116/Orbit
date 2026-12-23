@@ -5,6 +5,7 @@ enum SplitLayoutOption: Hashable, CaseIterable {
     case splitRight, splitLeft, splitDown, splitUp
     case movePaneBackward
     case movePaneForward
+    case moveAcrossBackward, moveAcrossForward
     case addSplitTrailing
     case addSplitLeading
     case flipToHorizontal
@@ -14,7 +15,6 @@ enum SplitLayoutOption: Hashable, CaseIterable {
     case expandThisPane
     case shareSplitView
 
-    // axis is nil for a pane not yet in a split; direction words name a direction on screen, and "Move Left" is not one on a stacked split.
     func title(inGroupWith axis: SplitGroup.Axis?) -> String {
         let isStacked = axis == .vertical
         switch self {
@@ -24,6 +24,8 @@ enum SplitLayoutOption: Hashable, CaseIterable {
         case .splitUp: return "Split Up"
         case .movePaneBackward: return isStacked ? "Move Up" : "Move Left"
         case .movePaneForward: return isStacked ? "Move Down" : "Move Right"
+        case .moveAcrossBackward: return isStacked ? "Move Left" : "Move Up"
+        case .moveAcrossForward: return isStacked ? "Move Right" : "Move Down"
         case .addSplitTrailing: return isStacked ? "Add Bottom Split" : "Add Right Split"
         case .addSplitLeading: return isStacked ? "Add Top Split" : "Add Left Split"
         case .flipToHorizontal: return "Convert to Horizontal Split View"
@@ -44,6 +46,8 @@ enum SplitLayoutOption: Hashable, CaseIterable {
         case .splitUp: return "rectangle.tophalf.inset.filled"
         case .movePaneBackward: return isStacked ? "arrow.up.square" : "rectangle.lefthalf.inset.filled.arrow.left"
         case .movePaneForward: return isStacked ? "arrow.down.square" : "rectangle.righthalf.inset.filled.arrow.right"
+        case .moveAcrossBackward: return isStacked ? "arrow.left.square" : "arrow.up.square"
+        case .moveAcrossForward: return isStacked ? "arrow.right.square" : "arrow.down.square"
         case .addSplitTrailing: return isStacked ? "rectangle.bottomhalf.inset.filled" : "rectangle.righthalf.inset.filled"
         case .addSplitLeading: return isStacked ? "rectangle.tophalf.inset.filled" : "rectangle.lefthalf.inset.filled"
         case .flipToHorizontal: return "rectangle.split.2x1"
@@ -64,30 +68,41 @@ enum SplitLayoutOption: Hashable, CaseIterable {
     }
 
     var startsNewGroup: Bool {
-        self == .addSplitTrailing || self == .separateThisTab || self == .shareSplitView
+        self == .splitRight || self == .addSplitTrailing || self == .separateThisTab || self == .shareSplitView
+    }
+
+    private func movement(in axis: SplitGroup.Axis?) -> SplitEdge? {
+        switch self {
+        case .movePaneBackward: axis == .vertical ? .top : .left
+        case .movePaneForward: axis == .vertical ? .bottom : .right
+        case .moveAcrossBackward: axis == .vertical ? .left : .top
+        case .moveAcrossForward: axis == .vertical ? .right : .bottom
+        default: nil
+        }
     }
 
     static func options(forPaneOf tab: Tab, in env: AppEnvironment) -> [SplitLayoutOption] {
-        guard let group = env.splitGroup(for: tab.id) else {
-            return [.splitRight, .splitLeft, .splitDown, .splitUp]
-        }
-        var options: [SplitLayoutOption] = [.movePaneBackward, .movePaneForward]
+        let directions: [Self] = [.splitRight, .splitLeft, .splitDown, .splitUp]
+        guard let group = env.splitGroup(for: tab.id) else { return directions }
+        var options: [Self] = [.movePaneBackward, .movePaneForward, .moveAcrossBackward, .moveAcrossForward]
         if group.tabIDs.count < SplitGroup.maximumPanes {
-            options.append(contentsOf: [.addSplitTrailing, .addSplitLeading])
+            options += directions
+            if group.layout?.isFlat == true { options += [.addSplitTrailing, .addSplitLeading] }
         }
         options.append(.separateThisTab)
-        options.append(group.axis == .horizontal ? .flipToVertical : .flipToHorizontal)
-        options.append(contentsOf: [.separateAllTabs, .expandThisPane])
-        options.append(.shareSplitView)
+        options.append(group.stackAxis(for: tab.id) == .horizontal ? .flipToVertical : .flipToHorizontal)
+        options.append(contentsOf: [.separateAllTabs, .expandThisPane, .shareSplitView])
         return options
     }
 
     static func isEnabled(_ option: SplitLayoutOption, forPaneOf tab: Tab, in env: AppEnvironment) -> Bool {
+        let group = env.splitGroup(for: tab.id)
         switch option {
-        case .movePaneBackward, .movePaneForward:
-            guard let group = env.splitGroup(for: tab.id),
-                  let index = group.tabIDs.firstIndex(of: tab.id) else { return false }
-            return option == .movePaneBackward ? index > 0 : index < group.tabIDs.count - 1
+        case .movePaneBackward, .movePaneForward, .moveAcrossBackward, .moveAcrossForward:
+            guard let group, let edge = option.movement(in: group.stackAxis(for: tab.id)) else { return false }
+            return group.layout?.neighbor(of: tab.id, toward: edge) != nil
+        case .splitRight, .splitLeft, .splitDown, .splitUp, .addSplitTrailing, .addSplitLeading:
+            return (group?.tabIDs.count ?? 1) < SplitGroup.maximumPanes
         case .shareSplitView:
             return !shareItems(forPaneOf: tab, in: env).isEmpty
         default:
@@ -104,16 +119,18 @@ enum SplitLayoutOption: Hashable, CaseIterable {
 
     // Every branch operates on tab.id, never env.activeTabID, so picking an option from an unfocused pane's menu still acts on the pane the menu was opened from.
     static func perform(_ option: SplitLayoutOption, forPaneOf tab: Tab, in env: AppEnvironment) {
+        guard isEnabled(option, forPaneOf: tab, in: env) else { return }
         switch option {
         case .splitRight: startSplit(tab: tab, edge: .right, in: env)
         case .splitLeft: startSplit(tab: tab, edge: .left, in: env)
         case .splitDown: startSplit(tab: tab, edge: .bottom, in: env)
         case .splitUp: startSplit(tab: tab, edge: .top, in: env)
-        case .movePaneBackward: env.movePane(tab.id, by: -1)
-        case .movePaneForward: env.movePane(tab.id, by: 1)
+        case .movePaneBackward, .movePaneForward, .moveAcrossBackward, .moveAcrossForward:
+            if let edge = option.movement(in: env.splitGroup(for: tab.id)?.stackAxis(for: tab.id)) {
+                env.movePane(tab.id, toward: edge)
+            }
         case .addSplitTrailing, .addSplitLeading:
             guard let group = env.splitGroup(for: tab.id) else { return }
-            // Edge stays on the group's own axis: SplitGroup cannot represent a perpendicular pane.
             let edge: SplitEdge
             switch (group.axis, option) {
             case (.horizontal, .addSplitLeading): edge = .left
@@ -125,7 +142,7 @@ enum SplitLayoutOption: Hashable, CaseIterable {
             env.addToSplit(tabID: blankTabID, groupID: group.id, edge: edge)
         case .flipToHorizontal, .flipToVertical:
             guard let group = env.splitGroup(for: tab.id), let axis = option.flipTarget else { return }
-            env.setSplitAxis(axis, forGroup: group.id)
+            env.store.updateSplit(group.id) { $0.convertStack(containing: tab.id, to: axis) }
         case .separateAllTabs:
             guard let group = env.splitGroup(for: tab.id) else { return }
             env.separateAllTabs(group.id)
@@ -154,9 +171,10 @@ enum SplitLayoutOption: Hashable, CaseIterable {
 
     static func menuEntries(forPaneOf tab: Tab, in env: AppEnvironment) -> [OrbitContextMenuEntry] {
         var entries: [OrbitContextMenuEntry] = []
-        let axis = env.splitGroup(for: tab.id)?.axis
+        let group = env.splitGroup(for: tab.id)
+        let axis = group?.stackAxis(for: tab.id)
         for option in options(forPaneOf: tab, in: env) {
-            if option.startsNewGroup {
+            if option.startsNewGroup && !entries.isEmpty {
                 entries.append(.divider())
             }
             entries.append(.item(OrbitContextMenuItem(
@@ -166,7 +184,40 @@ enum SplitLayoutOption: Hashable, CaseIterable {
             ) {
                 perform(option, forPaneOf: tab, in: env)
             }))
+            if option.flipTarget != nil, let group {
+                let presets = SplitPreset.allCases.map { preset in
+                    OrbitContextMenuEntry.item(OrbitContextMenuItem(
+                        title: preset.title, systemImage: preset.symbolName,
+                        isEnabled: preset.supports(group.tabIDs.count)
+                    ) {
+                        env.store.updateSplit(group.id) { $0.apply(preset) }
+                    })
+                }
+                entries.append(.item(OrbitContextMenuItem(title: "Layout", systemImage: "rectangle.3.group", submenu: presets)))
+            }
         }
         return entries
+    }
+}
+
+extension SplitPreset {
+    var title: String {
+        switch self {
+        case .sideBySide: "Side by Side"
+        case .stacked: "Stacked"
+        case .oneAndTwo: "One and Two"
+        case .twoAndOne: "Two and One"
+        case .grid: "Grid"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .sideBySide: "rectangle.split.2x1"
+        case .stacked: "rectangle.split.1x2"
+        case .oneAndTwo: "rectangle.leftthird.inset.filled"
+        case .twoAndOne: "rectangle.rightthird.inset.filled"
+        case .grid: "square.grid.2x2"
+        }
     }
 }

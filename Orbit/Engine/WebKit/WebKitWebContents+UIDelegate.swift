@@ -117,6 +117,8 @@ extension WebKitWebContents {
         navigationState.progress = 0
         let wasFullscreen = extras.isElementFullscreen
         extras.isElementFullscreen = false
+        nativePictureInPicture = nil
+        PictureInPicturePresenter.shared.pageClosed(self)
         mediaState = MediaState(isMuted: mediaState.isMuted)
         // A dead process will not finish the exit animation. Drop the restore so it cannot keep setting frames.
         PaneFrameRestore.arm(self, false)
@@ -130,6 +132,12 @@ extension WebKitWebContents {
     @objc(_webView:webContentProcessDidTerminateWithReason:)
     func webView(_ webView: WKWebView, webContentProcessDidTerminateWithReason reason: Int) {
         webViewWebContentProcessDidTerminate(webView)
+    }
+
+    @objc(_webView:hasVideoInPictureInPictureDidChange:)
+    func webView(_ webView: WKWebView, hasVideoInPictureInPictureDidChange isFloating: Bool) {
+        guard !isClosed else { return }
+        pictureInPictureDidChange(isFloating)
     }
 
     // webkit holds a picture-in-picture window's return until the embedder shows the page
@@ -234,6 +242,8 @@ extension WebKitWebContents {
                 MainActor.assumeIsolated { self?.noteEngineLoading(isLoading: view.isLoading, progress: view.estimatedProgress) }
             },
         ]
+        extras.audioObserver?.invalidate()
+        extras.audioObserver = WebKitAudioObserver(view) { [weak self] in self?.audioDidStartOrStop() }
         // The frame watcher exists only while an exit is being put back. A permanent one
         // runs on every resize and fights a docked inspector for the page frame.
         // Replacing the web view clears the pane, so an in-flight exit has nothing to restore.
@@ -244,7 +254,6 @@ extension WebKitWebContents {
                 PaneFrameRestore.observeFrame(of: self)
             }
         }
-        observeMediaSurfaces()
     }
 }
 

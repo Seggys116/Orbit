@@ -16,6 +16,10 @@ struct PageSurface: View {
         tab.map { WebTabRegistry.loadableURL(for: $0) != nil } ?? false
     }
 
+    private static let pageSwitch = AnyTransition.asymmetric(
+        insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.18))
+    )
+
     var body: some View {
         ZStack {
             if let tab, WebTabRegistry.loadableURL(for: tab) != nil, !browser.showsLivePage(for: tab.id) {
@@ -23,6 +27,8 @@ struct PageSurface: View {
             } else if let tab, WebTabRegistry.loadableURL(for: tab) != nil, let live = browser.webTab(for: tab) {
                 WebContentView(webTab: live, obscuredInsets: webPageRunsUnderBar ? EdgeInsets(top: insets.top, leading: insets.leading, bottom: 0, trailing: insets.trailing) : insets, cameraExclusions: cameraExclusions)
                     .id(tab.id)
+                    .transition(Self.pageSwitch)
+                    .zIndex(browser.pageDepth)
                 if let message = live.state.lastError, !live.state.isLoading {
                     PageErrorView(message: message, url: live.state.url ?? tab.url, retry: { live.load(live.state.url ?? tab.url) })
                         .padding(.top, insets.top)
@@ -30,6 +36,8 @@ struct PageSurface: View {
                 }
                 FirstFrameCover(space: space, tab: tab, state: live.state)
                     .id(tab.id)
+                    .transition(Self.pageSwitch)
+                    .zIndex(browser.pageDepth + 0.5)
                 if let warning = live.state.certificateWarning {
                     CertificateWarningView(warning: warning, answer: { live.answerCertificateWarning(proceed: $0) })
                         .padding(.top, insets.top)
@@ -187,7 +195,11 @@ private struct CertificateWarningView: View {
                 .foregroundStyle(.red)
             Text("This connection isn't private")
                 .font(.headline)
-            Text("Orbit couldn't verify the identity of \(warning.host).")
+            Text(warning.isOutdatedEncryption
+                ? "\(warning.host) uses outdated encryption."
+                : warning.hasChanged
+                    ? "The certificate for \(warning.host) has changed since you approved it."
+                    : "Orbit couldn't verify the identity of \(warning.host).")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -203,6 +215,14 @@ private struct CertificateWarningView: View {
                     .tint(.red)
             }
             .padding(.top, 6)
+            if warning.isRemembered {
+                Text(warning.isOutdatedEncryption
+                    ? "Orbit will remember your choice for \(warning.host)."
+                    : "Orbit will remember your choice for \(warning.host) until its certificate changes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -229,7 +249,7 @@ struct EmptySpaceView: View {
                     FavoritesGrid(space: space, chrome: chrome, columns: 4)
                 }
                 if !space.isTemporary, !space.pinned.isEmpty {
-                    SectionLabel(title: "Pinned", chrome: chrome)
+                    PinnedHeading(space: space, chrome: chrome)
                     PinnedList(space: space, chrome: chrome, style: .cards)
                 }
                 RecentHistory(space: space, chrome: chrome, openingFrom: nil)

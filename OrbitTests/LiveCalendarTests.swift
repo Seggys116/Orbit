@@ -357,6 +357,32 @@ final class LiveCalendarStoreTests: XCTestCase {
         XCTAssertEqual(store.joinURLForActiveMeeting()?.absoluteString, "https://meet.google.com/abc")
     }
 
+    func test_refreshingRunsOnlyWhileTheFeatureIsOn() {
+        let store = LiveCalendarStore()
+        LiveCalendarSettings.isEnabled = false
+        store.startRefreshing(source: source(authorization: .granted, events: []))
+        XCTAssertFalse(store.isRefreshing, "A switched-off feature has nothing to refresh")
+
+        LiveCalendarSettings.isEnabled = true
+        store.startRefreshing(source: source(authorization: .granted, events: []))
+        XCTAssertTrue(store.isRefreshing)
+
+        store.stopRefreshing()
+        XCTAssertFalse(store.isRefreshing)
+    }
+
+    func test_switchingTheFeatureOnStartsRefreshingAndTellsTheRow() async {
+        LiveCalendarSettings.isEnabled = true
+        let store = LiveCalendarStore()
+        let before = store.settingsRevision
+
+        await store.connect(source: source(authorization: .granted, events: []))
+
+        XCTAssertTrue(store.isRefreshing)
+        XCTAssertGreaterThan(store.settingsRevision, before)
+        store.stopRefreshing()
+    }
+
     func test_liveCalendarsShipOff() {
         XCTAssertFalse(LiveCalendarSettings.isEnabled)
     }

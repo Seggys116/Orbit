@@ -63,14 +63,16 @@ final class WebKitPageSurfaceUnitTests: XCTestCase {
         XCTAssertTrue(WebKitWebContents.challengeIsForMainDocument(space("www.google.com"), documentURLs: [typed, redirected]))
     }
 
-    func testEveryAppDeclaresAnAppTransportSecurityExceptionForWebContent() throws {
+    func testEveryAppAllowsInsecureLoadsWithoutANarrowerKeyThatCancelsIt() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         for path in ["Orbit/Resources/Info.plist", "OrbitDemo/Info.plist", "OrbitMobile/Info.plist"] {
             let data = try Data(contentsOf: root.appendingPathComponent(path))
             let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], path)
             let ats = try XCTUnwrap(plist["NSAppTransportSecurity"] as? [String: Any], "\(path) has no App Transport Security entry, so WebKit refuses every http:// page")
             XCTAssertEqual(ats["NSAllowsArbitraryLoads"] as? Bool, true, path)
-            XCTAssertEqual(ats["NSAllowsArbitraryLoadsInWebContent"] as? Bool, true, path)
+            for narrower in ["NSAllowsArbitraryLoadsInWebContent", "NSAllowsArbitraryLoadsForMedia", "NSAllowsLocalNetworking"] {
+                XCTAssertNil(ats[narrower], "\(path): \(narrower) makes the system ignore NSAllowsArbitraryLoads, so http requests outside a page fail with -1022")
+            }
         }
     }
 

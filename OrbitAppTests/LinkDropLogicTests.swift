@@ -53,10 +53,15 @@ final class LinkDropLogicTests: XCTestCase {
 
     func test_edgeBandBoundary_isInclusiveInsideAndExclusiveOutside() {
         let band = LinkDropLogic.edgeBand(forLength: size.width)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: band, y: 1), in: size, splitAxis: nil, splitAllowed: true), .left)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: band + 1, y: 1), in: size, splitAxis: nil, splitAllowed: true), .center)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: size.width - band, y: 1), in: size, splitAxis: nil, splitAllowed: true), .right)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: size.width - band - 1, y: 1), in: size, splitAxis: nil, splitAllowed: true), .center)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: band, y: 300), in: size, splitAxis: nil, splitAllowed: true), .left)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: band + 1, y: 300), in: size, splitAxis: nil, splitAllowed: true), .center)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: size.width - band, y: 300), in: size, splitAxis: nil, splitAllowed: true), .right)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: size.width - band - 1, y: 300), in: size, splitAxis: nil, splitAllowed: true), .center)
+    }
+
+    func test_linkDropAtTopOrBottomOfStandalonePane() {
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 500, y: 1), in: size, splitAxis: nil, splitAllowed: true), .top)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 500, y: 599), in: size, splitAxis: nil, splitAllowed: true), .bottom)
     }
 
     func test_edgeBand_scalesWithWidthAndNeverExceedsFortyPercent() {
@@ -79,12 +84,12 @@ final class LinkDropLogicTests: XCTestCase {
     func test_verticalSplitGroup_usesTopAndBottomBands() {
         XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 5, y: 5), in: size, splitAxis: .vertical, splitAllowed: true), .top)
         XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 5, y: 595), in: size, splitAxis: .vertical, splitAllowed: true), .bottom)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 5, y: 300), in: size, splitAxis: .vertical, splitAllowed: true), .center)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 5, y: 300), in: size, splitAxis: .vertical, splitAllowed: true), .left)
     }
 
     func test_horizontalSplitGroup_usesLeftAndRightBands() {
         XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 5, y: 300), in: size, splitAxis: .horizontal, splitAllowed: true), .left)
-        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 500, y: 5), in: size, splitAxis: .horizontal, splitAllowed: true), .center)
+        XCTAssertEqual(LinkDropLogic.zone(at: CGPoint(x: 500, y: 5), in: size, splitAxis: .horizontal, splitAllowed: true), .top)
     }
 
     func test_splitAllowed_respectsMaximumPaneCount() {

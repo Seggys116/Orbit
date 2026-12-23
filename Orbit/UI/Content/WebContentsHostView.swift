@@ -3,14 +3,86 @@ import SwiftUI
 import UniformTypeIdentifiers
 import OSLog
 
-/// A page that a pane shows must be declared visible to WebKit, or it paints nothing and its loads are slowed as a hidden page's are. The declaration is made by events (a pane building, a window change, a tab swap), and a missed one leaves a grey pane that only an unrelated event, such as opening the inspector, puts right. This is the check that does not depend on an event.
+/// A page that a pane shows must be declared visible to WebKit, or it paints nothing and its loads are slowed as a hidden page's are. The declaration is made by events (a pane building, a window change, a tab swap), and a missed one leaves a grey pane that only an unrelated event, such as opening the inspector, puts right. This is the check that follows each such event a few times and puts a missed declaration right.
 enum PageVisibilityWatchdog {
-    static let interval: TimeInterval = 1.5
+    /// Counted from the event that asked for the checks. After the last one nothing runs until the next event.
+    static let checkDelays: [TimeInterval] = [0.25, 1.5, 5]
 
-    /// Whether a page its pane owns and shows in an on-screen window has been left declared hidden, or was never declared at all.
-    static func needsRepair(declaredVisible: Bool?, viewIsHidden: Bool, paneIsShowingIt: Bool) -> Bool {
-        guard paneIsShowingIt else { return false }
-        return declaredVisible != true || viewIsHidden
+    /// Whether a page its pane owns and shows in an on-screen window has been left declared hidden or see-through, or was never declared at all. One fading out is on its way to being hidden and is left alone.
+    static func needsRepair(
+        declaredVisible: Bool?, viewIsHidden: Bool, paneIsShowingIt: Bool, alphaValue: CGFloat = 1, isFadingOut: Bool = false
+    ) -> Bool {
+        guard paneIsShowingIt, !isFadingOut else { return false }
+        return declaredVisible != true || viewIsHidden || alphaValue < 1
+    }
+}
+
+/// Runs a check a few times after each trigger, one timer at a time, and holds none in between.
+@MainActor
+final class PageVisibilityCheckSequence {
+    private struct Subject: Equatable {
+        let page: UUID
+        let host: UUID
+    }
+
+    private let delays: [TimeInterval]
+    private var subject: Subject?
+    private var check: (() -> Void)?
+    private var isInWindow = false
+    private var timer: Timer?
+
+    init(delays: [TimeInterval] = PageVisibilityWatchdog.checkDelays) {
+        self.delays = delays
+    }
+
+    deinit { timer?.invalidate() }
+
+    var isQuiet: Bool { timer == nil }
+
+    /// A SwiftUI update that changes neither the page nor the host does not start the checks again.
+    func watch(page: UUID, host: UUID, check: @escaping () -> Void) {
+        let incoming = Subject(page: page, host: host)
+        guard subject != incoming else { return }
+        subject = incoming
+        self.check = check
+        restart()
+    }
+
+    func joinWindow() {
+        isInWindow = true
+        restart()
+    }
+
+    func leaveWindow() {
+        isInWindow = false
+        cancel()
+    }
+
+    func restart() {
+        cancel()
+        guard isInWindow, check != nil else { return }
+        schedule(0)
+    }
+
+    private func cancel() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func schedule(_ index: Int) {
+        guard index < delays.count else { return }
+        let wait = delays[index] - (index > 0 ? delays[index - 1] : 0)
+        let next = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fire(index) }
+        }
+        next.tolerance = wait * 0.1
+        timer = next
+    }
+
+    private func fire(_ index: Int) {
+        timer = nil
+        schedule(index + 1)
+        check?()
     }
 }
 
@@ -18,22 +90,37 @@ private final class WebContentsHostContainerView: NSView {
     // Re-runs the embed on window join/leave: SwiftUI builds a representable's view detached, so joining a window is the first reliable on-screen signal.
     var windowDidChange: (() -> Void)?
 
-    /// Runs while the container is in a window. See PageVisibilityWatchdog.
-    var watchdog: (() -> Void)? {
-        didSet { restartWatchdogTimer() }
-    }
-    private var watchdogTimer: Timer?
+    let visibilityChecks = PageVisibilityCheckSequence()
+    private var visibilityObservers: [NSObjectProtocol] = []
 
-    private func restartWatchdogTimer() {
-        watchdogTimer?.invalidate()
-        watchdogTimer = nil
-        guard watchdog != nil, window != nil else { return }
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: PageVisibilityWatchdog.interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.watchdog?() }
+    private func followWindow() {
+        for observer in visibilityObservers { NotificationCenter.default.removeObserver(observer) }
+        visibilityObservers.removeAll()
+        guard let window else {
+            visibilityChecks.leaveWindow()
+            return
         }
+        let triggers: [(Notification.Name, AnyObject?)] = [
+            (NSWindow.didBecomeKeyNotification, window),
+            (NSWindow.didChangeOcclusionStateNotification, window),
+            (NSWindow.didDeminiaturizeNotification, window),
+            (NSApplication.didBecomeActiveNotification, nil),
+        ]
+        visibilityObservers = triggers.map { name, object in
+            NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    // Being covered needs no check; coming back into view does.
+                    guard let self, self.window?.occlusionState.contains(.visible) == true else { return }
+                    self.visibilityChecks.restart()
+                }
+            }
+        }
+        visibilityChecks.joinWindow()
     }
 
-    deinit { watchdogTimer?.invalidate() }
+    deinit {
+        for observer in visibilityObservers { NotificationCenter.default.removeObserver(observer) }
+    }
 
     private var placeholderColor: NSColor?
 
@@ -59,7 +146,7 @@ private final class WebContentsHostContainerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        restartWatchdogTimer()
+        followWindow()
         windowDidChange?()
     }
 
@@ -74,7 +161,7 @@ private final class WebContentsHostContainerView: NSView {
 
 /// One page a pane has shown. The page, and a docked inspector beside it, sit inside, so hiding the slot hides both.
 /// Hidden slots stay in the window: showing the page again is an unhide, not a window re-join that restarts compositing.
-private final class PageSlotView: NSView {
+final class PageSlotView: NSView {
     // Hidden pages kept per pane beyond the one on screen. A tab inside this window is un-hidden on switch; an older one is re-embedded and re-composited, which is the slow, variable swap.
     static let warmPageLimit = 8
 
@@ -83,6 +170,8 @@ private final class PageSlotView: NSView {
     let contentsID: UUID
     weak var contents: (any WebContents)?
     private(set) var lastShown: UInt64 = 0
+    /// The Space this page was last shown in.
+    var spaceID: SpaceID?
 
     init(contents: any WebContents, frame: NSRect) {
         contentsID = contents.id
@@ -107,6 +196,124 @@ private final class PageSlotView: NSView {
         if superview === self { return true }
         if let host = superview as? InspectorDockHost, host.superview === self { return true }
         return false
+    }
+
+    // MARK: - Fading out
+
+    static let fadeDuration: TimeInterval = 0.12
+    /// The longest this page waits, still opaque, for the one replacing it to paint.
+    static let longestPaintWait: Duration = .milliseconds(150)
+    static let fadeKey = "orbit.pageFade"
+
+    private(set) var isFadingOut = false
+    private var fadeTask: Task<Void, Never>?
+    private var suspendedTracking: [(view: NSView, areas: [NSTrackingArea])] = []
+
+    /// How opaque the slot is drawn when nothing is fading it. Anything below 1 on a shown page is a fault.
+    var restingAlpha: CGFloat {
+        !isFadingOut && layer?.animation(forKey: Self.fadeKey) != nil ? 0 : alphaValue
+    }
+
+    /// Fades over the page that replaces it. The fade is a layer animation, so alphaValue is 1 throughout and no interruption can leave the page invisible.
+    func fadeOut(whenPainted painted: @escaping @MainActor () async -> Void, then finish: @escaping @MainActor () -> Void) {
+        endFade()
+        isFadingOut = true
+        suspendTracking(in: self)
+        // Above the incoming page by layer alone: reordering subviews could re-host the page.
+        layer?.zPosition = 1
+        fadeTask = Task { [weak self] in
+            await Self.wait(for: painted, atMost: Self.longestPaintWait)
+            guard !Task.isCancelled, let self else { return }
+            self.layer?.add(Self.makeFade(), forKey: Self.fadeKey)
+            try? await Task.sleep(for: .seconds(Self.fadeDuration))
+            self.finishFade(finish)
+        }
+    }
+
+    private static func makeFade() -> CABasicAnimation {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = fadeDuration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        // Held at its end until the slot is hidden, or the page would flash back for a frame.
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        return fade
+    }
+
+    /// Back to an ordinary opaque slot at once. Whether it is then shown or hidden is the caller's to say.
+    func endFade() {
+        fadeTask?.cancel()
+        fadeTask = nil
+        layer?.removeAnimation(forKey: Self.fadeKey)
+        if alphaValue != 1 { alphaValue = 1 }
+        guard isFadingOut else { return }
+        isFadingOut = false
+        layer?.zPosition = 0
+        for (view, areas) in suspendedTracking {
+            for area in areas where !view.trackingAreas.contains(area) { view.addTrackingArea(area) }
+        }
+        suspendedTracking = []
+    }
+
+    private func finishFade(_ finish: @MainActor () -> Void) {
+        guard !Task.isCancelled, isFadingOut else { return }
+        endFade()
+        finish()
+    }
+
+    private static func wait(for event: @escaping @MainActor () async -> Void, atMost limit: Duration) async {
+        let (signal, continuation) = AsyncStream<Void>.makeStream()
+        Task { @MainActor in
+            await event()
+            continuation.finish()
+        }
+        let timeout = Task {
+            try? await Task.sleep(for: limit)
+            continuation.finish()
+        }
+        for await _ in signal {}
+        timeout.cancel()
+    }
+
+    // Tracking areas deliver pointer moves and cursor updates whatever hitTest answers.
+    private func suspendTracking(in view: NSView) {
+        let areas = view.trackingAreas
+        if !areas.isEmpty {
+            suspendedTracking.append((view, areas))
+            for area in areas { view.removeTrackingArea(area) }
+        }
+        for subview in view.subviews { suspendTracking(in: subview) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { isFadingOut ? nil : super.hitTest(point) }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        isFadingOut ? false : super.performKeyEquivalent(with: event)
+    }
+
+    override func isAccessibilityHidden() -> Bool { isFadingOut || super.isAccessibilityHidden() }
+
+    override func accessibilityChildren() -> [Any]? { isFadingOut ? [] : super.accessibilityChildren() }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? { isFadingOut ? nil : super.accessibilityHitTest(point) }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        super.viewWillMove(toSuperview: newSuperview)
+        if newSuperview == nil { endFade() }
+    }
+
+    // The page is being taken by another window, fullscreen or picture in picture.
+    override func willRemoveSubview(_ subview: NSView) {
+        super.willRemoveSubview(subview)
+        guard isFadingOut, let page = contents?.view, page.isDescendant(of: subview) else { return }
+        endFade()
+        // Hidden only once the page has left: a page that leaves a hidden view is never told it is visible again.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contents.map({ self.holds($0) }) != true else { return }
+            self.isHidden = true
+        }
     }
 }
 
@@ -283,20 +490,24 @@ struct LiveWebContentsHostView: NSViewRepresentable {
 
     private static let presentationLogger = Logger(subsystem: "com.orbit.browser", category: "PagePresentation")
 
-    /// Re-pointed on every update so it always checks the page this pane is showing now.
+    /// Offered on every update so it always checks the page this pane is showing now.
     private func installWatchdog(on container: WebContentsHostContainerView) {
         let page = contents
         let host = hostID
-        container.watchdog = { [weak container] in
-            guard let container, let window = container.window, window.isVisible, !container.isHiddenOrHasHiddenAncestor,
+        container.visibilityChecks.watch(page: page.id, host: host) { [weak container, weak page] in
+            guard let container, let page, let window = container.window, window.isVisible, !container.isHiddenOrHasHiddenAncestor,
                   container.bounds.width > 1, container.bounds.height > 1,
                   WebContentsPresentation.shared.isOwner(host, of: page),
                   let slot = container.subviews.compactMap({ $0 as? PageSlotView }).first(where: { $0.contentsID == page.id && $0.contents === page }),
                   slot.holds(page), !slot.isHidden,
                   let engineView = page as? WebKitWebContents else { return }
             let declared = engineView.declaredVisibility
-            guard PageVisibilityWatchdog.needsRepair(declaredVisible: declared, viewIsHidden: engineView.view.isHidden, paneIsShowingIt: true) else { return }
-            Self.presentationLogger.error("A page this pane shows was declared \(String(describing: declared), privacy: .public) with its view hidden \(engineView.view.isHidden, privacy: .public); declaring it visible again")
+            guard PageVisibilityWatchdog.needsRepair(
+                declaredVisible: declared, viewIsHidden: engineView.view.isHidden, paneIsShowingIt: true,
+                alphaValue: slot.restingAlpha, isFadingOut: slot.isFadingOut
+            ) else { return }
+            Self.presentationLogger.error("A page this pane shows was declared \(String(describing: declared), privacy: .public) with its view hidden \(engineView.view.isHidden, privacy: .public) and opacity \(slot.restingAlpha, privacy: .public); declaring it visible again")
+            slot.endFade()
             engineView.view.isHidden = false
             engineView.setVisible(true)
             engineView.view.needsDisplay = true
@@ -330,7 +541,11 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         guard container.window != nil else {
             // Warm pages leave the window with the container; only pages still in it are told, never one another pane holds.
             for slot in pageSlots(in: container) {
-                if let page = slot.contents, slot.holds(page) { page.setVisible(false) }
+                if slot.isFadingOut {
+                    conceal(slot)
+                } else if let page = slot.contents, slot.holds(page) {
+                    page.setVisible(false)
+                }
             }
             return
         }
@@ -349,10 +564,13 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         }
         let slot: PageSlotView
         let isNewlyShown: Bool
+        var isReturning = false
         // The page sits in an InspectorDockHost inside its slot; treating that as "not embedded" rebuilt the host on every SwiftUI update.
         if let held = pageSlot(for: contents, in: container) {
             slot = held
-            isNewlyShown = held.isHidden
+            isReturning = held.isFadingOut
+            isNewlyShown = held.isHidden || isReturning
+            if isReturning { held.endFade() }
             if held.isHidden {
                 reveal(held, in: container)
             } else if joinedWindow || container.window == nil {
@@ -367,10 +585,13 @@ struct LiveWebContentsHostView: NSViewRepresentable {
             slot = addSlot(for: contents, in: container)
             embed(contents.view, in: slot, container: container)
         }
-        if isNewlyShown { slot.markShown() }
-        concealPages(otherThan: slot, in: container)
-        evictColdPages(in: container)
         let tabID = environment?.tabID(for: contents)
+        slot.spaceID = tabID.flatMap { environment?.tab($0)?.spaceID }
+        let hasBeenShown = slot.lastShown > 0
+        if isNewlyShown { slot.markShown() }
+        // A page caught on its way out comes back as it was; the one it covered never got to be the picture on screen.
+        concealPages(otherThan: slot, in: container, switched: isNewlyShown, mayFade: !isReturning, hasBeenShown: hasBeenShown)
+        evictColdPages(in: container)
         installDropCatcherIfNeeded(in: container, tabID: tabID)
         installLinkDropCatcherIfNeeded(in: container, tabID: tabID)
         installOverlayIfNeeded(in: container)
@@ -420,18 +641,52 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         contents.setVisible(true)
     }
 
-    private func concealPages(otherThan shown: PageSlotView, in container: NSView) {
-        // A fullscreen page's slot holds only WebKit's placeholder, so it is hidden too but the page is not told.
+    private func concealPages(
+        otherThan shown: PageSlotView, in container: NSView, switched: Bool, mayFade: Bool, hasBeenShown: Bool
+    ) {
         for slot in pageSlots(in: container) where slot !== shown && !slot.isHidden {
-            guard let page = slot.contents else { continue }
+            guard let outgoing = slot.contents else { continue }
+            if slot.isFadingOut {
+                // Another switch ends it; an ordinary SwiftUI update leaves it to finish.
+                if switched { conceal(slot) }
+                continue
+            }
             // Hiding the first responder hands focus to the next key view; leaving it with the window matches the page being removed.
             if let window = container.window, let responder = window.firstResponder as? NSView, responder.isDescendant(of: slot) {
                 window.makeFirstResponder(nil)
             }
-            slot.autoresizingMask = []
-            slot.isHidden = true
-            if slot.holds(page) { page.setVisible(false) }
+            let changesSpace = slot.spaceID != nil && shown.spaceID != nil && slot.spaceID != shown.spaceID
+            guard mayFade, changesSpace, container.window != nil, slot.holds(outgoing) else {
+                conceal(slot)
+                continue
+            }
+            slot.fadeOut(whenPainted: { [weak incoming = contents] in
+                guard let incoming else { return }
+                // A page never shown here and still loading has nothing to show yet, so the wait runs to its limit.
+                if !hasBeenShown, incoming.navigationState.isLoading {
+                    try? await Task.sleep(for: PageSlotView.longestPaintWait)
+                } else {
+                    // WebKit answers a snapshot only after the page's next frame is ready.
+                    _ = await incoming.capturePreview(rect: CGRect(x: 0, y: 0, width: 1, height: 1), size: CGSize(width: 1, height: 1))
+                }
+            }, then: { [weak slot, weak container] in
+                guard let slot else { return }
+                conceal(slot)
+                if let container { evictColdPages(in: container) }
+            })
         }
+    }
+
+    // A fullscreen page's slot holds only WebKit's placeholder, so it is hidden too but the page is not told.
+    private func conceal(_ slot: PageSlotView) {
+        slot.endFade()
+        guard let page = slot.contents, !page.isClosed else {
+            slot.removeFromSuperview()
+            return
+        }
+        slot.autoresizingMask = []
+        slot.isHidden = true
+        if slot.holds(page) { page.setVisible(false) }
     }
 
     private func evictColdPages(in container: NSView) {

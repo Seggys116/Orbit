@@ -164,28 +164,34 @@ final class BackgroundTabRendererPolicyTests: XCTestCase {
         XCTAssertNotNil(env.webContents[loadingTabID])
     }
 
-    // MARK: - The three triggers
+    // MARK: - Idleness and the budget
 
-    func testTheInactivitySweepSuspendsOnlyTabsLeftAloneForAPeriod() {
+    func testATabIsNeverReleasedForSittingIdle() {
         let (env, _) = makeEnvironment()
         let spaceID = firstSpaceID(env)
-        let recentlyRead = makeLiveTab(
-            env, in: spaceID, url: "https://example.com/recent",
-            idleSeconds: AppEnvironment.inactivitySuspendThreshold / 4
-        )
-        let abandoned = makeLiveTab(
-            env, in: spaceID, url: "https://example.com/abandoned",
-            idleSeconds: AppEnvironment.inactivitySuspendThreshold * 2
-        )
+        let abandoned = (0..<20).map {
+            makeLiveTab(env, in: spaceID, url: "https://example.com/\($0)", idleSeconds: 90 * 24 * 3600)
+        }
 
-        let released = env.runInactivitySweep()
+        // Every pass that runs without memory pressure: a new page being adopted, and a tab switch.
+        let opened = makeLiveTab(env, in: spaceID, url: "https://example.com/new", idleSeconds: 0)
+        env.activateTab(opened)
 
-        XCTAssertEqual(released, [abandoned], "the tab left alone past the period is suspended")
-        XCTAssertNil(env.webContents[abandoned])
-        XCTAssertEqual(env.store.tab(abandoned)?.isUnloaded, true)
-        XCTAssertNotNil(
-            env.webContents[recentlyRead],
-            "a tab read well inside the period has not been inactive for one"
+        for tabID in abandoned {
+            XCTAssertNotNil(env.webContents[tabID], "a tab left alone for three months lost its page with memory to spare")
+            XCTAssertEqual(env.store.tab(tabID)?.isUnloaded, false)
+        }
+    }
+
+    func testTheBudgetGrowsWithMemoryAndNeverFallsBelowItsFloor() {
+        let gigabyte: UInt64 = 1 << 30
+        XCTAssertEqual(AppEnvironment.rendererBudget(forPhysicalMemory: 0), 32)
+        XCTAssertEqual(AppEnvironment.rendererBudget(forPhysicalMemory: 8 * gigabyte), 32)
+        XCTAssertEqual(AppEnvironment.rendererBudget(forPhysicalMemory: 16 * gigabyte), 48)
+        XCTAssertEqual(AppEnvironment.rendererBudget(forPhysicalMemory: 64 * gigabyte), 192)
+        XCTAssertEqual(
+            makeEnvironment().0.liveRendererBudget,
+            AppEnvironment.rendererBudget(forPhysicalMemory: ProcessInfo.processInfo.physicalMemory)
         )
     }
 
@@ -205,7 +211,72 @@ final class BackgroundTabRendererPolicyTests: XCTestCase {
         XCTAssertTrue(contents.isClosed, "the page must be closed, not just dropped from the map")
     }
 
-    // MARK: - The other two triggers
+    // MARK: - Memory pressure
+
+    func testAWarningTakesAtMostTwoLongIdleTabsColdestFirst() {
+        let (env, _) = makeEnvironment()
+        let spaceID = firstSpaceID(env)
+        let warm = makeLiveTab(env, in: spaceID, url: "https://example.com/warm", idleSeconds: 29 * 60)
+        let cool = makeLiveTab(env, in: spaceID, url: "https://example.com/cool", idleSeconds: 40 * 60)
+        let coldest = makeLiveTab(env, in: spaceID, url: "https://example.com/coldest", idleSeconds: 9000)
+        let cold = makeLiveTab(env, in: spaceID, url: "https://example.com/cold", idleSeconds: 6000)
+
+        env.handleMemoryPressure(.warning)
+
+        XCTAssertNil(env.webContents[coldest])
+        XCTAssertNil(env.webContents[cold])
+        XCTAssertNotNil(env.webContents[cool], "one warning took more than two tabs")
+
+        env.handleMemoryPressure(.warning)
+
+        XCTAssertNil(env.webContents[cool])
+        XCTAssertNotNil(env.webContents[warm], "a tab used in the last half hour was taken at warning level")
+        XCTAssertFalse(env.isUnderCriticalMemoryPressure, "a warning must not start the repeating rounds")
+    }
+
+    func testCriticalTakesAQuarterColdestFirstAndRepeatsUntilTheLevelDrops() async throws {
+        let (env, _) = makeEnvironment()
+        env.criticalPressureRoundInterval = .milliseconds(150)
+        let spaceID = firstSpaceID(env)
+        let coldestFirst = (0..<8).map {
+            makeLiveTab(env, in: spaceID, url: "https://example.com/\($0)", idleSeconds: 9000 - Double($0) * 1000)
+        }
+
+        env.handleMemoryPressure(.critical)
+
+        XCTAssertEqual(coldestFirst.filter { env.webContents[$0] == nil }, Array(coldestFirst.prefix(2)), "the first round takes the coldest quarter and no more")
+        XCTAssertTrue(env.isUnderCriticalMemoryPressure)
+
+        try await waitUntil("another round") { env.webContents[coldestFirst[2]] == nil }
+        env.handleMemoryPressure(.normal)
+        let afterTheDrop = coldestFirst.filter { env.webContents[$0] != nil }
+        XCTAssertFalse(env.isUnderCriticalMemoryPressure, "no timer may outlive critical pressure")
+        XCTAssertFalse(afterTheDrop.isEmpty, "precondition: the level dropped before every tab was taken")
+
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(coldestFirst.filter { env.webContents[$0] != nil }, afterTheDrop, "a round ran after the level dropped")
+    }
+
+    func testAWarningAfterCriticalEndsTheRounds() {
+        let (env, _) = makeEnvironment()
+        env.handleMemoryPressure(.critical)
+        XCTAssertTrue(env.isUnderCriticalMemoryPressure)
+
+        env.handleMemoryPressure(.warning)
+
+        XCTAssertFalse(env.isUnderCriticalMemoryPressure)
+    }
+
+    func testCriticalTakesTabsWithUnsavedInputOnlyAfterEveryOther() {
+        let (env, _) = makeEnvironment()
+        let spaceID = firstSpaceID(env)
+        let form = makeLiveTab(env, in: spaceID, url: "https://example.com/form", idleSeconds: 9000)
+        let clean = makeLiveTab(env, in: spaceID, url: "https://example.com/clean", idleSeconds: 60)
+        env.tabsHoldingUnsavedInput = [form]
+
+        XCTAssertEqual(env.releaseBackgroundRenderers(.memoryPressureCritical), [clean], "a half-filled form went before a tab with nothing to lose")
+        XCTAssertEqual(env.releaseBackgroundRenderers(.memoryPressureCritical), [form])
+    }
 
     func testWarningPressureSparesARecentlyUsedTabAndCriticalDoesNot() {
         let (env, _) = makeEnvironment()
@@ -228,6 +299,7 @@ final class BackgroundTabRendererPolicyTests: XCTestCase {
         let tabID = makeLiveTab(env, in: spaceID, url: "https://example.com/x", idleSeconds: 1)
 
         env.handleMemoryPressure(.critical)
+        defer { env.handleMemoryPressure(.normal) }
 
         XCTAssertNil(env.webContents[tabID], "a critical event frees eligible tabs regardless of idle time")
         XCTAssertEqual(env.store.tab(tabID)?.isUnloaded, true)
@@ -322,12 +394,11 @@ final class BackgroundTabRendererPolicyTests: XCTestCase {
 
         let warned = env.releaseBackgroundRenderers(.memoryPressureWarning(idleThreshold: 0))
         XCTAssertFalse(warned.contains(scenario.current), "a memory warning freed a page with something typed into it")
-        let swept = env.runInactivitySweep(now: Date().addingTimeInterval(24 * 3600))
-        XCTAssertFalse(swept.contains(scenario.current), "the inactivity sweep freed a page with something typed into it")
         XCTAssertNotNil(env.webContents[scenario.current])
 
-        let critical = env.releaseBackgroundRenderers(.memoryPressureCritical)
-        XCTAssertTrue(critical.contains(scenario.current), "with the system about to run out of memory nothing is spared")
+        var critical: [TabID] = []
+        while case let round = env.releaseBackgroundRenderers(.memoryPressureCritical), !round.isEmpty { critical += round }
+        XCTAssertEqual(critical.last, scenario.current, "with the system about to run out of memory nothing is spared, but the form goes last")
     }
 
     func testATabLeftWithACleanPageIsFreedLikeAnyOther() async throws {

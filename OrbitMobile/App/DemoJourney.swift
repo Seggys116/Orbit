@@ -11,6 +11,8 @@ enum DemoJourney: String {
     case collapseSidebar = "collapse-sidebar"
     case swipeNewTab = "swipe-new-tab"
     case swipeTabsRapid = "swipe-tabs-rapid"
+    case shortcuts
+    case measureSwitching = "measure-switching"
 
     @MainActor
     func run(on browser: MobileBrowser, width: CGFloat) async {
@@ -83,6 +85,18 @@ enum DemoJourney: String {
                 browser.commitBarSwipe(toward: forward ? 1 : -1, velocity: forward ? -1400 : 1400)
                 try? await Task.sleep(for: .seconds(0.45))
             }
+        case .measureSwitching:
+            await SwitchingBenchmark.run(on: browser)
+        case .shortcuts:
+            // up through reload, share, copy link and find on page, each held for a moment, then back down to cancel.
+            var travel: CGFloat = 0
+            for target: CGFloat in [65, 131, 197, 263] {
+                await drag(from: travel, to: target, duration: 0.45) { browser.shortcutPull = $0 }
+                travel = target
+                try? await Task.sleep(for: .seconds(1))
+            }
+            await drag(from: travel, to: 10, duration: 0.4) { browser.shortcutPull = $0 }
+            withAnimation(MobileMotion.morph) { browser.shortcutPull = nil }
         case .collapseSidebar:
             withAnimation(MobileMotion.standard) { browser.isSidebarCollapsed = true }
             try? await Task.sleep(for: .seconds(2.5))

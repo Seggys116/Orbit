@@ -18,14 +18,16 @@ final class TabSnapshots {
     // tabs drawn before the prune finished, read first once it has.
     @ObservationIgnored private var wanted: [TabID] = []
     @ObservationIgnored private var reading: Set<TabID> = []
-    // the colour each tab's chrome was last tinted, kept with its snapshot so a tab whose page has not loaded yet
-    // still slides in and opens in its own colour.
+    // the part of `reading` nothing has asked to draw yet.
+    @ObservationIgnored private var prefetching: Set<TabID> = []
+    // counts a tab's closes, so a picture still being taken when it closed is not kept.
+    @ObservationIgnored private var closes: [TabID: Int] = [:]
+    // last chrome tint per tab, saved so a tab whose page has not loaded yet still opens in its own colour.
     @ObservationIgnored private var colors: [TabID: UIColor] = [:]
     @ObservationIgnored private var colorSavePending = false
     private let capacity = 40
 
-    // points the store at its folder, drops files for tabs that no longer exist or have gone stale, and reads the
-    // saved snapshots back in the background: the ones already on screen first, then the newest, each shown as it lands.
+    // prunes dead and stale files, then reads snapshots back in the background: on-screen ones first, then newest.
     func configure(directory: URL, liveTabs: Set<TabID>) {
         // this runs before any window exists, where the trait scale can still be unspecified.
         let scale = UITraitCollection.current.displayScale
@@ -39,8 +41,7 @@ final class TabSnapshots {
         }
     }
 
-    // a tab's snapshot for drawing; one saved on disk but not in memory yet is read in the background and shows when
-    // it lands.
+    // a snapshot only on disk returns nil now, is read in the background and shows when it lands.
     func image(for id: TabID) -> UIImage? {
         if let image = images[id] { return image }
         request(id)
@@ -55,12 +56,13 @@ final class TabSnapshots {
         let configuration = WKSnapshotConfiguration()
         configuration.snapshotWidth = NSNumber(value: Double(min(tab.webView.bounds.width, 420)))
         configuration.afterScreenUpdates = false
-        guard let image = try? await tab.webView.takeSnapshot(configuration: configuration) else { return }
-        store(image, for: tab.id)
+        let id = tab.id
+        let closed = closes[id]
+        guard let image = try? await tab.webView.takeSnapshot(configuration: configuration), closes[id] == closed else { return }
+        store(image, for: id)
         if let disk {
-            let id = tab.id
             saved?.insert(id)
-            Task.detached(priority: .utility) { disk.save(image, for: id) }
+            disk.save(image, for: id)
         }
     }
 
@@ -85,19 +87,22 @@ final class TabSnapshots {
     }
 
     func forget(_ id: TabID) {
+        closes[id, default: 0] += 1
         if colors.removeValue(forKey: id) != nil { saveColorsSoon() }
         images.removeValue(forKey: id)
         order.removeAll { $0 == id }
         saved?.remove(id)
         wanted.removeAll { $0 == id }
         reading.remove(id)
-        if let disk {
-            Task.detached(priority: .utility) { disk.remove(id) }
-        }
+        prefetching.remove(id)
+        disk?.remove(id)
     }
 
     private func request(_ id: TabID) {
-        guard disk != nil, !reading.contains(id) else { return }
+        guard disk != nil else { return }
+        // one waiting its turn in the background is read now instead.
+        if prefetching.remove(id) != nil { reading.remove(id) }
+        guard !reading.contains(id) else { return }
         guard let saved else {
             if !wanted.contains(id) { wanted.append(id) }
             return
@@ -121,15 +126,22 @@ final class TabSnapshots {
         let ids = ids.filter { images[$0] == nil && !reading.contains($0) }
         guard !ids.isEmpty else { return }
         reading.formUnion(ids)
+        if !onScreen { prefetching.formUnion(ids) }
         Task.detached(priority: onScreen ? .userInitiated : .utility) {
             for id in ids {
+                guard await TabSnapshots.shared.stillWants(id, onScreen: onScreen) else { continue }
                 let image = disk.load(id)
                 await MainActor.run { TabSnapshots.shared.didRead(image, for: id, onScreen: onScreen) }
             }
         }
     }
 
+    private func stillWants(_ id: TabID, onScreen: Bool) -> Bool {
+        onScreen ? reading.contains(id) : prefetching.contains(id)
+    }
+
     private func didRead(_ image: UIImage?, for id: TabID, onScreen: Bool) {
+        guard onScreen || prefetching.remove(id) != nil else { return }
         // forgotten while it was being read: the tab has closed.
         guard reading.remove(id) != nil else { return }
         guard let image else {
@@ -155,6 +167,15 @@ final class TabSnapshots {
         trim()
     }
 
+    // every one of these is also on disk, and is read back when something draws it.
+    func releaseMemory(keeping shown: Set<TabID>) {
+        guard disk != nil else { return }
+        reading.subtract(prefetching)
+        prefetching = []
+        order.removeAll { !shown.contains($0) }
+        images = images.filter { shown.contains($0.key) }
+    }
+
     private func trim() {
         while order.count > capacity {
             let dropped = order.removeFirst()
@@ -169,6 +190,8 @@ nonisolated private struct SnapshotDiskCache: Sendable {
     private static let logger = Logger(subsystem: "com.zak-noble-clarke.Orbit", category: "snapshots")
 
     private static let colorsFile = "colors.json"
+    // one at a time and in order, so a save never lands after the removal that followed it.
+    private static let fileQueue = DispatchQueue(label: "com.zak-noble-clarke.Orbit.tab-snapshots", qos: .utility)
     private static let colorQueue = DispatchQueue(label: "com.zak-noble-clarke.Orbit.tab-colors", qos: .utility)
 
     let directory: URL
@@ -207,17 +230,22 @@ nonisolated private struct SnapshotDiskCache: Sendable {
     }
 
     func save(_ image: UIImage, for id: TabID) {
-        guard let data = image.jpegData(compressionQuality: 0.72) else { return }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url(for: id), options: .atomic)
-        } catch {
-            Self.logger.error("snapshot write failed: \(error.localizedDescription, privacy: .public)")
+        let file = url(for: id)
+        let directory = directory
+        Self.fileQueue.async {
+            guard let data = image.jpegData(compressionQuality: 0.72) else { return }
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: file, options: .atomic)
+            } catch {
+                Self.logger.error("snapshot write failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
     func remove(_ id: TabID) {
-        try? FileManager.default.removeItem(at: url(for: id))
+        let file = url(for: id)
+        Self.fileQueue.async { try? FileManager.default.removeItem(at: file) }
     }
 
     func load(_ id: TabID) -> UIImage? {

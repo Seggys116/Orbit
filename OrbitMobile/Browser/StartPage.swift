@@ -35,7 +35,7 @@ struct StartPageView: View {
                 }
                 let pinned = space.isTemporary ? [] : browser.pinnedTabs(in: space)
                 if !pinned.isEmpty {
-                    SectionLabel(title: "Pinned", chrome: chrome)
+                    PinnedHeading(space: space, chrome: chrome)
                     PinnedList(space: space, chrome: chrome, style: .cards)
                 }
                 RecentHistory(space: space, chrome: chrome, openingFrom: tab)

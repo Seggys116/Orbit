@@ -424,7 +424,10 @@ struct SidebarView: View {
                 let dy = value.translation.height
                 if axis == nil {
                     axis = abs(dx) > abs(dy) * 1.2 ? .horizontal : .vertical
-                    if axis == .horizontal { landPendingSwitch() }
+                    if axis == .horizontal {
+                        landPendingSwitch()
+                        browser.prepare(space: browser.adjacentSpace(offset: dx < 0 ? 1 : -1)?.id)
+                    }
                 }
                 guard axis == .horizontal else { return }
                 let canMove = browser.adjacentSpace(offset: dx < 0 ? 1 : -1) != nil
@@ -494,10 +497,18 @@ private struct SidebarSpaceList: View {
                 if !space.isTemporary, !space.favorites.isEmpty {
                     FavoritesGrid(space: space, chrome: chrome, columns: 3, isCompact: true)
                 }
-                SpaceHeader(space: space, chrome: chrome)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 4)
-                    .stepsAroundCutouts()
+                HStack(spacing: 0) {
+                    SpaceHeader(space: space, chrome: chrome)
+                    Spacer(minLength: 0)
+                    if !space.isTemporary, !space.pinned.isEmpty {
+                        PinnedSortMenu(spaceID: space.id, chrome: chrome)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.top, 4)
+                .stepsAroundCutouts()
+                .reorderSectionHighlight(.pinned(space.id), chrome: chrome)
+                .reorderDropZone(.edge(.pinned(space.id), atStart: true))
                 if !space.isTemporary, !space.pinned.isEmpty {
                     PinnedList(space: space, chrome: chrome)
                         .stepsAroundCutouts()
@@ -515,6 +526,7 @@ private struct SidebarSpaceList: View {
                 }
                 .padding(.horizontal, 6)
                 .stepsAroundCutouts()
+                .reorderDropZone(space.isTemporary ? .edge(.today(space.id), atStart: true) : .edge(.pinned(space.id), atStart: false))
                 VStack(alignment: .leading, spacing: 2) {
                     Button {
                         browser.beginNewTab(in: space.id)
@@ -531,14 +543,19 @@ private struct SidebarSpaceList: View {
                     }
                     .buttonStyle(PressableStyle())
                     .stepsAroundCutouts()
+                    .reorderSectionHighlight(.today(space.id), chrome: chrome)
+                    .reorderDropZone(.edge(.today(space.id), atStart: true))
                     ForEach(today) { tab in
                         TabRow(tab: tab, chrome: chrome, showsClose: true)
                             .stepsAroundCutouts()
+                            .reorderableRow(.row(tab.id, .today(space.id)), id: tab.id, chrome: chrome)
                     }
                 }
+                .reorderDropZone(.list(.today(space.id)))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
+            .reorderDropZone(.backdrop)
             .animation(MobileMotion.standard, value: FirstSyncCard.isShowing(in: browser))
         }
         .scrollIndicators(.hidden)
@@ -583,6 +600,7 @@ struct SpaceSwitcher: View {
     @Environment(MobileBrowser.self) private var browser
     var chrome: SpaceChrome
     var onScrub: (CGFloat?) -> Void = { _ in }
+    @State private var scrubbedIndex: Int?
 
     var body: some View {
         HStack(spacing: 2) {
@@ -606,7 +624,14 @@ struct SpaceSwitcher: View {
                 chrome: chrome,
                 pitch: 34,
                 glyphSize: 18,
-                onScrub: onScrub,
+                onScrub: { position in
+                    onScrub(position)
+                    guard let position else { return scrubbedIndex = nil }
+                    let index = min(max(Int(position.rounded()), 0), browser.spaces.count - 1)
+                    guard index != scrubbedIndex, browser.spaces.indices.contains(index) else { return }
+                    scrubbedIndex = index
+                    browser.prepare(space: browser.spaces[index].id)
+                },
                 onCommit: { id in
                     if id != browser.activeSpace?.id { browser.switchSpace(id) }
                 }

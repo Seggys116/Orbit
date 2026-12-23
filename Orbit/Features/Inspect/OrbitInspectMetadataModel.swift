@@ -1,6 +1,7 @@
 // everything shown is computed by orbitmetadatalogic, so the pane and its copy buttons agree.
 
 import AppKit
+import AVFoundation
 import Foundation
 import ImageIO
 
@@ -10,6 +11,8 @@ struct OrbitMetadataImageEntry: Identifiable, Equatable, Sendable {
     var roles: [String]
 
     var id: String { url }
+
+    var isShareImage: Bool { roles.contains("og:image") || roles.contains("twitter:image") }
 }
 
 @MainActor
@@ -25,6 +28,7 @@ final class OrbitMetadataModel: OrbitInspectModule {
     private(set) var checks: [OrbitMetadataCheckResult] = []
     private(set) var cards: OrbitMetadataCards?
     private(set) var tagRows: [OrbitMetadataTagRow] = []
+    private(set) var videos: [OrbitMetadataVideo] = []
     private(set) var suggestedHead = ""
     private(set) var images: [String: OrbitMetadataImageInfo] = [:]
     private(set) var fetchingImageURLs: Set<String> = []
@@ -102,6 +106,7 @@ final class OrbitMetadataModel: OrbitInspectModule {
             snapshot = parsed
             cards = OrbitMetadataLogic.cards(for: parsed)
             tagRows = OrbitMetadataLogic.tagRows(for: parsed)
+            videos = OrbitMetadataLogic.videos(for: parsed)
             recomputeIssues()
         }
         fetchMissingImages()
@@ -119,6 +124,7 @@ final class OrbitMetadataModel: OrbitInspectModule {
         checks = []
         cards = nil
         tagRows = []
+        videos = []
         suggestedHead = ""
         expandedIssueIDs = []
         isLoading = isVisible
@@ -206,7 +212,8 @@ final class OrbitMetadataModel: OrbitInspectModule {
         let userAgent = session?.contents?.webKitSession.userAgent
         let pageHost = OrbitMetadataText.host(of: snapshot.url)
         let generation = fetchGeneration
-        for address in OrbitMetadataLogic.imageURLs(for: snapshot) where images[address] == nil && fetchTasks[address] == nil {
+        let addresses = OrbitMetadataLogic.imageURLs(for: snapshot) + videos.map(\.url)
+        for address in addresses where images[address] == nil && fetchTasks[address] == nil {
             guard let url = URL(string: address) else { continue }
             fetchingImageURLs.insert(address)
             fetchTasks[address] = Task { [weak self] in
@@ -223,6 +230,7 @@ final class OrbitMetadataModel: OrbitInspectModule {
         fetchingImageURLs.remove(address)
         images[address] = info
         recomputeIssues()
+        if info.isVideo { loadThumbnails() }
     }
 
     private func cancelFetches() {
@@ -254,6 +262,14 @@ final class OrbitMetadataModel: OrbitInspectModule {
                 self?.finishThumbnail(address: address, outcome: outcome)
             }
         }
+        for video in videos where thumbnails[video.url] == nil && !failedThumbnailURLs.contains(video.url) && thumbnailTasks[video.url] == nil {
+            guard let info = images[video.url], info.isReachable, info.isVideo, let url = URL(string: video.url) else { continue }
+            loadingThumbnailURLs.insert(video.url)
+            thumbnailTasks[video.url] = Task { [weak self] in
+                let outcome = await OrbitMetadataVideoFrameLoader.load(url: url)
+                self?.finishThumbnail(address: video.url, outcome: outcome)
+            }
+        }
     }
 
     private func finishThumbnail(address: String, outcome: OrbitMetadataThumbnailOutcome?) {
@@ -263,6 +279,10 @@ final class OrbitMetadataModel: OrbitInspectModule {
         loadingThumbnailURLs.remove(address)
         if let picture = outcome.image {
             thumbnails[address] = NSImage(cgImage: picture, size: NSSize(width: picture.width, height: picture.height))
+            if let pixels = outcome.pixels {
+                images[address]?.width = pixels.width
+                images[address]?.height = pixels.height
+            }
         } else {
             failedThumbnailURLs.insert(address)
         }
@@ -468,11 +488,34 @@ nonisolated enum OrbitMetadataImageProbe {
 /// cgimage is immutable, so handing it to the main actor is safe.
 nonisolated struct OrbitMetadataThumbnailOutcome: @unchecked Sendable {
     var image: CGImage?
+    /// set for a video, whose size only its track knows.
+    var pixels: OrbitMetadataPixelSize?
+}
+
+nonisolated enum OrbitMetadataVideoFrameLoader {
+    @concurrent nonisolated static func load(url: URL) async -> OrbitMetadataThumbnailOutcome? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: OrbitMetadataThumbnailLoader.maxPixels, height: OrbitMetadataThumbnailLoader.maxPixels)
+        // a second in, past an opening black frame; a shorter clip gives its first frame
+        var frame = try? await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600)).image
+        if frame == nil, !Task.isCancelled { frame = try? await generator.image(at: .zero).image }
+        if Task.isCancelled { return nil }
+        guard let frame else { return OrbitMetadataThumbnailOutcome(image: nil) }
+        var pixels: OrbitMetadataPixelSize?
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+            let shown = CGRect(origin: .zero, size: size).applying(transform)
+            pixels = OrbitMetadataPixelSize(width: Int(shown.width.rounded()), height: Int(shown.height.rounded()))
+        }
+        return OrbitMetadataThumbnailOutcome(image: frame, pixels: pixels)
+    }
 }
 
 nonisolated enum OrbitMetadataThumbnailLoader {
     static let byteCap = 8 * 1024 * 1024
-    static let maxPixels = 640
+    static let maxPixels = 1280
     static let maxDecodedPixels = 64_000_000
 
     @concurrent nonisolated static func load(url: URL, pageHost: String, userAgent: String?) async -> OrbitMetadataThumbnailOutcome? {

@@ -49,12 +49,12 @@ struct PhoneChrome: View {
     @State private var showsActions = false
     @State private var showsQuickActions = false
     @State private var holdTicks = 0
-    // how far a finger that went up from the actions button has travelled, while its shortcuts are showing.
-    @State private var shortcutPull: CGFloat?
     // how much of the window the keyboard covers, read from the keyboard's own frame rather than the safe area.
     @State private var keyboardInset: CGFloat = 0
     @State private var sharedLink: SharedLink?
     @GestureState private var isDragging = false
+    // a sideways drag that began on the folded button: the bar stays folded under the finger until the pages settle.
+    @State private var swipesFolded = false
 
     private static let holdDuration: Duration = .milliseconds(350)
     private static let tapSlop: CGFloat = 10
@@ -71,6 +71,12 @@ struct PhoneChrome: View {
 
     private var live: WebPageState? { browser.pageState(for: tab?.id) }
 
+    // how far a finger that went up from the actions button has travelled, while its shortcuts are showing.
+    private var shortcutPull: CGFloat? {
+        get { browser.shortcutPull }
+        nonmutating set { browser.shortcutPull = newValue }
+    }
+
     private var windowBottomInset: CGFloat { browser.windowScene?.keyWindow?.safeAreaInsets.bottom ?? safe.bottom }
 
     private var mode: Mode {
@@ -79,7 +85,8 @@ struct PhoneChrome: View {
         if browser.presentation == .tabOverview, !home { return .overview }
         if showsActions { return .actions }
         if home { return .home }
-        let reading = (live?.isScrolledIntoContent ?? false) && browser.barSwipeOffset == 0 && browser.overviewPullProgress == 0
+        let atRest = browser.barSwipeOffset == 0 && browser.overviewPullProgress == 0
+        let reading = (live?.isScrolledIntoContent ?? false) && (atRest || swipesFolded)
         return reading ? .collapsed : .expanded
     }
 
@@ -154,6 +161,9 @@ struct PhoneChrome: View {
             transaction.disablesAnimations = true
             withTransaction(transaction) { foldProgress = 0 }
         }
+        .onChange(of: browser.barSwipeOffset == 0) { _, settled in
+            if settled { swipesFolded = false }
+        }
         .onChange(of: browser.presentation) { _, _ in resetPanels() }
         .onChange(of: browser.commandBar?.id) { _, _ in resetPanels() }
         .onChange(of: tab?.id) { _, _ in resetPanels() }
@@ -214,6 +224,8 @@ struct PhoneChrome: View {
             .buttonStyle(.plain)
             .glassEffect(.regular.tint(tint.opacity(0.22)).interactive(), in: .circle)
             .glassEffectID(GlassID.tabs, in: glass)
+            .overlay(alignment: .topTrailing) { shortcutStrip }
+            .highPriorityGesture(barDrag)
             .accessibilityLabel("Show toolbar, \(host)")
         }
     }
@@ -452,7 +464,7 @@ struct PhoneChrome: View {
             }
     }
 
-    // the same drags from the buttons beside the address; a tap on them still reaches the button.
+    // the same drags from the actions button, and from the site's icon once the bar has folded into it; a tap still reaches the button.
     private var barDrag: some Gesture {
         DragGesture(minimumDistance: Self.tapSlop, coordinateSpace: .global)
             .updating($isDragging) { _, state, _ in state = true }
@@ -465,8 +477,7 @@ struct PhoneChrome: View {
     // to inside it) the address only takes taps and holds.
     // from the actions button an upward drag raises its shortcuts instead of pulling the overview.
     private func dragChanged(_ value: DragGesture.Value, fromActionsButton: Bool = false) {
-        // a finger of a pinch can land on the bar; with another finger down, or the page zooming, it is not a swipe
-        // on the bar, so it neither walks the tabs nor pulls the overview.
+        // with a second finger down or the page zooming, this is a pinch that landed on the bar, not a swipe.
         if MultiTouchMonitor.isMultiTouch || browser.webTabForActive()?.webView.scrollView.isZooming == true {
             abandonDrag()
             return
@@ -481,6 +492,7 @@ struct PhoneChrome: View {
                     axis = .fold
                 } else {
                     axis = .horizontal
+                    swipesFolded = mode == .collapsed
                     browser.beginBarSwipe()
                 }
             } else if dy < 0 {

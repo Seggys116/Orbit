@@ -46,6 +46,15 @@ final class WebKitEngine: NSObject, BrowserEngine {
     private lazy var webRequestSocketUserScript = WebKitWebRequestSocketProbe.userScript
     /// Whether the scripts last installed on a tab carried the WebSocket probe, so a change can be detected.
     private var webRequestSocketProbeInstalled = false
+    private lazy var cookieWriteUserScript = WKUserScript(
+        source: Self.cookieWriteSource, injectionTime: .atDocumentStart, forMainFrameOnly: false
+    )
+    private lazy var extensionResourceUserScript = WKUserScript(
+        source: Self.extensionResourceSource, injectionTime: .atDocumentStart, forMainFrameOnly: false
+    )
+    private var installedExtensionPageScripts: [WKUserScript] = []
+    /// Loaded extensions whose manifest lets a page load some of their files.
+    private var pageResourceExtensions: Set<String> = []
     private var scriptReinstallScheduled = false
     /// Marks the Web Store scripts on a controller so a repeat navigation to the store does not add them again.
     private static let webStoreMarker = "/* orbit-webstore */\n"
@@ -342,6 +351,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }
 
     func start() throws {
+        PictureInPicturePresenter.shared.install()
         prewarmProcessPool()
         // Built a turn after launch, so the first tab to close finds it ready instead of paying for it.
         DispatchQueue.main.async { _ = WebKitWebContents.inertWebView }
@@ -644,8 +654,35 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }
 
     /// The WebSocket probe only matters to an extension that can use webRequest. Tabs are reinstalled when that changes.
-    private func refreshWebRequestSocketProbe() {
+    private func refreshExtensionPageScripts() {
         if services.anyExtensionMayUseWebRequest != webRequestSocketProbeInstalled { scheduleScriptReinstall() }
+        let needed = neededExtensionPageScripts()
+        let previous = installedExtensionPageScripts
+        installedExtensionPageScripts = needed
+        if previous.contains(where: { script in !needed.contains { $0 === script } }) { scheduleScriptReinstall() }
+        for script in needed where !previous.contains(where: { $0 === script }) {
+            for tab in openTabs where !tab.isClosed && !tab.isExtensionPage {
+                Self.addRunningNow(script, to: tab.webView.configuration.userContentController)
+            }
+        }
+    }
+
+    private func neededExtensionPageScripts() -> [WKUserScript] {
+        var scripts: [WKUserScript] = []
+        if services.anyExtensionMayUseCookies { scripts.append(cookieWriteUserScript) }
+        if !pageResourceExtensions.isEmpty { scripts.append(extensionResourceUserScript) }
+        return scripts
+    }
+
+    /// Runs in the frames already open too: WebKit injects a new extension's content scripts into those pages at once.
+    private static func addRunningNow(_ script: WKUserScript, to controller: WKUserContentController) {
+        guard !controller.userScripts.contains(where: { $0.source == script.source }) else { return }
+        let selector = NSSelectorFromString("_addUserScriptImmediately:")
+        if controller.responds(to: selector) {
+            _ = controller.perform(selector, with: script)
+        } else {
+            controller.addUserScript(script)
+        }
     }
 
     // MARK: - Shared process pool, prewarm and preconnect
@@ -741,7 +778,12 @@ final class WebKitEngine: NSObject, BrowserEngine {
             id: id, context: context, webExtension: webExtension, directory: directory,
             manifest: manifest, session: webKitSession, reason: reason
         )
-        refreshWebRequestSocketProbe()
+        if (webExtension.manifest["web_accessible_resources"] as? [Any])?.isEmpty == false {
+            pageResourceExtensions.insert(id)
+        } else {
+            pageResourceExtensions.remove(id)
+        }
+        refreshExtensionPageScripts()
         do {
             try extensionController.load(context)
             if webExtension.hasBackgroundContent {
@@ -750,7 +792,8 @@ final class WebKitEngine: NSObject, BrowserEngine {
         } catch {
             declaredPermissionsByExtension[id] = nil
             services.unregister(id, uninstalled: false)
-            refreshWebRequestSocketProbe()
+            pageResourceExtensions.remove(id)
+            refreshExtensionPageScripts()
             try? extensionController.unload(context)
             if let engineError = error as? EngineError { throw engineError }
             throw EngineError(code: .unknown, underlyingDescription: Self.loadFailureDescription(error))
@@ -827,7 +870,8 @@ final class WebKitEngine: NSObject, BrowserEngine {
         extensionLoadOrder.removeAll { $0 == id }
         declaredPermissionsByExtension[id] = nil
         services.unregister(id, uninstalled: false)
-        refreshWebRequestSocketProbe()
+        pageResourceExtensions.remove(id)
+        refreshExtensionPageScripts()
         let context = record.context
         try? extensionController.unload(context)
         // Unload finishes on a later turn. Reloading before that injects into the context that is leaving.
@@ -842,7 +886,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     func uninstallExtension(id: String, session: EngineSession) {
         unloadExtension(id: id, session: session)
         services.unregister(id, uninstalled: true)
-        refreshWebRequestSocketProbe()
+        refreshExtensionPageScripts()
     }
 
     private static func loadFailureDescription(_ error: Error) -> String {
@@ -962,9 +1006,11 @@ final class WebKitEngine: NSObject, BrowserEngine {
         // Every frame pays for this script, so it is installed only while an extension could consume its reports.
         webRequestSocketProbeInstalled = services.anyExtensionMayUseWebRequest
         if webRequestSocketProbeInstalled { content.addUserScript(webRequestSocketUserScript) }
+        for script in neededExtensionPageScripts() { content.addUserScript(script) }
         for script in userScripts where script.sessionScope.includes(persistent: persistentSession) {
             content.addUserScript(compiledUserScript(for: script))
         }
+        SiteDarkModeRuntime.shared.restoreScripts(on: content)
     }
 
     private func compiledUserScript(for script: UserScript) -> WKUserScript {
@@ -1544,6 +1590,10 @@ final class WebKitEngine: NSObject, BrowserEngine {
     window.__orbitPostMessage = function(channel, json) {
       try { window.webkit.messageHandlers.orbit.postMessage({channel: channel, json: json}); } catch (e) {}
     };
+    """
+
+    /// Tells `chrome.cookies.onChanged` listeners about a page's own `document.cookie` writes.
+    private static let cookieWriteSource = """
     (function () {
       var proto = Document.prototype;
       var desc = Object.getOwnPropertyDescriptor(proto, "cookie");
@@ -1560,7 +1610,12 @@ final class WebKitEngine: NSObject, BrowserEngine {
         Object.defineProperty(proto, "cookie", { configurable: true, enumerable: desc.enumerable, get: desc.get, set: set });
       } catch (e) {}
     })();
+    """
+
+    /// Lets a page load an extension's web-accessible files by `fetch` or a script's `src`.
+    private static let extensionResourceSource = """
     (function () {
+      if (Element.prototype.setAttribute.__orbitWrapped) { return; }
       function isExtension(url) {
         return typeof url === "string" && url.indexOf("chrome-extension://") === 0;
       }
@@ -1596,6 +1651,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
         }
         return origSet.apply(this, arguments);
       };
+      Element.prototype.setAttribute.__orbitWrapped = true;
     })();
     """
 

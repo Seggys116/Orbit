@@ -116,6 +116,8 @@ public final class CloudSyncEngine {
     private let transport: any SyncTransport
     private let rootDirectory: URL
     private let cacheWriter = SyncCacheWriter()
+    @ObservationIgnored private lazy var recordFile = SyncRecordFile<CachedRecord>(url: recordCacheURL)
+    private let hashMemo = ContentHashMemo()
 
     private var recordCache: [String: CachedRecord] = [:]
     private var tombstones = SyncTombstoneLog()
@@ -177,6 +179,7 @@ public final class CloudSyncEngine {
 
     private let pushDebounce: Duration
     private let cacheWriteDelay: Duration
+    private let compactDelay: Duration
     private let fetchStallTimeout: Duration
     private var cachePersistTask: Task<Void, Never>?
     @ObservationIgnored private var isObservingStore = false
@@ -185,6 +188,7 @@ public final class CloudSyncEngine {
     nonisolated(unsafe) private var retryTask: Task<Void, Never>?
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
     nonisolated(unsafe) private var fetchStallTask: Task<Void, Never>?
+    nonisolated(unsafe) private var compactTask: Task<Void, Never>?
 
     // MARK: Init
 
@@ -194,8 +198,10 @@ public final class CloudSyncEngine {
         rootDirectory: URL? = nil,
         pushDebounce: Duration = .milliseconds(750),
         cacheWriteDelay: Duration = .seconds(2),
+        cacheCompactDelay: Duration = .seconds(3600),
         fetchStallTimeout: Duration = .seconds(30)
     ) {
+        self.compactDelay = cacheCompactDelay
         self.cacheWriteDelay = cacheWriteDelay
         self.fetchStallTimeout = fetchStallTimeout
         self.transport = transport ?? CloudKitSyncTransport(
@@ -214,6 +220,7 @@ public final class CloudSyncEngine {
         retryTask?.cancel()
         debounceTask?.cancel()
         fetchStallTask?.cancel()
+        compactTask?.cancel()
     }
 
     // MARK: Public API
@@ -504,7 +511,7 @@ public final class CloudSyncEngine {
                 cacheChanged = true
             }
             if setAsideRecordTypes.contains(push.recordType) { continue }
-            let hash = Self.contentHash(for: push.payload)
+            let hash = hashMemo.hash(of: push.payload, name: name)
             if let refused = refusedSaves[name] {
                 if refused.contentHash == hash { continue }
                 refusedSaves.removeValue(forKey: name)
@@ -542,6 +549,7 @@ public final class CloudSyncEngine {
             stagePendingPush(push, name: name, contentHash: hash, at: clock)
             toSave.append((Self.saveRank(of: push, parent: { desired[$0] }), name))
         }
+        hashMemo.forget(notIn: desired)
         // a refused record that has left the document is not waiting to go up any more
         refusedSaves = refusedSaves.filter { desired[$0.key] != nil }
         if pinnedRowLedger.forgetRows(notIn: desired) { cacheChanged = true }
@@ -1488,12 +1496,9 @@ public final class CloudSyncEngine {
                 .map(\.id)
             var group = existing ?? SplitGroup(id: groupID, tabIDs: ordered)
             if group.tabIDs != ordered {
-                if let existing, Set(existing.tabIDs) == Set(ordered), existing.fractions.count == existing.tabIDs.count {
-                    group.fractions = ordered.map { existing.fractions[previousOrder[$0] ?? 0] }
-                } else {
-                    group.fractions = Array(repeating: 1.0 / Double(ordered.count), count: ordered.count)
-                }
+                let isReorder = Set(group.tabIDs) == Set(ordered)
                 group.tabIDs = ordered
+                if !isReorder { group.fractions = Array(repeating: 1.0 / Double(ordered.count), count: ordered.count) }
             }
             if group.fractions.count != ordered.count {
                 group.fractions = Array(repeating: 1.0 / Double(ordered.count), count: ordered.count)
@@ -1616,9 +1621,9 @@ public final class CloudSyncEngine {
     private func loadCaches() {
         try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
         cacheWriter.flush()
-        if let data = try? Data(contentsOf: recordCacheURL),
-           let decoded = try? JSONDecoder.orbitSync.decode([String: CachedRecord].self, from: data) {
+        if let decoded = recordFile.load() {
             recordCache = decoded
+            compactRecordFile()
         }
         if let data = try? Data(contentsOf: tombstoneLogURL),
            let decoded = try? JSONDecoder.orbitSync.decode(SyncTombstoneLog.self, from: data) {
@@ -1649,7 +1654,7 @@ public final class CloudSyncEngine {
         replacesLocalOnNextFetch = FileManager.default.fileExists(atPath: zoneResetMarkerURL.path)
     }
 
-    // both files hold every record: a burst is written once after the delay, and flush writes at once.
+    // a burst is written once after the delay, and flush writes at once. only what changed is written.
     // during a fetch they would name records the saved document does not have yet, so they wait for its end.
     private func persistCaches() {
         tombstones.prune()
@@ -1678,12 +1683,14 @@ public final class CloudSyncEngine {
         let parked = parkedRows
         let ledger = pinnedRowLedger
         let arrived = arrivedDefaultProfiles
-        cacheWriter.write(to: recordCacheURL) { SyncCacheWriter.encode(records) }
-        cacheWriter.write(to: tombstoneLogURL) { SyncCacheWriter.encode(log) }
-        cacheWriter.write(to: pendingDeletesURL) { SyncCacheWriter.encode(deletes) }
-        cacheWriter.write(to: parkedRowsURL) { SyncCacheWriter.encode(parked) }
-        cacheWriter.write(to: pinnedRowLedgerURL) { SyncCacheWriter.encode(ledger) }
-        cacheWriter.write(to: arrivedDefaultProfilesURL) { SyncCacheWriter.encode(arrived) }
+        let recordFile = recordFile
+        cacheWriter.perform(for: recordFile.url) { recordFile.save(records) }
+        scheduleCompaction()
+        cacheWriter.writeIfChanged(to: tombstoneLogURL) { SyncCacheWriter.encode(log) }
+        cacheWriter.writeIfChanged(to: pendingDeletesURL) { SyncCacheWriter.encode(deletes) }
+        cacheWriter.writeIfChanged(to: parkedRowsURL) { SyncCacheWriter.encode(parked) }
+        cacheWriter.writeIfChanged(to: pinnedRowLedgerURL) { SyncCacheWriter.encode(ledger) }
+        cacheWriter.writeIfChanged(to: arrivedDefaultProfilesURL) { SyncCacheWriter.encode(arrived) }
     }
 
     /// Blocks until every queued cache write and delete has reached disk.
@@ -1697,7 +1704,25 @@ public final class CloudSyncEngine {
                 writeCaches()
             }
         }
+        compactRecordFile()
         cacheWriter.flush()
+    }
+
+    private func compactRecordFile() {
+        compactTask?.cancel()
+        compactTask = nil
+        let recordFile = recordFile
+        cacheWriter.perform(for: recordFile.changesURL) { recordFile.compact() }
+    }
+
+    // an older version reads only the whole file, so it is never left more than about an hour behind
+    private func scheduleCompaction() {
+        guard compactTask == nil else { return }
+        compactTask = Task { [weak self, compactDelay] in
+            try? await Task.sleep(for: compactDelay, tolerance: compactDelay / 10)
+            guard !Task.isCancelled else { return }
+            self?.compactRecordFile()
+        }
     }
 
     private func loadStateSerialization() -> CKSyncEngine.State.Serialization? {
@@ -1745,7 +1770,7 @@ public final class CloudSyncEngine {
     // MARK: Record identity
 
     // contentHash is always what iCloud holds as far as this device knows, never content still on its way there
-    private nonisolated struct CachedRecord: Codable, Sendable {
+    private nonisolated struct CachedRecord: Codable, Equatable, Sendable {
         var recordType: String
         var systemFieldsData: Data
         var contentHash: String
@@ -1872,7 +1897,7 @@ public final class CloudSyncEngine {
     // until the zone is gone nothing fetched may reach the document: on success it is discarded, on failure merged
     private var holdsIncomingForRecovery: Bool { recoveryPhase == .replacingICloudBeforeZoneDeletion }
 
-    enum PendingPayload {
+    enum PendingPayload: Equatable {
         case profile(Profile)
         case space(SpaceScalarFields)
         case favorite(FlatFavorite)
@@ -1979,7 +2004,7 @@ public final class CloudSyncEngine {
         Set(desiredPushes(from: state).keys)
     }
 
-    private static func contentHash(for payload: PendingPayload) -> String {
+    static func contentHash(for payload: PendingPayload) -> String {
         StableHash.hex(hashInput(for: payload))
     }
 
@@ -3536,7 +3561,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
         cachePersistTask?.cancel()
         cachePersistTask = nil
         cacheWriter.remove([
-            recordCacheURL, tombstoneLogURL, stateSerializationURL, pendingDeletesURL, zoneResetMarkerURL, parkedRowsURL,
+            recordCacheURL, recordFile.changesURL, tombstoneLogURL, stateSerializationURL, pendingDeletesURL, zoneResetMarkerURL, parkedRowsURL,
             pinnedRowLedgerURL, arrivedDefaultProfilesURL, lostParkedRowsMarkerURL,
         ])
     }
@@ -3686,7 +3711,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
 nonisolated final class SyncCacheWriter: @unchecked Sendable {
 
     private enum Operation {
-        case write(url: URL, encode: @Sendable () -> Data?)
+        case perform(url: URL, work: @Sendable () -> Void)
         case remove([URL])
     }
 
@@ -3702,23 +3727,41 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
         return try? encoder.encode(value)
     }
 
+    /// What `writeIfChanged` last wrote; only the queue touches it.
+    private var lastWritten: [URL: Data] = [:]
+
     func write(to url: URL, encode: @escaping @Sendable () -> Data?) {
+        perform(for: url) {
+            guard let data = encode() else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func writeIfChanged(to url: URL, encode: @escaping @Sendable () -> Data?) {
+        perform(for: url) { [self] in
+            guard let data = encode(), lastWritten[url] != data || !FileManager.default.fileExists(atPath: url.path) else { return }
+            lastWritten[url] = (try? data.write(to: url, options: .atomic)) == nil ? nil : data
+        }
+    }
+
+    /// `work` replaces work for the same file that is still waiting.
+    func perform(for url: URL, _ work: @escaping @Sendable () -> Void) {
         lock.lock()
         defer { lock.unlock() }
         for index in pending.indices.reversed() {
             switch pending[index] {
             case .remove(let urls) where urls.contains(url):
-                pending.append(.write(url: url, encode: encode))
+                pending.append(.perform(url: url, work: work))
                 scheduleDrainLocked()
                 return
-            case .write(let queuedURL, _) where queuedURL == url:
-                pending[index] = .write(url: url, encode: encode)
+            case .perform(let queuedURL, _) where queuedURL == url:
+                pending[index] = .perform(url: url, work: work)
                 return
             default:
                 continue
             }
         }
-        pending.append(.write(url: url, encode: encode))
+        pending.append(.perform(url: url, work: work))
         scheduleDrainLocked()
     }
 
@@ -3743,9 +3786,8 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
     private func drain() {
         while let operation = nextOperation() {
             switch operation {
-            case .write(let url, let encode):
-                guard let data = encode() else { continue }
-                try? data.write(to: url, options: .atomic)
+            case .perform(_, let work):
+                work()
             case .remove(let urls):
                 for url in urls { try? FileManager.default.removeItem(at: url) }
             }

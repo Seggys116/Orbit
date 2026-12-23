@@ -698,6 +698,7 @@ struct SiteControlPopoverView: View {
                 .padding(.bottom, 4)
 
             permissionSection
+            certificateExceptionRow
 
             settingsRowContent(symbol: "pip", title: "Picture-in-Picture", value: "Automatic", isInteractive: false)
 
@@ -930,6 +931,37 @@ struct SiteControlPopoverView: View {
                 settingsRowContent(symbol: Self.symbolName(for: row.kind), title: row.title, value: row.valueLabel)
             }
             .accessibilityLabel("\(row.title): \(row.valueLabel)")
+        }
+    }
+
+    static func certificateException(for url: URL, session: (any EngineSession)?) -> CertificateException? {
+        guard let session else { return nil }
+        return CertificateExceptionStore.store(persistent: session.isPersistent)
+            .exceptions(for: url, profile: session.identifier).first
+    }
+
+    static func removeCertificateException(_ exception: CertificateException, contents: any WebContents) {
+        CertificateExceptionStore.store(persistent: contents.session.isPersistent)
+            .remove(host: exception.host, port: exception.port, profile: exception.profile)
+        contents.reload(ignoringCache: true)
+    }
+
+    @ViewBuilder
+    private var certificateExceptionRow: some View {
+        if let contents = env.webContents[tab.id],
+           let exception = Self.certificateException(for: tab.url, session: contents.session) {
+            Button {
+                Self.removeCertificateException(exception, contents: contents)
+                env.siteControlPresentedTabID = nil
+            } label: {
+                settingsRowContent(
+                    symbol: "exclamationmark.shield",
+                    title: "Certificate Exception",
+                    value: "Remove (approved \(exception.approvedAt.formatted(date: .abbreviated, time: .omitted)))"
+                )
+            }
+            .buttonStyle(pressStyle)
+            .accessibilityLabel("Remove the certificate exception for \(exception.host) and reload")
         }
     }
 

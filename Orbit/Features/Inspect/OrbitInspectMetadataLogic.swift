@@ -184,6 +184,24 @@ nonisolated struct OrbitMetadataImageInfo: Equatable, Sendable {
     var isImage: Bool {
         contentType.lowercased().hasPrefix("image/")
     }
+
+    var isVideo: Bool {
+        let type = contentType.lowercased()
+        if type.hasPrefix("video/") || type.contains("mpegurl") { return true }
+        guard type.isEmpty || type.contains("octet-stream") else { return false }
+        return ["mp4", "m4v", "mov", "m3u8"].contains(URL(string: url)?.pathExtension.lowercased() ?? "")
+    }
+}
+
+/// a video the head names: a file, or the address of a page that plays one.
+nonisolated struct OrbitMetadataVideo: Identifiable, Equatable, Sendable {
+    var url: String
+    var roles: [String]
+    var type = ""
+    var width: Int?
+    var height: Int?
+
+    var id: String { url }
 }
 
 enum OrbitMetadataFamily: String, CaseIterable, Identifiable, Sendable {
@@ -738,6 +756,52 @@ enum OrbitMetadataLogic {
             if result.count == maxImageCandidates { break }
         }
         return result
+    }
+
+    /// absolute http(s) only, in page order, no repeats, at most four.
+    static func videos(for snapshot: OrbitMetadataSnapshot) -> [OrbitMetadataVideo] {
+        func address(_ raw: String) -> String? {
+            OrbitMetadataText.resolve(raw, against: snapshot.url).flatMap { OrbitMetadataText.isAbsoluteHTTP($0) ? $0 : nil }
+        }
+        var found: [OrbitMetadataVideo] = []
+        for meta in snapshot.metas {
+            guard let value = meta.content?.metaTrimmed, !value.isEmpty else { continue }
+            for key in meta.keys {
+                switch key {
+                case "og:video", "og:video:url":
+                    guard let url = address(value), found.last?.url != url else { continue }
+                    found.append(OrbitMetadataVideo(url: url, roles: ["og:video"]))
+                case "og:video:secure_url":
+                    guard let url = address(value) else { continue }
+                    if found.isEmpty {
+                        found.append(OrbitMetadataVideo(url: url, roles: ["og:video"]))
+                    } else {
+                        found[found.count - 1].url = url
+                    }
+                case "og:video:type" where !found.isEmpty: found[found.count - 1].type = value.lowercased()
+                case "og:video:width" where !found.isEmpty: found[found.count - 1].width = Int(value)
+                case "og:video:height" where !found.isEmpty: found[found.count - 1].height = Int(value)
+                default: continue
+                }
+            }
+        }
+        let width = snapshot.content(of: "twitter:player:width").flatMap { Int($0) }
+        let height = snapshot.content(of: "twitter:player:height").flatMap { Int($0) }
+        for key in ["twitter:player:stream", "twitter:player"] {
+            guard let url = snapshot.content(of: key).flatMap(address) else { continue }
+            found.append(OrbitMetadataVideo(url: url, roles: [key], width: width, height: height))
+        }
+
+        var merged: [OrbitMetadataVideo] = []
+        for video in found {
+            if let index = merged.firstIndex(where: { $0.url == video.url }) {
+                let known = merged[index].roles
+                merged[index].roles = known + video.roles.filter { !known.contains($0) }
+            } else {
+                merged.append(video)
+            }
+        }
+        return Array(merged.prefix(4))
     }
 
     private static func largestSide(_ sizes: String) -> Int {

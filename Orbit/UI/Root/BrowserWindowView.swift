@@ -182,7 +182,7 @@ struct BrowserWindowView: View {
     // Whether opening the New Space panel un-hid the sidebar, so dismissing it restores the user's own visibility setting.
     @State private var newSpaceFlowUnhidTheSidebar = false
     @State private var hoverHideTask: Task<Void, Never>?
-    @State private var spaceSwipeBlend: SpaceSwipeBlend?
+    @State private var spaceSwitch = SpaceSwitchState()
     @State private var hoverPhase: SidebarHoverPhase = .hidden
     @State private var commandBarAnchors: [CommandBarAnchorID: CGRect] = [:]
 
@@ -193,7 +193,7 @@ struct BrowserWindowView: View {
             HStack(spacing: 0) {
                 if env.isSidebarVisible {
                     HStack(spacing: 0) {
-                        SpaceSwitchingSidebarContainer()
+                        SpaceSwitchingSidebarContainer(switching: spaceSwitch)
                             .frame(width: env.effectiveSidebarWidth)
                             .orbitRightClickBackdropMenu { sidebarBackgroundMenuEntries }
                             .overlay { newSpaceFlowPanel }
@@ -211,6 +211,7 @@ struct BrowserWindowView: View {
                 HoverRevealSidebarLayer(onHoverChanged: handleHoverEdge, onDismissIntent: handleDismissIntent)
             }
         }
+        .environment(spaceSwitch)
         .coordinateSpace(.named(OrbitWindowCoordinateSpace.name))
         .overlay {
             if env.isCommandBarPresented {
@@ -235,9 +236,6 @@ struct BrowserWindowView: View {
             // A click on a real page takes the new-tab spotlight with it; a blank pane keeps the bar because that pane presents it.
             guard env.isCommandBarPresented, let newID, env.blankPaneMode(for: newID) == nil else { return }
             env.dismissCommandBar()
-        }
-        .onPreferenceChange(SpaceSwipeBlendKey.self) { blend in
-            spaceSwipeBlend = blend
         }
         .onPreferenceChange(CommandBarAnchorsKey.self) { anchors in
             commandBarAnchors = anchors
@@ -304,28 +302,7 @@ struct BrowserWindowView: View {
 
     // The window's one Space background: gradient stops are in unit space, so a second copy would resolve to different colors and seam (SidebarView.paintsOwnBackground is the one exception, for the hover-revealed panel).
     private var backgroundBleed: some View {
-        Group {
-            if let blend = spaceSwipeBlend {
-                ZStack {
-                    SpaceGradientBlendView(theme: blend.currentTheme, opacity: 1, blur: blend.currentBlur)
-                    if let incomingTheme = blend.incomingTheme {
-                        SpaceGradientBlendView(
-                            theme: incomingTheme,
-                            opacity: blend.incomingWeight,
-                            blur: blend.incomingBlur
-                        )
-                    }
-                }
-            } else if let space = env.activeSpace {
-                ThemeBackgroundView(theme: space.theme, blur: SpaceVisualPrefsStore.shared.blur(for: space.id))
-            } else {
-                Color(nsColor: .windowBackgroundColor)
-            }
-        }
-        // Applied to the whole Group, not per-branch, so the swipe crossfade, themed background and no-Space fallback are tinted identically.
-        .opacity(OrbitAcrylic.windowTintOpacity)
-        .allowsHitTesting(false)
-        .ignoresSafeArea()
+        WindowSpaceBackground(switching: spaceSwitch)
     }
 
     // Docked, the handle already takes its share of cardInset. Hidden, the leading edge is the window and keeps the full inset.

@@ -152,8 +152,28 @@ final class LiveHTTPTestServer {
         }
     }
 
+    final class DropTable: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: [String: Int] = [:]
+
+        func set(_ count: Int, at path: String) {
+            lock.lock()
+            remaining[path] = count
+            lock.unlock()
+        }
+
+        func take(_ path: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let left = remaining[path], left > 0 else { return false }
+            remaining[path] = left - 1
+            return true
+        }
+    }
+
     let port: UInt16
     let requestLog = RequestLog()
+    private let drops = DropTable()
     private let routeTable: RouteTable
 
     private let listenSocket: Int32
@@ -224,6 +244,7 @@ final class LiveHTTPTestServer {
         let acceptRedirectRoutes = redirectRoutes
         let acceptStallingRoutes = stallingRoutes
         let acceptRequestLog = requestLog
+        let acceptDrops = drops
         let acceptLiveness = liveness
         queue.async { [weak self] in
             while self?.isRunning ?? false {
@@ -239,6 +260,7 @@ final class LiveHTTPTestServer {
                         redirectRoutes: acceptRedirectRoutes,
                         stallingRoutes: acceptStallingRoutes,
                         requestLog: acceptRequestLog,
+                        drops: acceptDrops,
                         liveness: acceptLiveness
                     )
                 }
@@ -251,6 +273,12 @@ final class LiveHTTPTestServer {
     func setRoute(_ route: Route, at path: String) {
         routeTable[path] = route
     }
+
+    /// Hangs up on the next `count` requests for `path`, as a server does to a connection it had already given up on.
+    func dropNext(_ count: Int, at path: String) {
+        drops.set(count, at: path)
+    }
+
     var webSocketBaseURL: URL { URL(string: "ws://127.0.0.1:\(port)")! }
 
     func stop() {
@@ -310,6 +338,7 @@ final class LiveHTTPTestServer {
         redirectRoutes: [String: URL],
         stallingRoutes: Set<String>,
         requestLog: RequestLog,
+        drops: DropTable,
         liveness: Liveness
     ) {
         guard let head = readRequestHead(client) else {
@@ -317,6 +346,11 @@ final class LiveHTTPTestServer {
             return
         }
         requestLog.record(RecordedRequest(method: head.method, path: head.path, headers: head.headers))
+
+        if drops.take(head.path) {
+            Darwin.close(client)
+            return
+        }
 
         if stallingRoutes.contains(head.path) {
             while liveness.isRunning {

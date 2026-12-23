@@ -7,6 +7,9 @@ import WebKit
 // what the page's certificate got wrong, shown while the connection waits for an answer.
 struct CertificateWarning: Equatable {
     var host: String
+    var hasChanged = false
+    var isOutdatedEncryption = false
+    var isRemembered = true
     var subject: String
     var reason: String
 }
@@ -37,13 +40,13 @@ final class WebPageState {
     var historySwipeColor: UIColor?
     var historySwipeProgress: CGFloat = 0
     var lastError: String?
+    @ObservationIgnored var lastErrorCode = 0
     var certificateWarning: CertificateWarning?
     // drives the address bar: true while the reader scrolls down into the page.
     var isScrolledIntoContent = false
     // false until this web view has put the first page on screen; until then the tab shows its snapshot or stand-in.
     var hasDrawnFirstFrame = false
-    // true from when the web view leaves the window until webkit has painted it again after it returns; a web view
-    // put back in a window shows nothing until then, so the tab keeps its cover.
+    // true from leaving the window until webkit repaints after returning; the view shows nothing, so the cover stays.
     var needsRepaint = false
     @ObservationIgnored var repaintGeneration = 0
 }
@@ -62,6 +65,17 @@ final class WebTab: NSObject {
     private var lastSampledY: CGFloat = -1000
     private var sampling = false
     private var hasCommitted = false
+    private(set) var isWarming = false
+    private var needsReloadWhenShown = false
+    private var terminations: [Date] = []
+    private var hasRetriedConnection = false
+    // what is loading, while it is safe to ask for again: nil for a form being sent.
+    private var repeatable: (request: URLRequest, isReload: Bool)?
+    private var lastSampleAt = ContinuousClock.now
+    private var pendingSample: Task<Void, Never>?
+    let profileID: ProfileID
+    // bumps when a navigation starts or the tab goes, so a question raised before then is never asked.
+    private var challengeGeneration = 0
     private var certificateAnswer: CheckedContinuation<Bool, Never>?
     private var certificatePrompts: [String: Task<Bool, Never>] = [:]
     private var redirectedURL: URL?
@@ -78,8 +92,9 @@ final class WebTab: NSObject {
     private var baseContentInsets = UIEdgeInsets.zero
     private(set) var cameraTopInset: CGFloat = 0
 
-    init(id: TabID, configuration: WKWebViewConfiguration) {
+    init(id: TabID, profileID: ProfileID, configuration: WKWebViewConfiguration) {
         self.id = id
+        self.profileID = profileID
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         // orbit runs the edge swipes itself (WebContainerView), so both edges behave the same on every layout.
@@ -131,7 +146,8 @@ final class WebTab: NSObject {
         watch(\.isLoading) { tab, loading in tab.state.isLoading = loading }
         watch(\.canGoBack) { tab, value in tab.state.canGoBack = value }
         watch(\.canGoForward) { tab, value in tab.state.canGoForward = value }
-        watch(\.hasOnlySecureContent) { tab, value in tab.state.hasOnlySecureContent = value }
+        watch(\.hasOnlySecureContent) { tab, _ in tab.refreshSecurity() }
+        watch(\.serverTrust) { tab, _ in tab.refreshSecurity() }
         watch(\.themeColor) { tab, color in
             tab.state.themeColor = color
             tab.resolvePageColor()
@@ -173,13 +189,48 @@ final class WebTab: NSObject {
         state.hasDrawnFirstFrame = true
     }
 
+    var isLive: Bool { registry?.owns(self) == true }
+
+    // MARK: warming
+
+    func beginWarming() {
+        isWarming = true
+        webView.setAllMediaPlaybackSuspended(true)
+    }
+
+    func willShow() {
+        MobileFloatingVideo.shared.willShow(id)
+        if isWarming {
+            isWarming = false
+            webView.setAllMediaPlaybackSuspended(false)
+            // it finished before anyone saw it, so this is the moment it was visited.
+            if let url = webView.url, !webView.isLoading, state.lastError == nil {
+                let title = state.title
+                Task { [weak self] in
+                    guard let self else { return }
+                    registry?.browser?.noteVisit(tabID: id, url: url, title: title)
+                }
+            }
+        }
+        guard needsReloadWhenShown else { return }
+        needsReloadWhenShown = false
+        reloadAfterTermination()
+    }
+
     func load(_ url: URL) {
         state.lastError = nil
+        LoadRecovery.shared.forget(id)
         if url.isFileURL {
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         } else {
             webView.load(URLRequest(url: url))
         }
+    }
+
+    private func loadAgain(_ load: (request: URLRequest, isReload: Bool)) {
+        state.lastError = nil
+        if load.isReload, webView.reload() != nil { return }
+        webView.load(load.request)
     }
 
     // puts back a saved back and forward list, which also loads its current page. false when webkit would not take it.
@@ -216,6 +267,23 @@ final class WebTab: NSObject {
 
     private static let chromeWorld = WKContentWorld.world(name: "OrbitChrome")
 
+    // a scroll asks many times a second; the page is read at most four times a second and once more when it rests.
+    private func sampleTopColorWhileScrolling() {
+        // a declared colour always wins, so there is nothing to look for.
+        guard state.themeColor == nil, pendingSample == nil else { return }
+        let wait = Duration.milliseconds(250) - (ContinuousClock.now - lastSampleAt)
+        guard wait > .zero else {
+            sampleTopColor()
+            return
+        }
+        pendingSample = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self else { return }
+            pendingSample = nil
+            sampleTopColor()
+        }
+    }
+
     // settling: the page has finished, so if this sample finds nothing either, the chrome takes the fallback.
     func sampleTopColor(settling: Bool = false) {
         if settling { settleAfterSample = true }
@@ -228,6 +296,7 @@ final class WebTab: NSObject {
             return
         }
         sampling = true
+        lastSampleAt = .now
         lastSampledY = lastScrollY
         let generation = pageGeneration
         Task {
@@ -271,6 +340,8 @@ final class WebTab: NSObject {
 
     fileprivate func navigationWillStart() {
         awaitingPageColor = true
+        LoadRecovery.shared.forget(id)
+        challengeGeneration += 1
         settleCertificatePrompt(allow: false)
         certificatePrompts.removeAll()
         redirectedURL = nil
@@ -353,7 +424,12 @@ final class WebTab: NSObject {
     }
 
     func tearDown() {
+        challengeGeneration += 1
         settleCertificatePrompt(allow: false)
+        registry?.dismissDialog(of: id)
+        pendingSample?.cancel()
+        LoadRecovery.shared.forget(id)
+        PageParking.shared.didUnpark(id)
         reader.shutdown()
         observations.removeAll()
         webView.stopLoading()
@@ -368,6 +444,8 @@ extension WebTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         if navigationAction.shouldPerformDownload { return .download }
         if navigationAction.targetFrame?.isMainFrame == true {
+            let isGet = (navigationAction.request.httpMethod ?? "GET").uppercased() == "GET"
+            repeatable = isGet ? (navigationAction.request, navigationAction.navigationType == .reload) : nil
             updatePageAppearance(for: navigationAction.request.url)
             registry?.darkMode.prepare(self, for: navigationAction.request.url)
         }
@@ -395,14 +473,61 @@ extension WebTab: WKNavigationDelegate {
         }
         let host = space.host
         nonisolated(unsafe) let pendingTrust = trust
-        let warning = await Task.detached(priority: .userInitiated) { Self.certificateWarning(for: pendingTrust, host: host) }.value
-        guard let warning, challengeIsForMainDocument(space) else { return (.performDefaultHandling, nil) }
-        let key = "\(host.lowercased()):\(space.port)"
-        let prompt = certificatePrompts[key] ?? Task { await self.askAboutCertificate(warning) }
-        certificatePrompts[key] = prompt
-        if await prompt.value { return (.useCredential, URLCredential(trust: pendingTrust)) }
-        state.lastError = "Orbit didn't connect to \(host) because its certificate could not be verified."
+        let port = space.port
+        let profile = profileID.uuidString
+        let exceptions = exceptions
+        let generation = challengeGeneration
+        let isMainDocument = challengeIsForMainDocument(space)
+        let answer: (approved: Bool, warning: CertificateWarning?) = await Task.detached(priority: .userInitiated) {
+            guard var warning = Self.certificateWarning(for: pendingTrust, host: host) else { return (false, nil) }
+            if exceptions.isApproved(trust: pendingTrust, host: host, port: port, profile: profile) { return (true, nil) }
+            warning.hasChanged = exceptions.previouslyApprovedDifferent(trust: pendingTrust, host: host, port: port, profile: profile) != nil
+            return (false, warning)
+        }.value
+        if answer.approved { return (.useCredential, URLCredential(trust: pendingTrust)) }
+        guard var warning = answer.warning, isMainDocument, generation == challengeGeneration else { return (.performDefaultHandling, nil) }
+        warning.isRemembered = webView.configuration.websiteDataStore.isPersistent
+        // connections opened together share one answer, but only for the very same certificate.
+        let key = CertificateExceptionStore.fingerprint(of: pendingTrust).map { "\(host.lowercased()):\(port) \($0)" }
+        let prompt = key.flatMap { certificatePrompts[$0] } ?? Task { await self.askAboutCertificate(warning, generation: generation) }
+        if let key { certificatePrompts[key] = prompt }
+        if await prompt.value {
+            exceptions.approve(trust: pendingTrust, host: host, port: port, profile: profile)
+            return (.useCredential, URLCredential(trust: pendingTrust))
+        }
+        if generation == challengeGeneration {
+            state.lastError = "Orbit didn't connect to \(host) because its certificate could not be verified."
+        }
         return (.cancelAuthenticationChallenge, nil)
+    }
+
+    // webkit asks before it opens a connection with ciphers or protocols it has retired; unanswered, the page just fails.
+    func webView(_ webView: WKWebView, authenticationChallenge challenge: URLAuthenticationChallenge, shouldAllowDeprecatedTLS decisionHandler: @escaping @MainActor (Bool) -> Void) {
+        let space = challenge.protectionSpace
+        let (host, port, profile) = (space.host, space.port, profileID.uuidString)
+        if exceptions.isOutdatedEncryptionApproved(host: host, port: port, profile: profile) { return decisionHandler(true) }
+        guard challengeIsForMainDocument(space) else { return decisionHandler(false) }
+        let generation = challengeGeneration
+        Task {
+            let allowed = await askAboutCertificate(CertificateWarning(
+                host: host, isOutdatedEncryption: true, isRemembered: webView.configuration.websiteDataStore.isPersistent, subject: host,
+                reason: "This site uses outdated encryption. Others on the network may be able to read what you send and receive."
+            ), generation: generation)
+            if allowed {
+                exceptions.approveOutdatedEncryption(host: host, port: port, profile: profile)
+            } else if generation == challengeGeneration {
+                state.lastError = "Orbit didn't connect to \(host) because its encryption is outdated."
+            }
+            decisionHandler(allowed)
+        }
+    }
+
+    private var exceptions: CertificateExceptionStore { .store(persistent: webView.configuration.websiteDataStore.isPersistent) }
+
+    private func refreshSecurity() {
+        let isException = webView.url.map { exceptions.isNotSecure(url: $0, trust: webView.serverTrust, profile: profileID.uuidString) } ?? false
+        let isSecure = webView.hasOnlySecureContent && !isException
+        if state.hasOnlySecureContent != isSecure { state.hasOnlySecureContent = isSecure }
     }
 
     func answerCertificateWarning(proceed: Bool) {
@@ -415,7 +540,8 @@ extension WebTab: WKNavigationDelegate {
         certificateAnswer = nil
     }
 
-    private func askAboutCertificate(_ warning: CertificateWarning) async -> Bool {
+    private func askAboutCertificate(_ warning: CertificateWarning, generation: Int) async -> Bool {
+        guard generation == challengeGeneration else { return false }
         settleCertificatePrompt(allow: false)
         return await withCheckedContinuation { continuation in
             certificateAnswer = continuation
@@ -441,6 +567,8 @@ extension WebTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         hasCommitted = true
+        MobileFloatingVideo.shared.reset(id)
+        refreshSecurity()
         registry?.contentBlocking.pageDidCommit()
         navigationDidCommit()
         reader.pageDidCommit()
@@ -451,6 +579,8 @@ extension WebTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         markDrawn()
         state.lastError = nil
+        hasRetriedConnection = false
+        LoadRecovery.shared.forget(id)
         sampleTopColor(settling: true)
         registry?.pageDidFinish(self)
         MobilePasswords.shared.pageDidFinish(self)
@@ -458,19 +588,30 @@ extension WebTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         sampleTopColor(settling: true)
-        record(error)
+        record(error, isProvisional: false)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         resolvePageColor(settling: true)
-        record(error)
+        record(error, isProvisional: true)
     }
 
-    private func record(_ error: Error) {
+    private func record(_ error: Error, isProvisional: Bool) {
         let nsError = error as NSError
         guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else { return }
         // a navigation that became a download ends as "frame load interrupted", which is not a failure.
         guard !(nsError.domain == "WebKitErrorDomain" && nsError.code == 102) else { return }
+        if isProvisional, nsError.domain == NSURLErrorDomain, let repeatable {
+            if nsError.code == NSURLErrorNetworkConnectionLost, !hasRetriedConnection {
+                hasRetriedConnection = true
+                loadAgain(repeatable)
+                return
+            }
+            if LoadRecovery.isConnectionFailure(nsError.code) {
+                LoadRecovery.shared.retryWhenConnected(id) { [weak self] in self?.loadAgain(repeatable) }
+            }
+        }
+        state.lastErrorCode = nsError.code
         state.lastError = error.localizedDescription
         markDrawn()
     }
@@ -487,7 +628,26 @@ extension WebTab: WKNavigationDelegate {
         MobileDownloadManager.shared.adopt(download, from: webView)
     }
 
+    // ios reclaims memory by ending page processes, so an off-screen page reloads only when opened, not all at once.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        MobileFloatingVideo.shared.reset(id)
+        guard registry?.isOnScreen(id) == true else {
+            needsReloadWhenShown = true
+            PageParking.shared.release(id)
+            return
+        }
+        reloadAfterTermination()
+    }
+
+    private func reloadAfterTermination() {
+        let now = Date()
+        terminations = terminations.filter { now.timeIntervalSince($0) < 60 } + [now]
+        guard terminations.count <= 3 else {
+            state.lastError = "This page keeps running out of memory."
+            return
+        }
+        state.hasDrawnFirstFrame = false
+        hasCommitted = false
         webView.reload()
     }
 }
@@ -506,11 +666,11 @@ extension WebTab: WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
-        _ = await registry?.presentDialog(.alert(message: message, host: frame.request.url?.host()))
+        _ = await registry?.presentDialog(.alert(message: message, host: frame.request.url?.host()), from: id)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        await registry?.presentDialog(.confirm(message: message, host: frame.request.url?.host())) == .confirmed
+        await registry?.presentDialog(.confirm(message: message, host: frame.request.url?.host()), from: id) == .confirmed
     }
 
     func webView(
@@ -519,7 +679,7 @@ extension WebTab: WKUIDelegate {
         defaultText: String?,
         initiatedByFrame frame: WKFrameInfo
     ) async -> String? {
-        if case .text(let value) = await registry?.presentDialog(.prompt(message: prompt, defaultText: defaultText ?? "", host: frame.request.url?.host())) {
+        if case .text(let value) = await registry?.presentDialog(.prompt(message: prompt, defaultText: defaultText ?? "", host: frame.request.url?.host()), from: id) {
             return value
         }
         return nil
@@ -530,7 +690,7 @@ extension WebTab: UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let y = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
         defer { lastScrollY = y }
-        if abs(y - lastSampledY) > 36 { sampleTopColor() }
+        if abs(y - lastSampledY) > 36 { sampleTopColorWhileScrolling() }
         guard scrollView.isTracking || scrollView.isDecelerating else { return }
         let delta = y - lastScrollY
         let inset = scrollView.adjustedContentInset
@@ -582,7 +742,8 @@ enum PageDialogResult: Equatable {
 }
 
 struct PendingPageDialog: Identifiable {
-    let id = UUID()
+    let id: UUID
+    let tabID: TabID
     let dialog: PageDialog
     let resume: (PageDialogResult) -> Void
 }
@@ -606,12 +767,14 @@ final class WebTabRegistry {
     var pendingDialog: PendingPageDialog?
 
     let persistentWebsiteData: Bool
+    // ios ends page processes itself when it needs memory, so this only bounds the web views.
     let liveTabLimit: Int
+    @ObservationIgnored private(set) lazy var warmup = PageWarmup(registry: self)
     let contentBlocking: MobileContentBlocking
     let history: TabHistoryStore?
     @ObservationIgnored private var pendingHistorySaves: [TabID: Task<Void, Never>] = [:]
 
-    init(persistentWebsiteData: Bool, liveTabLimit: Int = 8, contentBlocking: MobileContentBlocking, history: TabHistoryStore? = nil) {
+    init(persistentWebsiteData: Bool, liveTabLimit: Int = 40, contentBlocking: MobileContentBlocking, history: TabHistoryStore? = nil) {
         self.persistentWebsiteData = persistentWebsiteData
         self.liveTabLimit = liveTabLimit
         self.contentBlocking = contentBlocking
@@ -626,7 +789,11 @@ final class WebTabRegistry {
     func state(for id: TabID) -> WebPageState? { tabs[id]?.state }
 
     func webTab(for tab: Tab, profileID: ProfileID) -> WebTab {
-        if let live = tabs[tab.id] { return live }
+        if let live = tabs[tab.id] {
+            if live.profileID == profileID { return live }
+            // moved to another profile: its page, cookies and way back belong to the one it left.
+            discard(tab.id, keepsHistory: false)
+        }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore(for: profileID)
         configuration.allowsInlineMediaPlayback = true
@@ -642,10 +809,11 @@ final class WebTabRegistry {
             url: Self.loadableURL(for: tab),
             isPrivate: !configuration.websiteDataStore.isPersistent
         )
-        let live = WebTab(id: tab.id, configuration: configuration)
+        let live = WebTab(id: tab.id, profileID: profileID, configuration: configuration)
         live.registry = self
         MobilePasswords.shared.attach(live)
         MobileBoostRuntime.shared.attach(live)
+        MobileFloatingVideo.shared.attach(live)
         tabs[tab.id] = live
         liveTabIDs.insert(tab.id)
         if let startURL = Self.loadableURL(for: tab) {
@@ -673,14 +841,19 @@ final class WebTabRegistry {
         return store
     }
 
-    func discard(_ id: TabID) {
+    func discard(_ id: TabID, keepsHistory: Bool = true) {
+        MobileFloatingVideo.shared.forget(id)
         PageFitCoordinator.shared.forget(id)
         if let tab = tabs[id] { CameraWrapCoordinator.shared.forget(tab) }
         darkMode.forget(id)
         MobilePasswords.shared.forget(id)
         MobileBoostRuntime.shared.forget(id)
         let wasPrivate = tabs[id].map(SiteDarkModeCoordinator.isPrivate) ?? false
-        if let tab = tabs[id] { saveHistory(of: tab) }
+        if !keepsHistory {
+            forgetHistory(id)
+        } else if let tab = tabs[id] {
+            saveHistory(of: tab)
+        }
         tabs.removeValue(forKey: id)?.tearDown()
         liveTabIDs.remove(id)
         // a private session's Dark Mode choices end with its last tab.
@@ -689,23 +862,34 @@ final class WebTabRegistry {
         }
     }
 
-    func discardAll(except keep: Set<TabID>) {
-        for id in tabs.keys where !keep.contains(id) { discard(id) }
+    func owns(_ tab: WebTab) -> Bool { tabs[tab.id] === tab }
+
+    func isOnScreen(_ id: TabID) -> Bool {
+        browser?.services.liveWindows.contains { $0.isDisplaying(id) } ?? false
     }
 
-    // keeps memory bounded: the least recently used pages beyond the limit drop their web view and reload when shown again.
-    private func evictIfNeeded(keeping current: TabID) {
-        guard tabs.count > liveTabLimit, let browser else { return }
-        let ranked = tabs.keys
-            .filter { $0 != current && !ReaderCenter.shared.isReading(tabID: $0) }
+    private func isInUse(_ id: TabID) -> Bool {
+        isOnScreen(id) || MobileFloatingVideo.shared.isFloating(id) || ReaderCenter.shared.isReading(tabID: id)
+    }
+
+    private func coldestFirst() -> [TabID] {
+        guard let browser else { return [] }
+        return tabs.keys
+            .filter { !isInUse($0) }
             .sorted { (browser.store.tab($0)?.lastAccessedAt ?? .distantPast) < (browser.store.tab($1)?.lastAccessedAt ?? .distantPast) }
-        for id in ranked.prefix(tabs.count - liveTabLimit) { discard(id) }
     }
 
-    func handleMemoryWarning(active: TabID?) {
-        var keep: Set<TabID> = active.map { [$0] } ?? []
-        if let reading = ReaderCenter.shared.activeTabID { keep.insert(reading) }
-        discardAll(except: keep)
+    private func evictIfNeeded(keeping current: TabID) {
+        guard tabs.count > liveTabLimit else { return }
+        for id in coldestFirst().filter({ $0 != current }).prefix(tabs.count - liveTabLimit) { discard(id) }
+    }
+
+    // gives back what costs nothing to rebuild first, then a third of the pages at a time. ios warns again if it needs more.
+    func handleMemoryWarning() {
+        warmup.stop()
+        PageParking.shared.releaseAll()
+        let cold = coldestFirst()
+        for id in cold.prefix((cold.count + 2) / 3) { discard(id) }
     }
 
     // MARK: page callbacks
@@ -746,8 +930,11 @@ final class WebTabRegistry {
     func pageDidFinish(_ tab: WebTab) {
         saveHistory(of: tab)
         darkMode.pageDidFinish(tab)
-        tab.reader.pageDidFinish()
-        PageFitCoordinator.shared.pageDidFinish(tab)
+        // run again when the page comes back from the floating player.
+        if !MobileFloatingVideo.shared.isFloating(tab.id) {
+            tab.reader.pageDidFinish()
+            PageFitCoordinator.shared.pageDidFinish(tab)
+        }
         browser?.recordVisit(tabID: tab.id, url: tab.state.url, title: tab.state.title)
     }
 
@@ -755,16 +942,23 @@ final class WebTabRegistry {
         browser?.openFromPage(url, openerID: opener.id)
     }
 
-    func presentDialog(_ dialog: PageDialog) async -> PageDialogResult {
+    func presentDialog(_ dialog: PageDialog, from tabID: TabID) async -> PageDialogResult {
         await withCheckedContinuation { continuation in
-            if let existing = pendingDialog {
-                existing.resume(.dismissed)
-            }
-            pendingDialog = PendingPageDialog(dialog: dialog) { [weak self] result in
-                self?.pendingDialog = nil
-                continuation.resume(returning: result)
+            pendingDialog?.resume(.dismissed)
+            let id = UUID()
+            // an alert's button and its dismissal both answer; the first one counts.
+            var answer: CheckedContinuation<PageDialogResult, Never>? = continuation
+            pendingDialog = PendingPageDialog(id: id, tabID: tabID, dialog: dialog) { [weak self] result in
+                if self?.pendingDialog?.id == id { self?.pendingDialog = nil }
+                answer?.resume(returning: result)
+                answer = nil
             }
         }
+    }
+
+    func dismissDialog(of tabID: TabID) {
+        guard let pendingDialog, pendingDialog.tabID == tabID else { return }
+        pendingDialog.resume(.dismissed)
     }
 }
 

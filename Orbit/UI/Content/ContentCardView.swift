@@ -83,8 +83,7 @@ struct PageScrollerColorScheme: ViewModifier {
             }
     }
 
-    // Reselecting a tab whose finished document already has its scheme (or was read and has no colour) runs no
-    // script: the round trip would land in the page's first frames. Any load forgets that, so the next document is done again.
+    // A settled document is skipped on reselect, as the script would land in the page's first frames; any load unsettles it.
     private func sync() async {
         guard let contents, !isDarkModeActive else { return }
         let contentsID = contents.id
@@ -273,6 +272,13 @@ struct SingleTabContentView: View {
         }
     }
 
+    /// The background of the page about to appear, so a page still loading reads as itself and not as a blank pane.
+    private var pageBackground: Color {
+        let resolver = PaneHeaderColorResolver.shared
+        let known = env.documentColors[tab.id] ?? resolver.documentColor(forTab: tab.id) ?? env.themeColors[tab.id]
+        return Color(nsColor: known?.nsColor ?? .textBackgroundColor)
+    }
+
     @ViewBuilder
     private var webLayer: some View {
         if env.crashedTabs.contains(tab.id) {
@@ -296,7 +302,7 @@ struct SingleTabContentView: View {
                 if let snapshot = env.rendererSnapshot(for: tab.id) {
                     RendererSnapshotImage(image: snapshot)
                 } else {
-                    Color(nsColor: .textBackgroundColor)
+                    pageBackground
                 }
             }
             .task(id: tab.id) { env.materializeDisplayedTab(tab.id) }
@@ -313,6 +319,14 @@ struct SingleTabContentView: View {
     }
 }
 
+/// Whether a released tab's last picture stands over its page.
+enum ReleasedPageHold {
+    /// A page that was ready the first time it was shown is never covered: the picture is older than what it shows.
+    static func showsPicture(pageIsReady: Bool, waitedForLoad: Bool) -> Bool {
+        !pageIsReady || waitedForLoad
+    }
+}
+
 /// A released tab's last picture held over its new page until that page has loaded, so returning to the tab reads
 /// as the page already being there. Never takes a click: input reaches the live page underneath.
 private struct ReleasedTabSnapshotOverlay: View {
@@ -325,8 +339,7 @@ private struct ReleasedTabSnapshotOverlay: View {
     // A slow page is shown as it is after this rather than kept behind a picture nobody can use.
     private static let longestHold: Duration = .seconds(3)
 
-    // True once this page has been seen not ready. A page already loaded when shown (rebuilt in the background)
-    // drops the picture at once instead of flashing an older frame over itself.
+    // True once this page has been seen not ready.
     @State private var waitedForLoad = false
 
     // A fresh renderer has no URL until its load starts, so "has a URL and is not loading" is a finished load.
@@ -339,23 +352,26 @@ private struct ReleasedTabSnapshotOverlay: View {
         let ready = isPageReady
         ZStack {
             Color.clear
-            if let image = env.rendererSnapshot(for: tabID) {
+            if ReleasedPageHold.showsPicture(pageIsReady: ready, waitedForLoad: waitedForLoad),
+               let image = env.rendererSnapshot(for: tabID) {
                 RendererSnapshotImage(image: image)
                     .transition(.opacity)
                     .task(id: ready) { await dropWhenPainted(ready: ready) }
             }
         }
         .allowsHitTesting(false)
+        .onChange(of: ready, initial: true) { _, ready in
+            if !ready {
+                waitedForLoad = true
+            } else if !waitedForLoad {
+                env.discardRendererSnapshot(for: tabID)
+            }
+        }
         .onAppear { env.noteRendererShown(contentsID) }
     }
 
     private func dropWhenPainted(ready: Bool) async {
-        if ready {
-            if waitedForLoad { try? await Task.sleep(for: Self.paintGrace) }
-        } else {
-            waitedForLoad = true
-            try? await Task.sleep(for: Self.longestHold)
-        }
+        try? await Task.sleep(for: ready ? Self.paintGrace : Self.longestHold)
         guard !Task.isCancelled else { return }
         withAnimation(OrbitMotion.fade) { env.discardRendererSnapshot(for: tabID) }
     }

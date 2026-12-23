@@ -329,8 +329,6 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     var navigationState = NavigationState()
     var mediaState = MediaState.idle {
         didSet {
-            // Play, pause and PiP change how often the media probe runs; a long idle wait must not delay that.
-            mediaProbeCadenceMayHaveChanged()
             guard oldValue.isPictureInPictureActive != mediaState.isPictureInPictureActive else { return }
             (webView as? OrbitWebView)?.setFloatingInPictureInPicture(mediaState.isPictureInPictureActive)
         }
@@ -429,8 +427,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         OrbitDevToolsStore.shared.session(for: self)?.device.reinstallUserScript()
     }
 
-    /// Opens a connection (DNS, TCP, TLS) to an http(s) origin the user is likely to open next. At most once per
-    /// origin and profile every few seconds; `fromPage` skips the page's own origin, which is already connected.
+    /// Warms a connection to a likely next http(s) origin, throttled per origin and profile; `fromPage`'s own origin is skipped.
     func preconnect(to url: URL, fromPage page: URL? = nil) {
         guard !isClosed, !isExtensionPage,
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -455,13 +452,13 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         extras.navigationFailureReported = false
         webView.interactionState = data
         guard webView.backForwardList.currentItem != nil else { return false }
-        // The list is back, but WebKit rebuilds the current page from its cache, as a Back would. A tab that slept is shown fresh, as it always was, so once that load has finished the page is loaded again over the restored list. A reload asked for now is ignored.
-        extras.reloadAfterRestore = true
+        extras.reloadAfterRestore = false
+        awaitingRestoredPage = true
         if let url = webView.url ?? webView.backForwardList.currentItem?.url {
             navigationState.url = url
             navigationState.isLoading = true
             navigationState.progress = 0
-            navigationState.security = Self.security(for: url)
+            navigationState.security = securityLevel(for: url)
         }
         navigationState.canGoBack = webView.canGoBack
         navigationState.canGoForward = webView.canGoForward
@@ -469,9 +466,31 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         return true
     }
 
+    /// WebKit rebuilds a restored page from its cache, as a Back would, and ignores a reload until that has finished.
+    private var awaitingRestoredPage = false
+
+    func reloadOnceRestored() {
+        if awaitingRestoredPage { extras.reloadAfterRestore = true }
+    }
+
+    private func reloadRestoredPageIfEmpty() {
+        guard let url = webView.url, url.scheme == "https" || url.scheme == "http" else { return }
+        Task { [weak self] in
+            let probe = "!document.body || (!document.body.firstElementChild && !document.body.textContent.trim())"
+            let isEmpty = try? await self?.evaluateJavaScript(probe, inIsolatedWorld: true) as? Bool
+            guard isEmpty == true, let self, !self.isClosed, !self.webView.isLoading, self.webView.url == url else { return }
+            self.webView.reload()
+        }
+    }
+
     func load(_ url: URL) {
-        guard !isClosed else { return }
+        start(URLRequest(url: url), reloadsCommittedPage: true)
+    }
+
+    private func start(_ request: URLRequest, reloadsCommittedPage: Bool) {
+        guard !isClosed, let url = request.url else { return }
         extras.reloadAfterRestore = false
+        awaitingRestoredPage = false
         // Scripts changed earlier in this turn are coalesced; they must be in place before this navigation starts.
         engine.flushPendingScriptReinstall()
         let resolved = engine.resolvedExtensionURL(url)
@@ -482,15 +501,17 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         navigationState.url = resolved
         navigationState.isLoading = true
         navigationState.progress = 0
-        navigationState.security = Self.security(for: resolved)
+        navigationState.security = securityLevel(for: resolved)
         publishNavigation()
         if resolved.isFileURL {
             webView.loadFileURL(resolved, allowingReadAccessTo: resolved.deletingLastPathComponent())
-        } else if webView.backForwardList.currentItem != nil, let current = webView.url,
+        } else if reloadsCommittedPage, webView.backForwardList.currentItem != nil, let current = webView.url,
                   Self.sameNavigationURL(current, resolved), webView.reload() != nil {
             // load() of the committed URL stays the same document, so nothing is requested again.
         } else {
-            webView.load(URLRequest(url: resolved))
+            var request = request
+            request.url = resolved
+            webView.load(request)
         }
     }
 
@@ -602,6 +623,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     func reload(ignoringCache: Bool) {
         guard !isClosed else { return }
+        reloadOnceRestored()
         if ignoringCache {
             // load() of the committed URL is FrameLoadType::Same and ignores the reload cache policy; stopLoading() first cancels it.
             reloadDocumentFromOrigin()
@@ -687,7 +709,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         }
     }
 
-    /// Worlds the browser runs its own features in. Like the one below, a named world shares one global per frame only once a script is installed in it.
+    /// Worlds the browser runs its own features in. Like the one below, a named world shares one global per frame only once a script is installed in it, and every evaluation in these targets the main frame.
     static let featureWorldNames = ["OrbitDarkMode", "OrbitReader"]
 
     static func installFeatureWorlds(on controller: WKUserContentController) {
@@ -697,7 +719,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             controller.addUserScript(WKUserScript(
                 source: marker,
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
+                forMainFrameOnly: true,
                 in: WKContentWorld.world(name: name)
             ))
         }
@@ -714,7 +736,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         controller.addUserScript(WKUserScript(
             source: isolatedWorldSource,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
+            forMainFrameOnly: true,
             in: isolatedWorld
         ))
     }
@@ -759,6 +781,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         guard !isClosed else { return }
         applyMute(muted)
         mediaState.isMuted = muted
+        PictureInPicturePresenter.shared.session(for: self)?.panel.controls.isTabMuted = muted
         if muted { mediaState.isAudible = false }
         delegate?.webContents(self, didChangeMediaState: mediaState)
     }
@@ -770,7 +793,6 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     func setVisible(_ visible: Bool) {
         (webView as? OrbitWebView)?.declareVisible(visible)
-        mediaProbeCadenceMayHaveChanged()
         guard isHiddenFromPane == visible else { return }
         let inspector = OrbitDevToolsStore.shared.session(for: self)
         let wasVisible = inspector?.isPanelVisible ?? false
@@ -784,6 +806,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             _ = try? await self?.webView.evaluateJavaScript(PictureInPictureScript.source, withUserGesture: true)
         }
     }
+
+    /// What WebKit last said about this page floating a video; nil until it has said anything.
+    var nativePictureInPicture: Bool?
 
     /// When the page was last asked to enter or leave picture-in-picture. The media report can lag the window, so a request this recent counts as a window that may be open.
     private var pictureInPictureRequestedAt: Date?
@@ -1111,6 +1136,8 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     func teardown(notifyExtensionController: Bool) {
         guard !isClosed else { return }
         endPictureInPictureForClose()
+        PictureInPicturePresenter.shared.pageClosed(self)
+        LoadRecovery.shared.forget(id)
         isClosed = true
         let closeHook = extras.closeHook
         extras.closeHook = nil
@@ -1163,8 +1190,14 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         else { return }
         switch channel {
         case MediaSessionObserverScript.channelName:
-            mediaState = MediaSessionObserverScript.apply(payloadJSON: json, to: mediaState)
+            var reported = MediaSessionObserverScript.apply(payloadJSON: json, to: mediaState)
+            // the page's report can trail the window; webkit's own signal is never late
+            if let floating = nativePictureInPicture { reported.isPictureInPictureActive = floating }
+            guard reported != mediaState else { return }
+            let titleChanged = reported.nowPlayingTitle != mediaState.nowPlayingTitle
+            mediaState = reported
             delegate?.webContents(self, didChangeMediaState: mediaState)
+            if titleChanged { PictureInPicturePresenter.shared.session(for: self)?.pageStateDidChange() }
         case PageColorObserverScript.channelName:
             guard let reading = PageColorObserverScript.decode(payloadJSON: json) else { return }
             delegate?.webContents(self, didChangeThemeColor: reading.color)
@@ -1199,12 +1232,13 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         extras.redirectedLoadURL = nil
+        LoadRecovery.shared.forget(id)
         passwordNavigationStarted()
         navigationState.isLoading = true
         navigationState.progress = 0.1
         if let url = webView.url {
             navigationState.url = url
-            navigationState.security = Self.security(for: url)
+            navigationState.security = securityLevel(for: url)
             engine.noteMainFrameNavigationStarted(
                 self, url: url, navigationType: extras.mainFrameNavigationType, browserInitiated: extras.browserInitiatedLoad
             )
@@ -1226,7 +1260,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         extras.requestedLoadURL = nil
         if let url = webView.url {
             navigationState.url = url
-            navigationState.security = Self.security(for: url, mixedContent: !webView.hasOnlySecureContent)
+            navigationState.security = securityLevel(for: url, mixedContent: !webView.hasOnlySecureContent)
             if engine.blockerDecision(url: url.absoluteString, documentURL: url.absoluteString, resourceType: .document) {
                 webView.stopLoading()
                 delegate?.webContents(self, didFailLoading: EngineError(code: .blockedByPolicy, url: url))
@@ -1241,6 +1275,8 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let wasRestored = awaitingRestoredPage
+        awaitingRestoredPage = false
         if extras.reloadAfterRestore {
             // The restored copy is not what the person should see; the app hears of the load that follows.
             extras.reloadAfterRestore = false
@@ -1250,6 +1286,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         passwordNavigationFinished()
         rebuildCosmeticScriptsIfNeeded()
         extras.requestedLoadURL = nil
+        extras.hasRetriedConnection = false
         navigationState.isLoading = false
         navigationState.progress = 1
         contentSizing?.measure()
@@ -1268,6 +1305,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         discoverFavicon()
         engine.extensionController.didChangeTabProperties([.URL, .title, .loading], for: self)
         continueOriginReloadIfNeeded()
+        if wasRestored { reloadRestoredPageIfEmpty() }
     }
 
     func noteEngineLoading(isLoading: Bool, progress: Double) {
@@ -1292,7 +1330,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         // A load Orbit started keeps its requested address until that document commits.
         if navigationState.isLoading, extras.requestedLoadURL != nil { return }
         navigationState.url = url
-        navigationState.security = Self.security(for: url, mixedContent: url.scheme?.caseInsensitiveCompare("https") == .orderedSame && !webView.hasOnlySecureContent)
+        navigationState.security = securityLevel(for: url, mixedContent: url.scheme?.caseInsensitiveCompare("https") == .orderedSame && !webView.hasOnlySecureContent)
         navigationState.canGoBack = webView.canGoBack
         navigationState.canGoForward = webView.canGoForward
         publishNavigation()
@@ -1333,6 +1371,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if recoverLoad(from: error as NSError) { return }
         noteMainFrameFailure(error)
         fail(error)
     }
@@ -1353,11 +1392,16 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         if navigationResponse.isForMainFrame, let http {
             OrbitInspectNativeNetwork.mainFrameDidReceive(contents: self, response: http)
             OrbitDevToolsStore.shared.ensureSession(for: self).security.noteDocumentResponse(http)
+            if http.statusCode >= 400 { reloadOnceRestored() }
         }
         let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?
             .trimmingCharacters(in: .whitespaces).lowercased()
         let isAttachment = disposition?.hasPrefix("attachment") == true
-        decisionHandler(isAttachment || !navigationResponse.canShowMIMEType ? .download : .allow)
+        let isDownload = isAttachment || !navigationResponse.canShowMIMEType
+        if !isDownload, let url = navigationResponse.response.url {
+            SiteDarkModeRuntime.shared.prepareNavigation(self, to: url, isMainFrame: navigationResponse.isForMainFrame)
+        }
+        decisionHandler(isDownload ? .download : .allow)
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
@@ -1457,7 +1501,17 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             return
         }
         let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        if mainFrame { extras.mainFrameNavigationType = navigationAction.navigationType }
+        // No target frame is a link for a new tab, which leaves this page's own load as it was.
+        if navigationAction.targetFrame?.isMainFrame == true {
+            // The page was left before its restore finished: reloading now would repeat whatever replaced it, a sent form included.
+            if ![.backForward, .reload].contains(navigationAction.navigationType) {
+                extras.reloadAfterRestore = false
+                awaitingRestoredPage = false
+            }
+            extras.mainFrameNavigationType = navigationAction.navigationType
+            let isGet = (navigationAction.request.httpMethod ?? "GET").uppercased() == "GET"
+            extras.repeatableMainFrameRequest = isGet ? navigationAction.request : nil
+        }
         if mainFrame, needsDifferentWebView(for: url) {
             if !isExtensionPage,
                !engine.permitsWebInitiatedNavigation(to: url, from: navigationAction.sourceFrame.request.url) {
@@ -1482,6 +1536,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         ) ?? true
         if allow, mainFrame {
             OrbitInspectNativeNetwork.mainFrameWillLoad(contents: self, request: navigationAction.request)
+        }
+        if allow, let target = navigationAction.targetFrame {
+            SiteDarkModeRuntime.shared.prepareNavigation(self, to: url, isMainFrame: target.isMainFrame)
         }
         decisionHandler(allow ? .allow : .cancel)
     }
@@ -1555,14 +1612,19 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         // Read now, while the URLs still describe the navigation that raised the challenge.
         let isMainDocument = Self.challengeIsForMainDocument(
             challenge.protectionSpace,
-            documentURLs: [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.redirectedLoadURL]
+            documentURLs: challengeDocumentURLs
         )
         // Every TLS connection the page opens lands here. Trust evaluation can block on revocation and
         // intermediate-certificate fetches, so it runs off the main thread, where it stalled every tab and the UI.
         let pendingChallenge = challenge
         nonisolated(unsafe) let pendingTrust = trust
+        let exceptions = certificateExceptions
+        let profile = webKitSession.identifier
         Self.trustEvaluationQueue.async {
-            let problem = Self.certificateProblem(from: pendingChallenge)
+            let problem = Self.unapproved(
+                Self.certificateProblem(from: pendingChallenge), trust: pendingTrust,
+                space: pendingChallenge.protectionSpace, exceptions: exceptions, profile: profile
+            )
             Task { @MainActor in
                 guard let problem else {
                     completionHandler(Self.untroubledServerTrustDisposition, URLCredential(trust: pendingTrust))
@@ -1573,7 +1635,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
                     completionHandler(.performDefaultHandling, nil)
                     return
                 }
-                let allow = await self.trustDecision(for: pendingChallenge.protectionSpace, problem: problem)
+                let allow = await self.acceptsCertificate(pendingTrust, space: pendingChallenge.protectionSpace, problem: problem)
                 if allow {
                     completionHandler(.useCredential, URLCredential(trust: pendingTrust))
                 } else {
@@ -1759,6 +1821,35 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         }
     }
 
+    /// True when already reloading. Retries a dropped connection, or waits for the network to return; never resends a form.
+    private func recoverLoad(from error: NSError) -> Bool {
+        guard error.domain == NSURLErrorDomain, LoadRecovery.isConnectionFailure(error.code),
+              let request = extras.repeatableMainFrameRequest else { return false }
+        // Anything but a reload repeats the request itself: reloading a page that answered a form would send the form again.
+        let wasReload = extras.mainFrameNavigationType == .reload
+        let historyItem = extras.mainFrameNavigationType == .backForward ? historyItem(for: request.url) : nil
+        if error.code == NSURLErrorNetworkConnectionLost, !extras.hasRetriedConnection {
+            extras.hasRetriedConnection = true
+            if let historyItem, webView.go(to: historyItem) != nil { return true }
+            if !wasReload || webView.reload() == nil { webView.load(request) }
+            return true
+        }
+        LoadRecovery.shared.retryWhenConnected(id) { [weak self] in
+            guard let self, !self.isClosed, !self.navigationState.isLoading else { return }
+            if let historyItem, self.webView.go(to: historyItem) != nil { return }
+            self.start(request, reloadsCommittedPage: wasReload)
+        }
+        return false
+    }
+
+    /// The entry a failed Back or Forward was going to; loading its address instead would add an entry and drop the ones ahead.
+    private func historyItem(for url: URL?) -> WKBackForwardListItem? {
+        let list = webView.backForwardList
+        // While the failure is being reported, WebKit still has the target as the current entry.
+        let nearest = [list.currentItem, list.backItem, list.forwardItem].compactMap { $0 } + list.backList.reversed() + list.forwardList
+        return nearest.first { $0.url == url }
+    }
+
     private func fail(_ error: Error) {
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
@@ -1769,6 +1860,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         // The load that was requested has ended without a document.
         extras.requestedLoadURL = nil
         extras.reloadAfterRestore = false
+        awaitingRestoredPage = false
         // WebKitErrorFrameLoadInterruptedByPolicyChange: the load became a download.
         if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
             navigationState.isLoading = false
@@ -1908,8 +2000,9 @@ extension WebKitWebContents {
     @objc(webView:resourceLoad:didSendRequest:)
     func webView(_ webView: WKWebView, resourceLoad info: NSObject, didSendRequest request: URLRequest) {
         guard let url = request.url else { return }
-        let key = Self.resourceLoadKey(info)
         OrbitInspectNativeNetwork.requestSent(contents: self, info: info, request: request)
+        guard engine.services.anyExtensionMayUseWebRequest else { return }
+        let key = Self.resourceLoadKey(info)
         let record = Self.httpRecord(info: info, url: url, method: request.httpMethod ?? "GET")
         extras.httpWebRequests[key] = record
         engine.services.reportHTTPWebRequest(
@@ -1921,8 +2014,9 @@ extension WebKitWebContents {
 
     @objc(webView:resourceLoad:didReceiveResponse:)
     func webView(_ webView: WKWebView, resourceLoad info: NSObject, didReceiveResponse response: URLResponse) {
-        let key = Self.resourceLoadKey(info)
         OrbitInspectNativeNetwork.responseReceived(contents: self, info: info, response: response)
+        guard engine.services.anyExtensionMayUseWebRequest else { return }
+        let key = Self.resourceLoadKey(info)
         var record = extras.httpWebRequests[key] ?? Self.httpRecord(
             info: info,
             url: response.url ?? URL(string: "about:blank")!,
@@ -1949,16 +2043,22 @@ extension WebKitWebContents {
         didCompleteWithError error: Error?,
         response: URLResponse?
     ) {
-        let key = Self.resourceLoadKey(info)
         OrbitInspectNativeNetwork.completed(contents: self, info: info, error: error, response: response)
+        let failedInTopFrame = error != nil && Self.isTopFrame(info)
+        if failedInTopFrame, let error { noteMainFrameFailure(error) }
+        guard engine.services.anyExtensionMayUseWebRequest else {
+            // left by an extension unloaded while requests were in flight
+            if !extras.httpWebRequests.isEmpty { extras.httpWebRequests.removeAll() }
+            return
+        }
+        let key = Self.resourceLoadKey(info)
         var record = extras.httpWebRequests.removeValue(forKey: key) ?? Self.httpRecord(
             info: info,
             url: response?.url ?? URL(string: "about:blank")!,
             method: "GET"
         )
         if let response { Self.fillResponse(&record, response) }
-        if let error, Self.isTopFrame(info) {
-            noteMainFrameFailure(error)
+        if failedInTopFrame {
             engine.services.reportHTTPWebRequest(
                 events: ["onErrorOccurred"],
                 record: record,

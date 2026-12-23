@@ -192,20 +192,18 @@ public enum MediaSessionObserverScript {
           }
 
           // Polled, not watched: patching MediaSession's setters fails anti-bot scripts' native-code check.
-          // The timer only exists while the page is visible or hidden-but-playing (background audio still needs
-          // its track metadata polled for the mini player). A hidden page with nothing playing has no timer at
-          // all, so the web process can nap; play events and visibilitychange re-arm it.
+          // The timer exists only while media plays. A page with nothing playing holds none, visible or not.
           var __orbitPollTimer = null;
 
           function pollTick() {
-            if (document.hidden && !anyLiveMedia()) { disarmPoll(); return; }
+            if (!anyLiveMedia()) { disarmPoll(); }
             document.querySelectorAll('video, audio').forEach(enforceMute);
             reportPlaybackState();
             checkMediaSession();
           }
 
           function armPoll() {
-            if (__orbitPollTimer === null) { __orbitPollTimer = setInterval(pollTick, 2000); }
+            if (__orbitPollTimer === null) { __orbitPollTimer = setInterval(pollTick, 5000); }
           }
 
           function disarmPoll() {
@@ -213,17 +211,27 @@ public enum MediaSessionObserverScript {
           }
 
           document.addEventListener('visibilitychange', function() {
-            if (document.hidden) {
-              if (!anyLiveMedia()) { disarmPoll(); }
-              return;
-            }
-            armPoll();
+            if (document.hidden) { return; }
+            if (anyLiveMedia()) { armPoll(); }
             document.querySelectorAll('video, audio').forEach(enforceMute);
             reportPlaybackState();
             checkMediaSession();
           });
 
-          armPoll();
+          // rides on an event the playing media already fires, so a new track shows up without another timer
+          var __orbitLastTimeUpdate = 0;
+          document.addEventListener('timeupdate', function() {
+            var now = Date.now();
+            if (now - __orbitLastTimeUpdate < 1000) { return; }
+            __orbitLastTimeUpdate = now;
+            checkMediaSession();
+          }, true);
+
+          window.__orbitMediaWake = function() {
+            reportPlaybackState();
+            checkMediaSession();
+            if (anyLiveMedia()) { armPoll(); }
+          };
         })();
         """
     }
@@ -239,6 +247,9 @@ public enum MediaSessionObserverScript {
             allFrames: false
         )
     }
+
+    /// Run when WebKit reports sound starting or stopping, which covers media the page never put in its document.
+    public static let wake = "window.__orbitMediaWake && window.__orbitMediaWake(); true"
 
     // MARK: - Mute
 

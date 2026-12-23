@@ -86,7 +86,7 @@ struct TabRowPresentation: Equatable {
         return lhs.progress == rhs.progress
     }
 
-    private static func visibleTabMatches(_ lhs: Tab, _ rhs: Tab) -> Bool {
+    static func visibleTabMatches(_ lhs: Tab, _ rhs: Tab) -> Bool {
         lhs.id == rhs.id
             && lhs.spaceID == rhs.spaceID
             && lhs.section == rhs.section
@@ -98,6 +98,48 @@ struct TabRowPresentation: Equatable {
             && lhs.isMuted == rhs.isMuted
             && lhs.pinnedURL == rhs.pinnedURL
             && lhs.pinnedTitle == rhs.pinnedTitle
+    }
+}
+
+/// What a row draws from window-wide state, read once by the list that owns the row so the row itself depends on none of it.
+struct TabRowStatus: Equatable {
+    var isActive: Bool
+    var isOpen: Bool
+    var isAudible: Bool
+    var isPeeking: Bool
+
+    init(_ tabID: TabID, in env: AppEnvironment) {
+        isActive = env.activeTabID == tabID
+        isOpen = env.isTabOpen(tabID)
+        isAudible = env.mediaStates[tabID]?.isAudible ?? false
+        isPeeking = PeekState.shared.activePreview?.sourceTabID == tabID
+    }
+}
+
+struct TabRowValue: Equatable {
+    var tab: Tab
+    var status: TabRowStatus
+
+    init(_ tab: Tab, in env: AppEnvironment) {
+        self.tab = tab
+        status = TabRowStatus(tab.id, in: env)
+    }
+
+    static func == (lhs: TabRowValue, rhs: TabRowValue) -> Bool {
+        lhs.status == rhs.status && TabRowPresentation.visibleTabMatches(lhs.tab, rhs.tab)
+    }
+}
+
+@MainActor
+enum SidebarRowEvaluations {
+    #if DEBUG
+    static var counts: [UUID: Int] = [:]
+    #endif
+
+    static func note(_ id: UUID) {
+        #if DEBUG
+        counts[id, default: 0] += 1
+        #endif
     }
 }
 
@@ -163,19 +205,29 @@ enum SidebarRowPillHitTarget {
     }
 }
 
-struct TabRowView: View {
+struct TabRowView: View, Equatable {
     @Environment(AppEnvironment.self) private var env
     var tab: Tab
     var depth: Int = 0
     var theme: SpaceTheme
+    var status: TabRowStatus?
     private var forcesHoveredAppearanceForTesting: Bool
 
     // ImageRenderer has no pointer, so a genuinely hovered row (close button visible, title narrowed) could never be captured otherwise; see SidebarMiniPlayerView's alwaysExpanded.
-    init(tab: Tab, depth: Int = 0, theme: SpaceTheme, forcesHoveredAppearanceForTesting: Bool = false) {
+    init(tab: Tab, depth: Int = 0, theme: SpaceTheme, status: TabRowStatus? = nil, forcesHoveredAppearanceForTesting: Bool = false) {
         self.tab = tab
         self.depth = depth
         self.theme = theme
+        self.status = status
         self.forcesHoveredAppearanceForTesting = forcesHoveredAppearanceForTesting
+    }
+
+    static func == (lhs: TabRowView, rhs: TabRowView) -> Bool {
+        lhs.depth == rhs.depth
+            && lhs.theme == rhs.theme
+            && lhs.status == rhs.status
+            && lhs.forcesHoveredAppearanceForTesting == rhs.forcesHoveredAppearanceForTesting
+            && TabRowPresentation.visibleTabMatches(lhs.tab, rhs.tab)
     }
 
     // Only the loading fields the row draws, read through this tab's own mirror: reading the whole navigationStates dictionary made every row re-evaluate on any tab's progress tick.
@@ -185,21 +237,37 @@ struct TabRowView: View {
     }
 
     var body: some View {
+        let _ = SidebarRowEvaluations.note(tab.id)
+        let drawn = status ?? TabRowStatus(tab.id, in: env)
         TabRowChrome(
             presentation: TabRowPresentation(
                 tab: tab,
                 depth: depth,
                 theme: theme,
-                isActive: env.activeTabID == tab.id,
-                isOpen: env.isTabOpen(tab.id),
+                isActive: drawn.isActive,
+                isOpen: drawn.isOpen,
                 navigationState: loadingState,
-                isAudible: env.mediaStates[tab.id]?.isAudible ?? false,
-                isPeeking: PeekState.shared.activePreview?.sourceTabID == tab.id
+                isAudible: drawn.isAudible,
+                isPeeking: drawn.isPeeking
             ),
             forcesHoveredAppearanceForTesting: forcesHoveredAppearanceForTesting
         )
         .equatable()
         .id(tab.id)
+    }
+}
+
+/// A pointer resting on a tab's row or tile is about to open it, so its page is loaded ahead of the click.
+@MainActor
+enum TabHoverIntent {
+    static let restDelay: Duration = .milliseconds(120)
+
+    static func warm(_ tabID: TabID, in env: AppEnvironment) -> Task<Void, Never> {
+        Task {
+            try? await Task.sleep(for: restDelay)
+            guard !Task.isCancelled else { return }
+            env.warmTab(tabID)
+        }
     }
 }
 
@@ -212,6 +280,7 @@ private struct TabRowChrome: View, Equatable {
     @State private var rename = TabTitleRename()
     @FocusState private var titleFieldFocused: Bool
     @State private var previewTask: Task<Void, Never>?
+    @State private var warmTask: Task<Void, Never>?
     @State private var previewImage: NSImage?
     @State private var showPreview = false
 
@@ -296,6 +365,8 @@ private struct TabRowChrome: View, Equatable {
         .onHover { hovering in
             isHovering = hovering
             handleHoverPreview(hovering)
+            warmTask?.cancel()
+            warmTask = hovering ? TabHoverIntent.warm(tab.id, in: env) : nil
         }
         .orbitRightClickMenu { TabContextMenu(env: env, tab: tab, onRename: renameAction).entries }
         // orbitHoverPopover, not .popover: a plain SwiftUI .popover is .transient and installs an event monitor that eats the very next mouse-down outside it, which would eat the click that follows a dwell-triggered preview.
@@ -581,13 +652,18 @@ struct TabContextMenu {
             ])))
         }
         entries.append(.divider())
-        entries.append(.item(OrbitContextMenuItem(title: "Add Split View", systemImage: "rectangle.split.2x1", submenu: [
-            .item(OrbitContextMenuItem(title: "Split Right", systemImage: "rectangle.righthalf.inset.filled") { splitWithNewTab(edge: .right) }),
-            .item(OrbitContextMenuItem(title: "Split Left", systemImage: "rectangle.lefthalf.inset.filled") { splitWithNewTab(edge: .left) }),
-            .item(OrbitContextMenuItem(title: "Split Up", systemImage: "rectangle.tophalf.inset.filled") { splitWithNewTab(edge: .top) }),
-            .item(OrbitContextMenuItem(title: "Split Down", systemImage: "rectangle.bottomhalf.inset.filled") { splitWithNewTab(edge: .bottom) }),
-        ])))
-        if env.splitGroup(for: tab.id) != nil {
+        let isInSplit = env.splitGroup(for: tab.id) != nil
+        entries.append(.item(OrbitContextMenuItem(
+            title: isInSplit ? "Split View" : "Add Split View",
+            systemImage: "rectangle.split.2x1",
+            submenu: isInSplit ? SplitLayoutOption.menuEntries(forPaneOf: tab, in: env) : [
+                .item(OrbitContextMenuItem(title: "Split Right", systemImage: "rectangle.righthalf.inset.filled") { splitWithNewTab(edge: .right) }),
+                .item(OrbitContextMenuItem(title: "Split Left", systemImage: "rectangle.lefthalf.inset.filled") { splitWithNewTab(edge: .left) }),
+                .item(OrbitContextMenuItem(title: "Split Up", systemImage: "rectangle.tophalf.inset.filled") { splitWithNewTab(edge: .top) }),
+                .item(OrbitContextMenuItem(title: "Split Down", systemImage: "rectangle.bottomhalf.inset.filled") { splitWithNewTab(edge: .bottom) }),
+            ]
+        )))
+        if isInSplit {
             entries.append(.item(OrbitContextMenuItem(title: "Separate All Tabs", systemImage: "rectangle.split.2x1.slash") {
                 if let groupID = env.splitGroup(for: tab.id)?.id { env.separateAllTabs(groupID) }
             }))

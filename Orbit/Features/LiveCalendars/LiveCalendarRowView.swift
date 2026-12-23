@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 // MARK: - The Join row
@@ -13,8 +12,10 @@ struct LiveCalendarJoinRow: View {
     @State private var now = Date()
     @State private var didJoin = false
 
-    private let tick = Timer.publish(every: LiveCalendarCountdown.refreshInterval, on: .main, in: .common)
-        .autoconnect()
+    private var needsClock: Bool {
+        _ = store.settingsRevision
+        return LiveCalendarSettings.isEnabled && hasCalendarFavourite
+    }
 
     private var hasCalendarFavourite: Bool {
         env.favorites(for: spaceID).contains { CalendarSiteMatcher.isCalendar($0.url) }
@@ -27,7 +28,8 @@ struct LiveCalendarJoinRow: View {
     }
 
     var body: some View {
-        Group {
+        // Not a Group: with no row to show, a Group has no view for the clock's task to run on.
+        VStack(alignment: .leading, spacing: 0) {
             if let event = joinableEvent {
                 row(event)
             } else if shouldOfferConnect {
@@ -36,7 +38,14 @@ struct LiveCalendarJoinRow: View {
                 deniedRow
             }
         }
-        .onReceive(tick) { now = $0 }
+        .task(id: needsClock) {
+            guard needsClock else { return }
+            let interval = LiveCalendarCountdown.refreshInterval
+            while !Task.isCancelled {
+                now = Date()
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval * 0.1))
+            }
+        }
         .onAppear { if LiveCalendarSettings.isEnabled { store.startRefreshing() } }
         .onChange(of: store.nextEvent?.id) { _, _ in didJoin = false }
     }

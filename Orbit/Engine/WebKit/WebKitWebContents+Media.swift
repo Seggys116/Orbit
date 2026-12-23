@@ -20,66 +20,27 @@ extension WebKitWebContents {
         unsafeBitCast(implementation, to: Function.self)(webView, selector, muted ? 1 : 0)
     }
 
-    /// The media-session script misses a playing element whose readyState has not reached HAVE_CURRENT_DATA, and its picture-in-picture report can lag the real window opening or closing.
-    func observeMediaSurfaces() {
-        let key = ObjectIdentifier(self)
-        let generation = MediaSurfaceWatch.bump(key)
-        MediaSurfaceWatch.tasks[key]?.cancel()
-        MediaSurfaceWatch.tasks[key] = Task { @MainActor [weak self] in
-            while !Task.isCancelled, MediaSurfaceWatch.generation(of: key) == generation {
-                guard let self else { return }
-                if self.isClosed {
-                    PaneFrameRestore.stop(self)
-                    MediaSurfaceWatch.sleepers[key] = nil
-                    MediaSurfaceWatch.waitingInterval[key] = nil
-                    return
-                }
-                if let interval = self.mediaProbeInterval {
-                    await self.refreshObservedMedia()
-                    await self.pauseBeforeNextMediaProbe(interval)
-                } else {
-                    await self.pauseBeforeNextMediaProbe(Self.idleRecheckInterval)
-                }
-            }
-        }
+    /// WebKit's own word on whether a video of this page floats, sent as the window opens and closes.
+    func pictureInPictureDidChange(_ isFloating: Bool) {
+        nativePictureInPicture = isFloating
+        if isFloating { PictureInPicturePresenter.shared.claim(for: self) }
+        guard mediaState.isPictureInPictureActive != isFloating else { return }
+        mediaState.isPictureInPictureActive = isFloating
+        delegate?.webContents(self, didChangeMediaState: mediaState)
     }
 
-    /// Without live media the page script's own play, pause and picture-in-picture events are the whole story, so
-    /// no script round trip is made at all. An audible tab that is not playing is not probed either: the probe
-    /// only reads media elements, so it could not report anything the page events have not.
-    private static let idleRecheckInterval = Duration.seconds(10)
-
-    /// How often to probe, or nil for not at all. 200 ms only where frame accuracy matters: the floating window,
-    /// and the visible tab in the window the user is working in. A hidden tab relies on page events plus a slow safety probe.
-    private var mediaProbeInterval: Duration? {
-        let state = mediaState
-        if state.isPictureInPictureActive { return .milliseconds(200) }
-        if state.isPlaying {
-            if isBackgrounded { return .seconds(5) }
-            return isInKeyWindow ? .milliseconds(200) : .seconds(1)
-        }
-        if state.isFullscreen { return .seconds(2) }
-        return nil
+    /// The window's close button ends playback. Reported before the window goes, so it is not taken for a return to the tab.
+    func pictureInPictureWillCloseFromItsWindow() {
+        guard mediaState.isPlaying else { return }
+        mediaState.isPlaying = false
+        delegate?.webContents(self, didChangeMediaState: mediaState)
     }
 
-    /// Ends the current probe wait early when playing, floating, fullscreen or visibility changed, so the cadence
-    /// follows the tab at once. Called from those state changes; a missed call only delays the new cadence by `idleRecheckInterval`.
-    func mediaProbeCadenceMayHaveChanged() {
-        let key = ObjectIdentifier(self)
-        guard MediaSurfaceWatch.waitingInterval[key] != mediaProbeInterval else { return }
-        MediaSurfaceWatch.sleepers[key]?.cancel()
-    }
-
-    private func pauseBeforeNextMediaProbe(_ interval: Duration) async {
-        let key = ObjectIdentifier(self)
-        let sleeper = Task { _ = try? await Task.sleep(for: interval) }
-        MediaSurfaceWatch.sleepers[key] = sleeper
-        MediaSurfaceWatch.waitingInterval[key] = mediaProbeInterval
-        await withTaskCancellationHandler {
-            await sleeper.value
-        } onCancel: {
-            sleeper.cancel()
-        }
+    /// Sound the page's media events did not announce, such as an element that was never put in the document.
+    func audioDidStartOrStop() {
+        guard !isClosed else { return }
+        webView.evaluateJavaScript(MediaSessionObserverScript.wake, completionHandler: nil)
+        Task { await refreshObservedMedia() }
     }
 
     private func refreshObservedMedia() async {
@@ -89,8 +50,9 @@ extension WebKitWebContents {
             mediaState.isPlaying = probe.playing
             changed = true
         }
-        if mediaState.isPictureInPictureActive != probe.inPictureInPicture {
-            mediaState.isPictureInPictureActive = probe.inPictureInPicture
+        let floating = nativePictureInPicture ?? probe.inPictureInPicture
+        if mediaState.isPictureInPictureActive != floating {
+            mediaState.isPictureInPictureActive = floating
             changed = true
         }
         if changed {
@@ -152,19 +114,29 @@ extension WebKitWebContents {
     }
 }
 
-@MainActor
-private enum MediaSurfaceWatch {
-    static var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    static var sleepers: [ObjectIdentifier: Task<Void, Never>] = [:]
-    /// The cadence the loop is currently waiting out, so an unchanged cadence does not cut the wait short.
-    static var waitingInterval: [ObjectIdentifier: Duration?] = [:]
-    private static var generations: [ObjectIdentifier: Int] = [:]
+/// `_isPlayingAudio` is observable but private, so its name is checked before anything observes it.
+final class WebKitAudioObserver: NSObject {
+    private static let keyPath = "_isPlayingAudio"
+    private var webView: WKWebView?
+    private let onChange: @MainActor () -> Void
 
-    static func bump(_ key: ObjectIdentifier) -> Int {
-        let next = (generations[key] ?? 0) + 1
-        generations[key] = next
-        return next
+    @MainActor
+    init?(_ webView: WKWebView, onChange: @escaping @MainActor () -> Void) {
+        guard webView.responds(to: NSSelectorFromString(Self.keyPath)) else { return nil }
+        self.webView = webView
+        self.onChange = onChange
+        super.init()
+        webView.addObserver(self, forKeyPath: Self.keyPath, options: [], context: nil)
     }
 
-    static func generation(of key: ObjectIdentifier) -> Int { generations[key] ?? 0 }
+    func invalidate() {
+        webView?.removeObserver(self, forKeyPath: Self.keyPath)
+        webView = nil
+    }
+
+    deinit { webView?.removeObserver(self, forKeyPath: Self.keyPath) }
+
+    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
+        MainActor.assumeIsolated { onChange() }
+    }
 }

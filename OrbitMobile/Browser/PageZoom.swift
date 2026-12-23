@@ -105,7 +105,15 @@ struct OverviewRevealEffect: ViewModifier, Animatable {
     }
 
     func body(content: Content) -> some View {
-        content.opacity(Double(min(max(progress, 0) * 2.4, 1)))
+        // hidden, it still follows the tabs, but an animation nobody sees would redraw the whole screen every frame.
+        let isHidden = progress <= 0
+        content
+            .transaction {
+                guard isHidden else { return }
+                $0.animation = nil
+                $0.disablesAnimations = true
+            }
+            .opacity(Double(min(max(progress, 0) * 2.4, 1)))
     }
 }
 

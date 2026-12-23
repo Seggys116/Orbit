@@ -550,6 +550,11 @@ enum ChromeAPIWrapperModules {
       function ensureStorage(root) {
         var storage = root.storage;
         if (!storage) { return; }
+        // webkit makes a new object once nothing holds this one, and everything added below would go with the old one
+        try {
+          Object.defineProperty(storage, "__orbitAreas", { configurable: true, value: [storage.local, storage.sync, storage.session] });
+          Object.defineProperty(root, "storage", { configurable: true, enumerable: true, writable: true, value: storage });
+        } catch (e) {}
         deferStorageCallbacks(storage.local);
         deferStorageCallbacks(storage.sync);
         var sync = storage.sync;

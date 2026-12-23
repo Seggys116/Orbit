@@ -35,6 +35,8 @@ struct SpaceGlyph: View {
 struct SpaceHeader: View {
     enum Size { case regular, large }
 
+    // a sheet shows the header only as a preview, with nothing to sort.
+    @Environment(\.isPresented) private var isInSheet
     var space: Space
     var chrome: SpaceChrome
     var size: Size = .regular
@@ -57,6 +59,10 @@ struct SpaceHeader: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("SpaceHeader")
+        .contextMenu {
+            if !isInSheet, !space.isTemporary, !space.pinned.isEmpty { PinnedSortItems(spaceID: space.id) }
+        }
     }
 }
 
@@ -88,6 +94,18 @@ struct FavoritesGrid: View {
     @State private var frame: CGRect = .zero
 
     var body: some View {
+        grid
+            .reorderSectionHighlight(.favorites(space.id), chrome: chrome)
+            .reorderDropZone(.grid(.favorites(space.id)))
+    }
+
+    private var favorites: [Favorite] {
+        let byID = Dictionary(space.favorites.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return TabReorderSession.shared.arranged(space.favorites.map(\.id), in: .favorites(space.id)).compactMap { byID[$0] }
+    }
+
+    @ViewBuilder
+    private var grid: some View {
         if isCompact {
             // the tiles flow row by row: a row beside a camera starts after it and holds fewer, the rows below use the
             // full width.
@@ -109,24 +127,35 @@ struct FavoritesGrid: View {
 
     @ViewBuilder
     private var tiles: some View {
-        ForEach(space.favorites) { favorite in
+        ForEach(favorites) { favorite in
+            let item = ReorderItem.favorite(favorite.id, space.id)
             let isActive = favorite.liveTabID != nil && favorite.liveTabID == browser.activeTabID(in: space.id)
             Button {
                 browser.activateFavorite(favorite, in: space.id)
             } label: {
                 FavoriteTile(favorite: favorite, chrome: chrome, isActive: isActive, isCompact: isCompact)
             }
-            .buttonStyle(PressableStyle())
+            .buttonStyle(PressableStyle { browser.prepare(favorite.liveTabID.flatMap { browser.store.tab($0) }) })
             .accessibilityLabel(favorite.title)
+            .accessibilityIdentifier("FavoriteTile")
+            .accessibilityAction(named: "Move Left") { browser.move(item, by: -1) }
+            .accessibilityAction(named: "Move Right") { browser.move(item, by: 1) }
             .contextMenu {
                 Button("Open", systemImage: "arrow.up.right.square") { browser.activateFavorite(favorite, in: space.id) }
                 ShareLink(item: favorite.url) { Label("Share", systemImage: "square.and.arrow.up") }
                 Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = favorite.url }
                 Divider()
+                Button("Move Left", systemImage: "arrow.left") { browser.move(item, by: -1) }
+                    .disabled(!browser.canMove(item, by: -1))
+                Button("Move Right", systemImage: "arrow.right") { browser.move(item, by: 1) }
+                    .disabled(!browser.canMove(item, by: 1))
+                Divider()
                 Button("Remove from Favorites", systemImage: "star.slash", role: .destructive) {
                     withAnimation(MobileMotion.standard) { browser.store.removeFavorite(favorite.id, from: space.id) }
                 }
             }
+            .onDrag { browser.reorderDragItem(for: favorite, in: space.id) }
+            .reorderableTile(favorite.id, in: .favorites(space.id))
         }
     }
 }
@@ -236,6 +265,7 @@ struct PinnedList: View {
             }
         }
         .padding(style == .cards ? 6 : 0)
+        .reorderDropZone(.list(.pinned(space.id)))
         .background {
             if style == .cards {
                 RoundedRectangle(cornerRadius: 20, style: .continuous).fill(chrome.rowFill)
@@ -256,9 +286,11 @@ private struct PinnedNodeView: View {
         case .tab(let id):
             if let tab = browser.store.tab(id) {
                 TabRow(tab: tab, chrome: chrome, indent: CGFloat(depth) * 18)
+                    .reorderableRow(.row(id, .pinned(space.id)), id: id, chrome: chrome, indent: CGFloat(depth) * 18)
             }
         case .folder(let folder):
             FolderRow(folder: folder, space: space, chrome: chrome, depth: depth)
+                .reorderableRow(.folder(folder.id, space.id), id: folder.id, chrome: chrome, indent: CGFloat(depth) * 18)
         }
     }
 }
@@ -271,6 +303,8 @@ private struct FolderRow: View {
     var depth: Int
 
     var body: some View {
+        let slot = TabReorderSession.shared.slot(folder.id)
+        let item = ReorderItem.folder(folder.id, space.id)
         VStack(alignment: .leading, spacing: 2) {
             Button {
                 withAnimation(MobileMotion.standard) {
@@ -294,11 +328,24 @@ private struct FolderRow: View {
                 .padding(.leading, CGFloat(depth) * 18 + 10)
                 .padding(.trailing, 12)
                 .frame(minHeight: 40)
+                .background {
+                    if slot.isHighlighted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(chrome.selectedFill)
+                            .strokeBorder(chrome.foreground.opacity(0.55), lineWidth: 1.5)
+                    }
+                }
                 .contentShape(.rect)
             }
             .buttonStyle(PressableStyle())
             .accessibilityValue(folder.isExpanded ? "Expanded" : "Collapsed")
-            if folder.isExpanded {
+            .accessibilityIdentifier("PinnedFolder")
+            .accessibilityAction(named: "Move Up") { browser.move(item, by: -1) }
+            .accessibilityAction(named: "Move Down") { browser.move(item, by: 1) }
+            .contextMenu { FolderMenuItems(folder: folder, spaceID: space.id) }
+            .onDrag { browser.reorderDragItem(for: folder, in: space.id) }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { slot.height = $0 }
+            if folder.isExpanded, slot.lift == nil {
                 ForEach(folder.children) { child in
                     PinnedNodeView(node: child, space: space, chrome: chrome, depth: depth + 1)
                 }
@@ -370,10 +417,13 @@ struct TabRow: View {
             }
             .contentShape(.rect)
         }
-        .buttonStyle(PressableStyle())
+        .buttonStyle(PressableStyle { browser.prepare(tab) })
         .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier(tab.section == .pinned ? "PinnedTab" : "TodayTab")
+        .accessibilityAction(named: "Move Up") { browser.move(.tab(tab.id), by: -1) }
+        .accessibilityAction(named: "Move Down") { browser.move(.tab(tab.id), by: 1) }
         .contextMenu { TabMenuItems(tab: tab) }
-        .onDrag { browser.dragItem(for: tab) }
+        .onDrag { browser.reorderDragItem(for: tab) }
     }
 }
 
@@ -388,6 +438,8 @@ struct TabMenuItems: View {
         }
         Button("Add to Favorites", systemImage: "star") { browser.addToFavorites(tab.id) }
         MoveToSpaceMenu(tab: tab)
+        ArrangeMenuItems(item: .tab(tab.id))
+        Divider()
         if browser.canOpenNewWindows {
             Button("Open in New Window", systemImage: "macwindow.badge.plus") { browser.openInNewWindow(tab.id) }
         }
@@ -401,11 +453,17 @@ struct TabMenuItems: View {
 }
 
 struct PressableStyle: ButtonStyle {
+    // runs as the finger lands, so what the press opens has a head start.
+    var onPress: (() -> Void)?
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .opacity(configuration.isPressed ? 0.82 : 1)
             .animation(MobileMotion.quick, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, isPressed in
+                if isPressed { onPress?() }
+            }
     }
 }
 

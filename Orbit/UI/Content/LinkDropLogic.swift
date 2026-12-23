@@ -48,7 +48,6 @@ enum LinkDropLogic {
         return min(max(length * edgeBandFraction, minimumEdgeBand), length * 0.4)
     }
 
-    /// `point` has a top-left origin. A vertical split group takes its panes from the top and bottom, so a side drop there would flip the whole group's axis.
     static func zone(
         at point: CGPoint,
         in size: CGSize,
@@ -56,16 +55,15 @@ enum LinkDropLogic {
         splitAllowed: Bool
     ) -> LinkDropZone {
         guard splitAllowed, size.width > 0, size.height > 0 else { return .center }
-        if splitAxis == .vertical {
-            let band = edgeBand(forLength: size.height)
-            if point.y <= band { return .top }
-            if point.y >= size.height - band { return .bottom }
-            return .center
+        let x = min(point.x, size.width - point.x)
+        let y = min(point.y, size.height - point.y)
+        let side = x <= edgeBand(forLength: size.width)
+        let end = y <= edgeBand(forLength: size.height)
+        guard side || end else { return .center }
+        if side && (!end || x < y || (x == y && splitAxis != .vertical)) {
+            return point.x <= size.width / 2 ? .left : .right
         }
-        let band = edgeBand(forLength: size.width)
-        if point.x <= band { return .left }
-        if point.x >= size.width - band { return .right }
-        return .center
+        return point.y <= size.height / 2 ? .top : .bottom
     }
 
     static func splitAllowed(paneCountInGroup: Int?) -> Bool {

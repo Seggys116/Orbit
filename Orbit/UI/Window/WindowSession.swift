@@ -203,6 +203,7 @@ final class WindowSession {
         root.store.deleteSpace(ownedSpaceID)
         if let ownedProfileID {
             _ = root.store.deleteProfile(ownedProfileID)
+            CertificateExceptionStore.ephemeral.removeAll(profile: ownedProfileID.uuidString)
         }
     }
 }

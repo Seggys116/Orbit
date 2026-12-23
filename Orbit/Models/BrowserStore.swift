@@ -299,7 +299,7 @@ public final class BrowserStore {
         autoArchiveTask?.cancel()
         autoArchiveTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval))
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval * 0.1))
                 guard !Task.isCancelled else { break }
                 self?.runArchiveSweep()
             }

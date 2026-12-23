@@ -57,7 +57,7 @@ final class MobileBrowser {
             // the command bar takes the touch, so a drag it interrupts never ends; nothing is left part-way under it.
             guard commandBar != nil, oldValue == nil else { return }
             if !isSidebarPresented, sidebarRevealProgress != 0 { sidebarRevealProgress = 0 }
-            if pendingBarStep == nil, barSwipeOffset != 0 { barSwipeOffset = 0 }
+            if pendingBarSwitch == nil, barSwipeOffset != 0 { barSwipeOffset = 0 }
         }
     }
     // the person tucked away a sidebar that would otherwise be docked; each window keeps its own choice.
@@ -71,20 +71,26 @@ final class MobileBrowser {
     var isSettingsPresented = false
     // a screen the settings open straight onto, set along with isSettingsPresented and cleared once shown.
     var settingsRoute: SettingsRoute?
-    var overviewSpaceID: SpaceID?
+    var overviewSpaceID: SpaceID? {
+        didSet {
+            guard overviewSpaceID != oldValue, presentation == .tabOverview else { return }
+            prepare(space: overviewSpaceID)
+        }
+    }
 
     // gesture progress. gestures and the journey harness write these like a finger; the commit and cancel functions
     // run the same release animation either way. a negative offset slides toward the next tab.
     var barSwipeOffset: CGFloat = 0
+    // the travel of a finger swiping up from the bar's actions button, nil while no swipe is under way.
+    var shortcutPull: CGFloat?
     // 0 is the page, 1 the tab overview.
     var overviewPullProgress: CGFloat = 0 {
         didSet {
             let revealing = overviewPullProgress > 0
-            // the page's card shows its snapshot when the page lands on it, so take one as the pull begins.
-            if revealing, oldValue == 0, presentation == .page { captureActiveSnapshot() }
             if revealing != isOverviewRevealing { isOverviewRevealing = revealing }
             guard oldValue == 0, revealing, presentation == .page else { return }
             overviewSpaceID = activeSpace?.id
+            // the page's card shows its snapshot when the page lands on it, so take one as the pull begins.
             captureActiveSnapshot()
         }
     }
@@ -103,7 +109,14 @@ final class MobileBrowser {
     @ObservationIgnored private var cardFrames: [TabID: CGRect] = [:]
     @ObservationIgnored var barSwipeWidth: CGFloat = 390
     @ObservationIgnored private var barCommitGeneration = 0
-    @ObservationIgnored private var pendingBarStep: Int?
+    // where a swipe that is still sliding will land. it holds the tab itself, since the active one can change meanwhile.
+    private struct PendingBarSwitch {
+        var origin: TabID?
+        var spaceID: SpaceID
+        // nil opens a new tab.
+        var destination: TabID?
+    }
+    @ObservationIgnored private var pendingBarSwitch: PendingBarSwitch?
 
     // a window over the store's own selection.
     init(services: OrbitServices) {
@@ -214,6 +227,53 @@ final class MobileBrowser {
         return pages.webTab(for: tab, profileID: space.profileID)
     }
 
+    // MARK: ready before they are shown
+
+    func prepare(_ tab: Tab?) {
+        guard let tab, tab.id != activeTab?.id, !MobileFloatingVideo.shared.isFloating(tab.id), WebTabRegistry.loadableURL(for: tab) != nil, showsLivePage(for: tab.id),
+              let live = warmPage(tab) else { return }
+        PageParking.shared.park(live, in: pageWindow, size: webTabForActive()?.webView.bounds.size)
+    }
+
+    func prepare(space spaceID: SpaceID?) {
+        guard let spaceID, spaceID != activeSpace?.id else { return }
+        prepare(activeTabID(in: spaceID).flatMap { store.tab($0) })
+    }
+
+    func warmPage(_ tab: Tab) -> WebTab? {
+        if let live = pages.existing(tab.id) { return live }
+        guard let live = webTab(for: tab) else { return nil }
+        live.beginWarming()
+        if let size = webTabForActive()?.webView.bounds.size, size.width > 1 { live.webView.frame.size = size }
+        return live
+    }
+
+    func likelyNextTabs(limit: Int) -> [Tab] {
+        let ordered = spaces
+        let current = ordered.firstIndex { $0.id == activeSpace?.id } ?? 0
+        let nearest = ordered.indices.filter { $0 != current }.sorted { abs($0 - current) < abs($1 - current) }
+        let candidates = [adjacentTab(offset: 1), adjacentTab(offset: -1)] + nearest.map { index in
+            activeTabID(in: ordered[index].id).flatMap { store.tab($0) }
+        }
+        var seen = Set<TabID>()
+        return Array(candidates.compactMap { $0 }.filter {
+            WebTabRegistry.loadableURL(for: $0) != nil && pages.existing($0.id) == nil && seen.insert($0.id).inserted
+        }.prefix(limit))
+    }
+
+    private var pageWindow: UIWindow? {
+        webTabForActive()?.webView.window ?? windowScene?.windows.first { !($0 is DemoScreenWindow) }
+    }
+
+    // each shown page goes in under the last, which fades out on top, so nothing behind the two shows through.
+    @ObservationIgnored private(set) var pageDepth = 0.0
+
+    private func leavePage() {
+        pageDepth -= 1
+        guard let live = webTabForActive(), live.webView.superview is WebContainerView else { return }
+        MobileFloatingVideo.shared.willLeave(live.id, in: self)
+    }
+
     // MARK: actions
 
     func select(_ tabID: TabID) {
@@ -249,8 +309,12 @@ final class MobileBrowser {
     }
 
     func activateFavorite(_ favorite: Favorite, in spaceID: SpaceID) {
+        abandonPendingBarSwitch()
         withAnimation(MobileMotion.standard) {
             if followsSharedSelection {
+                let shown = store.favorite(favorite.id, in: spaceID)?.liveTabID
+                if shown == nil || shown != activeTab?.id { leavePage() }
+                if let shown { MobileFloatingVideo.shared.willShow(shown) }
                 store.activateFavorite(favorite.id, in: spaceID)
             } else if let current = store.favorite(favorite.id, in: spaceID) {
                 if let liveTabID = current.liveTabID, store.tab(liveTabID) != nil {
@@ -304,9 +368,13 @@ final class MobileBrowser {
         guard let space = activeSpace, let current = activeTab?.id else { return }
         let order = swipeOrder(in: space)
         guard let index = order.firstIndex(of: current), order.indices.contains(index + offset) else { return }
+        land(on: order[index + offset])
+    }
+
+    private func land(on tabID: TabID) {
         captureActiveSnapshot()
-        noteColdStart(order[index + offset])
-        selectInWindow(order[index + offset])
+        noteColdStart(tabID)
+        selectInWindow(tabID)
         publishPresence()
     }
 
@@ -334,8 +402,9 @@ final class MobileBrowser {
 
     // a new drag lands any switch still sliding from the last one first, so the finger always moves the shown page.
     func beginBarSwipe() {
-        finishPendingBarStep()
+        finishPendingBarSwitch()
         captureActiveSnapshot()
+        for offset in [1, -1] { prepare(adjacentTab(offset: offset)) }
     }
 
     // a swipe forward from the last tab brings in a new one, the way safari does; back from the first only resists.
@@ -405,12 +474,9 @@ final class MobileBrowser {
     }
 
     func commitBarSwipe(toward offset: Int, velocity: CGFloat = 0) {
-        if pendingBarStep != nil { finishPendingBarStep() }
-        if swipeOpensNewTab(toward: offset) {
-            commitSwipeToNewTab(velocity: velocity)
-            return
-        }
-        guard adjacentTab(offset: offset) != nil else {
+        finishPendingBarSwitch()
+        let destination = adjacentTab(offset: offset)?.id
+        guard let spaceID = activeSpace?.id, destination != nil || swipeOpensNewTab(toward: offset) else {
             cancelBarSwipe(velocity: velocity)
             return
         }
@@ -418,37 +484,13 @@ final class MobileBrowser {
         let target: CGFloat = offset > 0 ? -barSwipeWidth : barSwipeWidth
         barCommitGeneration += 1
         let generation = barCommitGeneration
-        pendingBarStep = offset
+        pendingBarSwitch = PendingBarSwitch(origin: activeTab?.id, spaceID: spaceID, destination: destination)
         selectionTick += 1
         withAnimation(MobileMotion.release(velocity: velocity, distance: target - barSwipeOffset)) {
             barSwipeOffset = target
         } completion: { [weak self] in
             guard let self, barCommitGeneration == generation else { return }
-            finishPendingBarStep()
-        }
-    }
-
-    // the new tab's page has already slid in under the finger, so it lands without a second animation.
-    private func commitSwipeToNewTab(velocity: CGFloat) {
-        guard let spaceID = activeSpace?.id else { return }
-        captureActiveSnapshot()
-        barCommitGeneration += 1
-        let generation = barCommitGeneration
-        selectionTick += 1
-        withAnimation(MobileMotion.release(velocity: velocity, distance: -barSwipeWidth - barSwipeOffset)) {
-            barSwipeOffset = -barSwipeWidth
-        } completion: { [weak self] in
-            guard let self, barCommitGeneration == generation else { return }
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                if let existing = self.existingNewTabPage(in: spaceID) {
-                    self.selectInWindow(existing)
-                } else {
-                    _ = self.openTabInWindow(url: StartPage.url, in: spaceID)
-                }
-                self.barSwipeOffset = 0
-            }
+            finishPendingBarSwitch()
         }
     }
 
@@ -458,16 +500,33 @@ final class MobileBrowser {
         }
     }
 
-    private func finishPendingBarStep() {
-        guard let step = pendingBarStep else { return }
-        pendingBarStep = nil
+    // the page has already slid in under the finger, so it lands without a second animation.
+    private func finishPendingBarSwitch() {
+        guard let pending = pendingBarSwitch else { return }
+        pendingBarSwitch = nil
         barCommitGeneration += 1
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            stepTabWithoutAnimation(by: step)
+            if let space = activeSpace, space.id == pending.spaceID, activeTab?.id == pending.origin {
+                if let destination = pending.destination {
+                    if swipeOrder(in: space).contains(destination) { land(on: destination) }
+                } else if let existing = existingNewTabPage(in: space.id) {
+                    selectInWindow(existing)
+                } else {
+                    openTabInWindow(url: StartPage.url, in: space.id)
+                }
+            }
             barSwipeOffset = 0
         }
+    }
+
+    // another choice was made while the pages were still sliding, and it wins.
+    private func abandonPendingBarSwitch() {
+        guard pendingBarSwitch != nil else { return }
+        pendingBarSwitch = nil
+        barCommitGeneration += 1
+        barSwipeOffset = 0
     }
 
     // velocity is in progress per second, positive toward the overview.
@@ -546,9 +605,12 @@ final class MobileBrowser {
             store.closeTabsInSpace(spaceID)
             for id in ids {
                 pages.discard(id)
+                pages.forgetHistory(id)
+                TabSnapshots.shared.forget(id)
                 services.webViews.forget(id)
             }
         }
+        for id in ids { forgetCardFrame(for: id) }
     }
 
     func reopenLastClosed() {
@@ -655,7 +717,7 @@ final class MobileBrowser {
         }
         guard tab != existing else { return }
         store.state.tabs[tabID] = tab
-        store.noteTabAccessed(tabID)
+        if pages.existing(tabID)?.isWarming != true { store.noteTabAccessed(tabID) }
         if tabID == activeTab?.id { publishPresence() }
     }
 
@@ -668,6 +730,12 @@ final class MobileBrowser {
                 await TabSnapshots.shared.capture(live)
             }
         }
+        if activeTab?.id == tabID { pages.warmup.scheduleAround(self) }
+        guard pages.existing(tabID)?.isWarming != true else { return }
+        noteVisit(tabID: tabID, url: url, title: title)
+    }
+
+    func noteVisit(tabID: TabID, url: URL?, title: String) {
         guard let history, let url, let tab = store.tab(tabID), let space = store.space(tab.spaceID) else { return }
         guard let scheme = url.scheme, ["http", "https"].contains(scheme) else { return }
         guard profile(for: space)?.isPersistent ?? true else { return }
@@ -715,7 +783,10 @@ final class MobileBrowser {
     // MARK: window selection
 
     private func selectInWindow(_ tabID: TabID) {
+        abandonPendingBarSwitch()
         let leaving = activeTab?.id
+        if leaving != tabID { leavePage() }
+        MobileFloatingVideo.shared.willShow(tabID)
         store.selectTab(tabID, updatingActiveTab: followsSharedSelection, updatingActiveSpace: followsSharedSelection)
         if !followsSharedSelection, let spaceID = store.tab(tabID)?.spaceID {
             windowSpaceID = spaceID
@@ -738,6 +809,11 @@ final class MobileBrowser {
     }
 
     private func showSpace(_ spaceID: SpaceID) {
+        abandonPendingBarSwitch()
+        if spaceID != activeSpace?.id {
+            leavePage()
+            if let shown = activeTabID(in: spaceID) { MobileFloatingVideo.shared.willShow(shown) }
+        }
         if followsSharedSelection {
             store.switchToSpace(spaceID)
         } else if store.space(spaceID) != nil {
@@ -751,6 +827,8 @@ final class MobileBrowser {
     @discardableResult
     private func openTabInWindow(url: URL, in spaceID: SpaceID) -> TabID {
         let tabID: TabID
+        abandonPendingBarSwitch()
+        leavePage()
         if followsSharedSelection {
             tabID = store.openTab(url: url, in: spaceID)
         } else {

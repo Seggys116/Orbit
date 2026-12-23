@@ -1,19 +1,91 @@
 import SwiftUI
 
-struct SpaceSwipeProgress: Equatable {
+/// One window's Space switch in progress. Only the views that move with the finger read `translation`.
+@MainActor
+@Observable
+final class SpaceSwitchState {
+    var translation: CGFloat = 0
+    private(set) var width: CGFloat = 1
+    private(set) var isDragging = false
+    private(set) var revealsPrevious = false
+    private(set) var revealsNext = false
+
+    @ObservationIgnored private(set) var originSpaceID: SpaceID?
+    @ObservationIgnored private var isTracking = false
+    @ObservationIgnored private var preparedSpaceIDs: Set<SpaceID> = []
+    @ObservationIgnored private var pendingSettle: (() -> Void)?
+    @ObservationIgnored private var settleCount = 0
+
     // -1...1, negative revealing next, positive previous, 0 at rest.
-    var fraction: CGFloat = 0
-    var isDragging: Bool = false
-}
+    var fraction: CGFloat { translation / width }
 
-private struct SpaceSwipeProgressKey: EnvironmentKey {
-    static let defaultValue = SpaceSwipeProgress()
-}
+    // MARK: - Drag and settle
 
-extension EnvironmentValues {
-    var spaceSwipeProgress: SpaceSwipeProgress {
-        get { self[SpaceSwipeProgressKey.self] }
-        set { self[SpaceSwipeProgressKey.self] = newValue }
+    func track(_ newTranslation: CGFloat, width newWidth: CGFloat, in env: AppEnvironment) {
+        if !isTracking {
+            finishPendingSettle()
+            isTracking = true
+            originSpaceID = env.activeSpace?.id
+            preparedSpaceIDs = []
+        }
+        if width != newWidth { width = newWidth }
+        if !isDragging { isDragging = true }
+        if translation != newTranslation { translation = newTranslation }
+        reveal(toward: newTranslation)
+    }
+
+    func reveal(toward direction: CGFloat) {
+        if direction > 0, !revealsPrevious { revealsPrevious = true }
+        if direction < 0, !revealsNext { revealsNext = true }
+    }
+
+    func beginSettle(apply: @escaping () -> Void) -> Int {
+        isTracking = false
+        settleCount += 1
+        pendingSettle = apply
+        return settleCount
+    }
+
+    func finishSettle(_ id: Int) {
+        guard id == settleCount else { return }
+        finishPendingSettle()
+    }
+
+    func cancelSwipe() {
+        pendingSettle = nil
+        isTracking = false
+        rest()
+    }
+
+    private func finishPendingSettle() {
+        guard let apply = pendingSettle else { return }
+        pendingSettle = nil
+        apply()
+        rest()
+    }
+
+    private func rest() {
+        if translation != 0 { translation = 0 }
+        if isDragging { isDragging = false }
+        if revealsPrevious { revealsPrevious = false }
+        if revealsNext { revealsNext = false }
+    }
+
+    // MARK: - Getting the destination ready
+
+    func prepare(_ spaceID: SpaceID, in env: AppEnvironment) {
+        guard spaceID != env.activeSpace?.id, preparedSpaceIDs.insert(spaceID).inserted,
+              let tabID = env.activeTab(in: spaceID)?.id else { return }
+        env.warmTab(tabID)
+    }
+
+    func prepareAfterRest(on spaceID: SpaceID, in env: AppEnvironment) -> Task<Void, Never> {
+        Task { [weak self] in
+            try? await Task.sleep(for: TabHoverIntent.restDelay)
+            guard !Task.isCancelled, let self, !self.isDragging else { return }
+            self.preparedSpaceIDs = []
+            self.prepare(spaceID, in: env)
+        }
     }
 }
 
@@ -57,8 +129,8 @@ extension SpaceSwipeBlend {
     }
 }
 
-// Animatable because SwiftUI does not interpolate preference values; the blend must follow the sliding panel.
-struct SpaceSwipeBlendPublisher: ViewModifier, Animatable {
+// Animatable so the blend follows the sliding panel through the settle instead of jumping to its end state.
+struct SpaceSwipeBlendView: View, Animatable {
     var translation: CGFloat
     var width: CGFloat
     var isDragging: Bool
@@ -82,18 +154,18 @@ struct SpaceSwipeBlendPublisher: ViewModifier, Animatable {
         )
     }
 
-    func body(content: Content) -> some View {
-        content.preference(key: SpaceSwipeBlendKey.self, value: blend)
-    }
-}
-
-struct SpaceSwipeBlendKey: PreferenceKey {
-    static let defaultValue: SpaceSwipeBlend? = nil
-
-    // Last non-nil wins; only one container is ever mounted per window.
-    static func reduce(value: inout SpaceSwipeBlend?, nextValue: () -> SpaceSwipeBlend?) {
-        if let next = nextValue() {
-            value = next
+    var body: some View {
+        ZStack {
+            if let blend {
+                SpaceGradientBlendView(theme: blend.currentTheme, opacity: 1, blur: blend.currentBlur)
+                if let incomingTheme = blend.incomingTheme {
+                    SpaceGradientBlendView(
+                        theme: incomingTheme,
+                        opacity: blend.incomingWeight,
+                        blur: blend.incomingBlur
+                    )
+                }
+            }
         }
     }
 }

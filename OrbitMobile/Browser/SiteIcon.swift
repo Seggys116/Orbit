@@ -7,14 +7,18 @@ import WebKit
 // drawn into a bitmap inside the page), else apple-touch-icon and favicon.ico at the site's root. icons read from pages
 // are kept on disk so they survive a relaunch.
 @MainActor
-@Observable
 final class SiteIconCache {
     static let shared = SiteIconCache()
 
-    private(set) var images: [String: UIImage] = [:]
-    @ObservationIgnored private var missing: Set<String> = []
-    @ObservationIgnored private var inFlight: Set<String> = []
-    @ObservationIgnored private let session: URLSession = {
+    @Observable
+    final class Entry {
+        fileprivate(set) var image: UIImage?
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var missing: Set<String> = []
+    private var inFlight: Set<String> = []
+    private let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.requestCachePolicy = .returnCacheDataElseLoad
         configuration.timeoutIntervalForRequest = 8
@@ -24,23 +28,30 @@ final class SiteIconCache {
 
     func image(for host: String?) -> UIImage? {
         guard let host = host?.lowercased() else { return nil }
-        if let image = images[host] { return image }
-        load(host)
-        return nil
+        let entry = entry(host)
+        if entry.image == nil { load(host) }
+        return entry.image
+    }
+
+    private func entry(_ host: String) -> Entry {
+        if let entry = entries[host] { return entry }
+        let entry = Entry()
+        entries[host] = entry
+        return entry
     }
 
     private func load(_ host: String) {
         guard !missing.contains(host), !inFlight.contains(host) else { return }
-        if let saved = Self.savedIcon(for: host) {
-            images[host] = saved
-            return
-        }
         inFlight.insert(host)
         let candidates = ["apple-touch-icon.png", "apple-touch-icon-precomposed.png", "favicon.ico"]
             .compactMap { URL(string: "https://\(host)/\($0)") }
+        let file = Self.file(for: host)
         Task {
-            var found: UIImage?
-            for url in candidates {
+            var found = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: file), let image = UIImage(data: data) else { return nil }
+                return image.preparingForDisplay() ?? image
+            }.value
+            for url in candidates where found == nil {
                 guard let (data, response) = try? await session.data(from: url),
                       (response as? HTTPURLResponse)?.statusCode == 200,
                       let image = UIImage(data: data), image.size.width >= 16 else { continue }
@@ -48,11 +59,9 @@ final class SiteIconCache {
                 break
             }
             inFlight.remove(host)
-            if let found {
-                if images[host] == nil { images[host] = found }
-            } else if images[host] == nil {
-                missing.insert(host)
-            }
+            let entry = entry(host)
+            guard entry.image == nil else { return }
+            if let found { entry.image = found } else { missing.insert(host) }
         }
     }
 
@@ -68,7 +77,7 @@ final class SiteIconCache {
                 guard let webView, webView.url?.host()?.lowercased() == host else { return }
                 if let image = await pageIcon(in: webView) {
                     harvested.insert(host)
-                    images[host] = image
+                    entry(host).image = image
                     missing.remove(host)
                     Self.save(image, for: host)
                     return
@@ -77,7 +86,7 @@ final class SiteIconCache {
         }
     }
 
-    @ObservationIgnored private var harvested: Set<String> = []
+    private var harvested: Set<String> = []
 
     private func pageIcon(in webView: WKWebView) async -> UIImage? {
         let result = try? await webView.callAsyncJavaScript(Self.harvestScript, in: nil, contentWorld: .world(name: "OrbitChrome"))
@@ -170,11 +179,6 @@ final class SiteIconCache {
     private static func file(for host: String) -> URL {
         folder.appendingPathComponent(host.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: ".-"))) ?? host)
             .appendingPathExtension("png")
-    }
-
-    private static func savedIcon(for host: String) -> UIImage? {
-        guard let data = try? Data(contentsOf: file(for: host)) else { return nil }
-        return UIImage(data: data)
     }
 
     private static func save(_ image: UIImage, for host: String) {

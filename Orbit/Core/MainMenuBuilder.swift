@@ -156,6 +156,7 @@ enum MainMenuBuilder {
         }))
         menu.addItem(.separator())
         menu.addItem(command("Add Split", .addSplit))
+        menu.addItem(SplitMenuController.shared.menuItem())
         menu.addItem(command("Close Split", .closeSplit))
         menu.addItem(command("Separate Page from Split View", .separateFromSplitView) { activeTabIsInASplit })
         menu.addItem(command("Expand Current Split", .expandCurrentSplit) { activeTabIsInASplit })
@@ -382,6 +383,54 @@ enum MainMenuBuilder {
 
     private static var activeTabIsPinned: Bool {
         env.activeTabID.flatMap { env.tab($0) }?.section == .pinned
+    }
+
+    @MainActor
+    private final class SplitMenuController: NSObject, NSMenuDelegate {
+        static let shared = SplitMenuController()
+
+        func menuItem() -> NSMenuItem {
+            let item = NSMenuItem(title: "Split View", action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: item.title)
+            menu.delegate = self
+            item.submenu = menu
+            return item
+        }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            let environment = AppEnvironment.frontmost
+            guard let tab = environment.activeTab else { return }
+            append(SplitLayoutOption.menuEntries(forPaneOf: tab, in: environment), to: menu)
+            guard let group = environment.splitGroup(for: tab.id) else { return }
+            menu.addItem(.separator())
+            for direction in SplitEdge.allCases {
+                let title = "Focus " + (direction == .top ? "Up" : direction == .bottom ? "Down" : direction.label)
+                let enabled = group.layout?.neighbor(of: tab.id, toward: direction) != nil
+                menu.addItem(ClosureMenuItem(title: title, enabled: enabled) {
+                    environment.focusSplitPane(toward: direction)
+                })
+            }
+        }
+
+        private func append(_ entries: [OrbitContextMenuEntry], to menu: NSMenu) {
+            for entry in entries {
+                switch entry {
+                case .divider: menu.addItem(.separator())
+                case .section(_, _, let items): append(items, to: menu)
+                case .item(let item):
+                    if let children = item.submenu {
+                        let parent = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+                        let submenu = NSMenu(title: item.title)
+                        append(children, to: submenu)
+                        parent.submenu = submenu
+                        menu.addItem(parent)
+                    } else if let action = item.action {
+                        menu.addItem(ClosureMenuItem(title: item.title, enabled: item.isEnabled, handler: action))
+                    }
+                }
+            }
+        }
     }
 
     private static var activeTabIsInASplit: Bool {

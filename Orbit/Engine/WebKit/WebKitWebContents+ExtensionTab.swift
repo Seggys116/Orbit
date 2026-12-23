@@ -55,12 +55,13 @@ extension WebKitWebContents {
 
     @objc(setMuted:forWebExtensionContext:completionHandler:)
     func setMuted(_ muted: Bool, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
-        if let environment = ownerEnvironment, environment.extensionSetMuted(self, muted: muted) {
-            completionHandler(nil)
-            return
-        }
-        setMuted(muted)
+        setTabMuted(muted)
         completionHandler(nil)
+    }
+
+    /// Mutes the tab the page belongs to, so the sidebar shows it and the next page keeps it.
+    func setTabMuted(_ muted: Bool) {
+        if ownerEnvironment?.extensionSetMuted(self, muted: muted) != true { setMuted(muted) }
     }
 
     @objc(isPlayingAudioForWebExtensionContext:)

@@ -23,7 +23,15 @@ struct PinnedSectionView: View {
             ForEach(groupedSidebarRows(nodes, tab: env.tab, splitGroup: env.splitGroup(for:))) { item in
                 switch item {
                 case .single(let node):
-                    SidebarNodeRow(node: node, spaceID: spaceID, theme: theme, depth: 0, onInsertion: handleInsertion)
+                    SidebarNodeRow(
+                        node: node,
+                        spaceID: spaceID,
+                        theme: theme,
+                        values: PinnedRowValues(for: node, in: env),
+                        depth: 0,
+                        onInsertion: handleInsertion
+                    )
+                    .equatable()
                 case .split(let group, let members):
                     // theme.readableForeground, not Color(theme.primary.nsColor), which is invisible against the sidebar's own background.
                     SidebarDropTarget(
@@ -38,8 +46,10 @@ struct PinnedSectionView: View {
                         SplitGroupRowView(
                             group: group,
                             tabs: members,
-                            theme: theme
+                            theme: theme,
+                            selection: SplitRowSelection(among: members, in: env)
                         )
+                        .equatable()
                     }
                 }
             }

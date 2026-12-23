@@ -9,7 +9,8 @@ enum LinkDropAction {
 
     /// Only an edge opens anything. The middle of the page is where a link dragged in is let go of, so dropping it there does nothing: a new tab is one click away for anyone who wants one.
     static func open(_ url: URL, zone: LinkDropZone, onto targetTabID: TabID, in environment: AppEnvironment) {
-        guard let target = environment.tab(targetTabID), let edge = zone.splitEdge else { return }
+        guard let target = environment.tab(targetTabID), let edge = zone.splitEdge,
+              LinkDropLogic.splitAllowed(paneCountInGroup: environment.splitGroup(for: targetTabID)?.tabIDs.count) else { return }
         let newTabID = environment.openTab(url: url, in: target.spaceID, section: .today, activate: false)
         environment.createSplit(existingTabID: targetTabID, newTabID: newTabID, edge: edge)
         environment.activateTab(newTabID)
@@ -107,7 +108,7 @@ final class LinkDropCatcherView: NSView {
         return LinkDropLogic.zone(
             at: point,
             in: bounds.size,
-            splitAxis: group?.axis,
+            splitAxis: targetTabID.flatMap { group?.stackAxis(for: $0) },
             splitAllowed: LinkDropLogic.splitAllowed(paneCountInGroup: group?.tabIDs.count)
         )
     }

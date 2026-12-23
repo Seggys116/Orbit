@@ -1216,6 +1216,33 @@ final class OrbitInspectMetadataTests: XCTestCase {
         XCTAssertEqual(OrbitMetadataLogic.imageURLs(for: snap(url: "about:blank")), [])
     }
 
+    func testVideosAreReadWithTheirSizeAndTypeResolvedAndDeduplicated() {
+        let page = snap(metas: [
+            prop("og:video:type", "video/ogg"),
+            prop("og:video", "http://example.com/clip.mp4"), prop("og:video:secure_url", "https://example.com/clip.mp4"),
+            prop("og:video:type", "video/mp4"), prop("og:video:width", "1280"), prop("og:video:height", "720"),
+            prop("og:video:url", "/embed/1"), prop("og:video:type", "text/html"),
+            prop("og:video", "data:video/mp4;base64,AAAA"),
+            named("twitter:player", "https://example.com/embed/1"), named("twitter:player:stream", "https://cdn.example.com/s.mp4"),
+            named("twitter:player:width", "640"), named("twitter:player:height", "360"),
+        ])
+        XCTAssertEqual(OrbitMetadataLogic.videos(for: page), [
+            OrbitMetadataVideo(url: "https://example.com/clip.mp4", roles: ["og:video"], type: "video/mp4", width: 1280, height: 720),
+            OrbitMetadataVideo(url: "https://example.com/embed/1", roles: ["og:video", "twitter:player"], type: "text/html"),
+            OrbitMetadataVideo(url: "https://cdn.example.com/s.mp4", roles: ["twitter:player:stream"], width: 640, height: 360),
+        ])
+        XCTAssertEqual(OrbitMetadataLogic.videos(for: wellFormed()), [])
+    }
+
+    func testAVideoIsRecognisedByItsTypeOrItsNameWhenTheTypeSaysNothing() {
+        func info(_ url: String, _ type: String) -> Bool { OrbitMetadataImageInfo(url: url, status: 200, contentType: type).isVideo }
+        XCTAssertTrue(info("https://example.com/v", "video/mp4"))
+        XCTAssertTrue(info("https://example.com/v", "application/vnd.apple.mpegurl"))
+        XCTAssertTrue(info("https://example.com/v.mp4?x=1", "application/octet-stream"))
+        XCTAssertFalse(info("https://example.com/v.mp4", "text/html"))
+        XCTAssertFalse(info("https://example.com/v.zip", "application/octet-stream"))
+    }
+
     func testTheLargestAppleTouchIconIsFetchedFirst() {
         let page = snap(links: [
             link("apple-touch-icon", "https://example.com/57.png", sizes: "57x57"),

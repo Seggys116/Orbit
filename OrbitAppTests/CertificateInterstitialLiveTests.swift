@@ -7,7 +7,7 @@ import XCTest
 @testable import Orbit
 
 @MainActor
-final class CertificateInterstitialLiveTests: XCTestCase {
+final class CertificateInterstitialLiveTests: LiveEnvironmentTestCase {
 
     // The page the bad-certificate origin serves. #112233 is what the
     // compositor must actually paint once, and only once, the user proceeds.
@@ -126,6 +126,180 @@ final class CertificateInterstitialLiveTests: XCTestCase {
         XCTAssertEqual(result.red, 17, accuracy: 12, "the proceeded-to page was not the one actually painted")
         XCTAssertEqual(result.green, 34, accuracy: 12, "the proceeded-to page was not the one actually painted")
         XCTAssertEqual(result.blue, 51, accuracy: 12, "the proceeded-to page was not the one actually painted")
+    }
+
+    // MARK: - Remembering the answer
+
+    func testProceedingOnceIsRememberedForAReloadALaterLoadAndAnotherTab() throws {
+        let levels = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> [SecurityLevel] in
+            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage), "/again": .init(body: Self.securedPage)])
+            defer { server.stop() }
+            let first = try await Fixture.make(loading: server.baseURL)
+            defer { first.tearDown() }
+            try await Self.proceed(first)
+            var levels = [first.contents.navigationState.security]
+
+            // An interstitial would block the new document, so either wait below fails if the question returns.
+            try await Self.waitForNewDocument(first) { first.contents.reload(ignoringCache: true) }
+            levels.append(first.contents.navigationState.security)
+            try await Self.waitForNewDocument(first) { first.contents.load(server.baseURL.appendingPathComponent("again")) }
+            levels.append(first.contents.navigationState.security)
+
+            let second = try await Fixture.make(loading: server.baseURL)
+            defer { second.tearDown() }
+            try await Self.waitForTitle("Orbit Cert Secured Page", second)
+            levels.append(second.contents.navigationState.security)
+            return levels
+        }
+
+        XCTAssertEqual(levels,Array(repeating: .insecure, count: 4), "an approved certificate must never be shown as a secure connection")
+    }
+
+    func testAChangedCertificateAsksAgainAndSaysItChanged() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (first: String, second: String) in
+            let original = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+            let port = original.port
+            let first = try await Fixture.make(loading: original.baseURL)
+            defer { first.tearDown() }
+            let firstProblem = try await Self.proceed(first)
+            original.stop()
+
+            let replacement = try await Self.replacementServer(port: port)
+            defer { replacement.stop() }
+            let second = try await Fixture.make(loading: replacement.baseURL)
+            defer { second.tearDown() }
+            let secondProblem = try await Self.waitForInterstitial(second)
+            second.env.resolveCertificateDecision(for: second.tabID, proceed: false)
+            return (firstProblem.reason, secondProblem.reason)
+        }
+
+        XCTAssertFalse(observed.first.contains("changed"), "a first visit has nothing to compare with, got \(observed.first)")
+        XCTAssertTrue(observed.second.contains("changed since you approved it"), "got \(observed.second)")
+    }
+
+    func testRemovingTheExceptionBringsTheQuestionBack() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (listed: Bool, stillListed: Bool, host: String) in
+            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+            defer { server.stop() }
+            let fixture = try await Fixture.make(loading: server.baseURL)
+            defer { fixture.tearDown() }
+            try await Self.proceed(fixture)
+
+            let session = fixture.contents.session
+            guard let exception = SiteControlPopoverView.certificateException(for: server.baseURL, session: session) else {
+                return (false, false, "")
+            }
+            SiteControlPopoverView.removeCertificateException(exception, contents: fixture.contents)
+            let stillListed = SiteControlPopoverView.certificateException(for: server.baseURL, session: session) != nil
+            let problem = try await Self.waitForInterstitial(fixture)
+            fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: false)
+            return (true, stillListed, problem.host)
+        }
+
+        XCTAssertTrue(observed.listed, "the site controls had no exception to remove")
+        XCTAssertFalse(observed.stillListed)
+        XCTAssertEqual(observed.host, "127.0.0.1")
+    }
+
+    func testAnApprovedHostAlsoServesSubresourcesToOtherPages() throws {
+        let fetched = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> String in
+            let server = try LiveHTTPSTestServer(routes: [
+                "/": .init(body: Self.securedPage), "/sub": .init(contentType: "text/plain", body: "subresource"),
+            ])
+            defer { server.stop() }
+            let approving = try await Fixture.make(loading: server.baseURL)
+            defer { approving.tearDown() }
+            try await Self.proceed(approving)
+
+            let plain = try LiveHTTPTestServer(routes: [
+                "/": LiveHTTPTestServer.Route(contentType: "text/html", body: Self.plainPage),
+            ])
+            defer { plain.stop() }
+            let page = try await Fixture.make(loading: plain.baseURL)
+            defer { page.tearDown() }
+            try await Self.waitForTitle("Orbit Cert Plain Page", page)
+            return try await page.contents.evaluateAsyncJavaScript(
+                "try { return await (await fetch('\(server.baseURL.absoluteString)/sub')).text(); } catch (e) { return 'failed: ' + e; }",
+                inWorld: nil
+            ) as? String ?? ""
+        }
+        XCTAssertEqual(fetched, "subresource")
+    }
+
+    func testClearingSiteDataForgetsExceptions() async {
+        let env = LiveEnvironmentTestCase.makeEnvironmentWithNoOpenTabs()
+        let original = DataResetTargets.override
+        defer { DataResetTargets.override = original }
+        var targets = env.dataResetTargets
+        targets.engineSessions = { [] }
+        DataResetTargets.override = targets
+
+        let store = CertificateExceptionStore.shared
+        store.approve(certificateDER: Data("certificate".utf8), subject: "router", host: "reset.test", port: 443, profile: "reset")
+        store.approveOutdatedEncryption(host: "reset.test", port: 443, profile: "reset")
+        await env.resetData([.cookiesAndLogins])
+
+        XCTAssertTrue(store.exceptions(host: "reset.test", port: 443, profile: "reset").isEmpty)
+    }
+
+    // MARK: - Outdated encryption
+
+    func testOutdatedEncryptionIsAskedOnceForTheMainDocumentAndNeverForASubresource() throws {
+        let host = "outdated-\(UUID().uuidString.lowercased()).test"
+        let space = URLProtectionSpace(
+            host: host, port: 443, protocol: "https", realm: nil, authenticationMethod: NSURLAuthenticationMethodServerTrust
+        )
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 90) {
+            () -> (subresource: Bool, problem: CertificateProblem, proceeded: Bool, laterSubresource: Bool, level: SecurityLevel) in
+            let plain = try LiveHTTPTestServer(routes: [
+                "/": LiveHTTPTestServer.Route(contentType: "text/html", body: Self.plainPage),
+            ])
+            defer { plain.stop() }
+            let fixture = try await Fixture.make(loading: plain.baseURL)
+            defer { fixture.tearDown() }
+            try await Self.waitForTitle("Orbit Cert Plain Page", fixture)
+            let subresource = await fixture.contents.acceptsOutdatedEncryption(space: space, isMainDocument: false)
+
+            let question = Task { @MainActor in await fixture.contents.acceptsOutdatedEncryption(space: space, isMainDocument: true) }
+            let problem = try await Self.waitForInterstitial(fixture)
+            fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: true)
+            let proceeded = await question.value
+            let later = await fixture.contents.acceptsOutdatedEncryption(space: space, isMainDocument: false)
+            return (subresource, problem, proceeded, later, fixture.contents.securityLevel(for: URL(string: "https://\(host)/")!, mixedContent: false))
+        }
+
+        XCTAssertFalse(observed.subresource, "a subresource of a host nobody approved must be refused without a question")
+        XCTAssertEqual(observed.problem.host, host)
+        XCTAssertTrue(observed.problem.isOutdatedEncryption)
+        XCTAssertTrue(observed.problem.reason.contains("outdated encryption"), "got \(observed.problem.reason)")
+        XCTAssertTrue(observed.proceeded)
+        XCTAssertTrue(observed.laterSubresource, "the approval was not remembered")
+        XCTAssertEqual(observed.level, .insecure)
+    }
+
+    func testClosingTheTabRefusesOutdatedEncryptionAndRemembersNothing() throws {
+        let host = "closing-\(UUID().uuidString.lowercased()).test"
+        let space = URLProtectionSpace(
+            host: host, port: 443, protocol: "https", realm: nil, authenticationMethod: NSURLAuthenticationMethodServerTrust
+        )
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 90) { () -> (answer: Bool, remembered: Bool) in
+            let plain = try LiveHTTPTestServer(routes: [
+                "/": LiveHTTPTestServer.Route(contentType: "text/html", body: Self.plainPage),
+            ])
+            defer { plain.stop() }
+            let fixture = try await Fixture.make(loading: plain.baseURL)
+            defer { fixture.tearDown() }
+            try await Self.waitForTitle("Orbit Cert Plain Page", fixture)
+            let question = Task { @MainActor in await fixture.contents.acceptsOutdatedEncryption(space: space, isMainDocument: true) }
+            _ = try await Self.waitForInterstitial(fixture)
+            fixture.env.closeTab(fixture.tabID)
+            let answer = await question.value
+            return (answer, fixture.contents.certificateExceptions.isOutdatedEncryptionApproved(
+                host: host, port: 443, profile: fixture.contents.session.identifier
+            ))
+        }
+        XCTAssertFalse(observed.answer)
+        XCTAssertFalse(observed.remembered)
     }
 
     // MARK: - The certificate behind the lock
@@ -341,7 +515,7 @@ final class CertificateInterstitialLiveTests: XCTestCase {
             window.contentView = contents.view
             window.orderFront(nil)
 
-            let env = AppEnvironment.demo
+            let env = LiveEnvironmentTestCase.makeEnvironmentWithNoOpenTabs()
             let spaceID = env.state.spaces.first?.id
                 ?? env.createSpace(
                     name: "Certificate Test Space", icon: "circle", iconIsEmoji: false,
@@ -382,6 +556,41 @@ final class CertificateInterstitialLiveTests: XCTestCase {
             code: .engineUnavailable,
             underlyingDescription: "no certificate interstitial appeared; tabError=\(String(describing: fixture.env.tabErrors[fixture.tabID]))"
         )
+    }
+
+    @discardableResult
+    private static func proceed(_ fixture: Fixture) async throws -> CertificateProblem {
+        let problem = try await waitForInterstitial(fixture)
+        fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: true)
+        try await waitForTitle("Orbit Cert Secured Page", fixture)
+        return problem
+    }
+
+    private static func waitForNewDocument(_ fixture: Fixture, after navigate: () -> Void) async throws {
+        _ = try await fixture.contents.evaluateJavaScript("window.__orbitPreviousDocument = true")
+        navigate()
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
+            let isNew = (try? await fixture.contents.evaluateJavaScript("window.__orbitPreviousDocument !== true")) as? Bool
+            if isNew == true {
+                try await waitForTitle("Orbit Cert Secured Page", fixture)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw EngineError(
+            code: .engineUnavailable,
+            underlyingDescription: "no new document; interstitial showing: \(fixture.env.certificateProblems[fixture.tabID] != nil)"
+        )
+    }
+
+    /// The first listener gives its port up asynchronously, so binding it again can fail at first.
+    private static func replacementServer(port: UInt16) async throws -> LiveHTTPSTestServer {
+        for _ in 0..<40 {
+            if let server = try? LiveHTTPSTestServer(routes: ["/": .init(body: securedPage)], port: port) { return server }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return try LiveHTTPSTestServer(routes: ["/": .init(body: securedPage)], port: port)
     }
 
     private static func waitForTitle(

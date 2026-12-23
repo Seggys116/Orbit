@@ -80,7 +80,11 @@ struct ThemeBackgroundView: View {
         ZStack {
             ThemePaintView(theme: theme, colorScheme: colorScheme)
                 .blur(radius: CGFloat(blur * 46))
-            GrainOverlay(opacity: theme.grain, isDarkSurface: theme.isDarkSurface(for: colorScheme))
+            GrainOverlay(
+                opacity: theme.grain,
+                isDarkSurface: theme.isDarkSurface(for: colorScheme),
+                isOverOpaqueSurface: theme.paintsOpaqueSurface(blur: blur)
+            )
         }
     }
 }
@@ -247,6 +251,11 @@ extension SpaceTheme {
 
     var isDarkSurface: Bool {
         (resolvedPalette.first ?? SpaceTheme.defaultPalette[0]).luminance <= 0.55
+    }
+
+    func paintsOpaqueSurface(blur: Double) -> Bool {
+        let palette = resolvedPalette
+        return blur <= 0 && palette.allSatisfy { $0.alpha >= 1 } && (style != .linear || palette.count > 1)
     }
 
     // As isDarkSurface, but against the painted (appearance-adapted) surface.

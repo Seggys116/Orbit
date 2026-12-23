@@ -35,7 +35,10 @@ public extension BrowserStore {
     }
 
     @discardableResult
-    func addToSplit(_ tabID: TabID, groupID: UUID, at index: Int? = nil) -> Bool {
+    func addToSplit(
+        _ tabID: TabID, groupID: UUID, at index: Int? = nil,
+        beside target: TabID? = nil, axis: SplitGroup.Axis? = nil, before: Bool = false
+    ) -> Bool {
         guard let group = state.splitGroups[groupID], let newTab = state.tabs[tabID] else { return false }
         guard group.tabIDs.count < SplitGroup.maximumPanes else { return false }
         guard !group.tabIDs.contains(tabID) else { return false }
@@ -45,10 +48,14 @@ public extension BrowserStore {
         var newState = state
         detachFromSplit(tabID, in: &newState)
         guard var freshGroup = newState.splitGroups[groupID] else { return false }
-        let clampedIndex = index.map { max(0, min($0, freshGroup.tabIDs.count)) } ?? freshGroup.tabIDs.count
-        freshGroup.tabIDs.insert(tabID, at: clampedIndex)
-        let evenFraction = 1.0 / Double(freshGroup.tabIDs.count)
-        freshGroup.fractions = Array(repeating: evenFraction, count: freshGroup.tabIDs.count)
+        if let target {
+            guard freshGroup.split(target, adding: tabID, axis: axis ?? group.axis, before: before) else { return false }
+        } else {
+            let count = freshGroup.tabIDs.count
+            let position = max(0, min(index ?? count, count))
+            freshGroup.tabIDs.insert(tabID, at: position)
+            if freshGroup.layout?.isFlat == true { freshGroup.equalizeStack(at: []) }
+        }
         newState.splitGroups[groupID] = freshGroup
         assignSplitMetadata(freshGroup, in: &newState)
         state = newState
@@ -64,16 +71,21 @@ public extension BrowserStore {
         let destination = index + offset
         guard destination >= 0, destination < group.tabIDs.count else { return false }
 
-        if group.fractions.count == group.tabIDs.count {
-            let fraction = group.fractions.remove(at: index)
-            group.fractions.insert(fraction, at: destination)
-        }
-        group.tabIDs.remove(at: index)
-        group.tabIDs.insert(tabID, at: destination)
+        var order = group.tabIDs
+        order.insert(order.remove(at: index), at: destination)
+        group.tabIDs = order
+        return updateSplit(groupID) { $0 = group }
+    }
 
+    @discardableResult
+    internal func updateSplit(_ groupID: UUID, _ edit: (inout SplitGroup) -> Void) -> Bool {
+        guard let original = state.splitGroups[groupID] else { return false }
+        var group = original
+        edit(&group)
+        guard group != original, group.id == original.id, Set(group.tabIDs) == Set(original.tabIDs) else { return false }
         var newState = state
         newState.splitGroups[groupID] = group
-        assignSplitMetadata(group, in: &newState)
+        if group.tabIDs != original.tabIDs { assignSplitMetadata(group, in: &newState) }
         state = newState
         return true
     }

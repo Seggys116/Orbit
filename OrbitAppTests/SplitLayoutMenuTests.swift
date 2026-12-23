@@ -49,7 +49,8 @@ final class SplitLayoutMenuTests: XCTestCase {
 
         let options = SplitLayoutOption.options(forPaneOf: tabA, in: env)
         XCTAssertEqual(options, [
-            .movePaneBackward, .movePaneForward,
+            .movePaneBackward, .movePaneForward, .moveAcrossBackward, .moveAcrossForward,
+            .splitRight, .splitLeft, .splitDown, .splitUp,
             .addSplitTrailing, .addSplitLeading,
             .separateThisTab, .flipToVertical,
             .separateAllTabs, .expandThisPane,
@@ -73,7 +74,8 @@ final class SplitLayoutMenuTests: XCTestCase {
         let options = SplitLayoutOption.options(forPaneOf: env.tab(tabIDs[0])!, in: env)
         XCTAssertEqual(
             options,
-            [.movePaneBackward, .movePaneForward, .separateThisTab, .flipToVertical, .separateAllTabs, .expandThisPane, .shareSplitView],
+            [.movePaneBackward, .movePaneForward, .moveAcrossBackward, .moveAcrossForward,
+             .separateThisTab, .flipToVertical, .separateAllTabs, .expandThisPane, .shareSplitView],
             "Neither Add item may be offered once the group is already at SplitGroup.maximumPanes."
         )
     }
@@ -610,18 +612,26 @@ final class SplitLayoutMenuTests: XCTestCase {
         XCTAssertEqual(titlesWithDividers(entries), [
             "Move Left",
             "Move Right",
-            "",                                 // separator
+            "Move Up",
+            "Move Down",
+            "",
+            "Split Right",
+            "Split Left",
+            "Split Down",
+            "Split Up",
+            "",
             "Add Right Split",
             "Add Left Split",
             "",                                 // separator
             "Separate Tab from Split",
             "Convert to Vertical Split View",
+            "Layout",
             "Separate All Tabs",
             "Expand to Full Width",
             "",                                 // separator
             "Share Split View…",
         ])
-        for index in [2, 5, 10] {
+        for index in [4, 9, 12, 18] {
             guard case .divider = entries[index] else {
                 XCTFail("Expected a divider at index \(index).")
                 continue
@@ -749,31 +759,43 @@ final class SplitLayoutMenuTests: XCTestCase {
         XCTAssertEqual(SplitDropZoneGeometry.edge(at: CGPoint(x: 500, y: 600), in: size), .bottom)
     }
 
-    func test_splitDropZone_withAnExistingSplit_onlyOffersThatSplitsOwnAxis() {
+    func test_splitDropZone_withAnExistingSplit_offersAllFourEdges() {
         let size = CGSize(width: 1600, height: 900)
-        let everywhere = [
-            CGPoint(x: 20, y: 450), CGPoint(x: 1580, y: 450),
-            CGPoint(x: 800, y: 10), CGPoint(x: 800, y: 890),
-            CGPoint(x: 800, y: 450),
+        let cases: [(CGPoint, SplitEdge)] = [
+            (CGPoint(x: 20, y: 450), .left), (CGPoint(x: 1580, y: 450), .right),
+            (CGPoint(x: 800, y: 10), .top), (CGPoint(x: 800, y: 890), .bottom),
+            (CGPoint(x: 800, y: 450), .left)
         ]
-
-        for point in everywhere {
-            let horizontal = SplitDropZoneGeometry.edge(at: point, in: size, allowedOrientation: .horizontal)
-            XCTAssertEqual(
-                horizontal.orientation, .horizontal,
-                "A side-by-side split must not offer a top/bottom drop at \(point) — that would ask for a grid."
-            )
-            let vertical = SplitDropZoneGeometry.edge(at: point, in: size, allowedOrientation: .vertical)
-            XCTAssertEqual(
-                vertical.orientation, .vertical,
-                "A top-and-bottom split must not offer a left/right drop at \(point) — that would ask for a grid."
-            )
+        for (point, expected) in cases {
+            XCTAssertEqual(SplitDropZoneGeometry.edge(at: point, in: size, allowedOrientation: .horizontal), expected)
+            XCTAssertEqual(SplitDropZoneGeometry.edge(at: point, in: size, allowedOrientation: .vertical),
+                           point.y == 450 && point.x == 800 ? .top : expected)
         }
+    }
 
-        XCTAssertEqual(SplitDropZoneGeometry.edge(at: CGPoint(x: 20, y: 450), in: size, allowedOrientation: .horizontal), .left)
-        XCTAssertEqual(SplitDropZoneGeometry.edge(at: CGPoint(x: 1580, y: 450), in: size, allowedOrientation: .horizontal), .right)
-        XCTAssertEqual(SplitDropZoneGeometry.edge(at: CGPoint(x: 800, y: 10), in: size, allowedOrientation: .vertical), .top)
-        XCTAssertEqual(SplitDropZoneGeometry.edge(at: CGPoint(x: 800, y: 890), in: size, allowedOrientation: .vertical), .bottom)
+    func test_mixedMenuTargetsItsOwnStackAndEnablesMatchingPresets() throws {
+        let (a, b, c) = (makeTab(), makeTab(), makeTab())
+        let groupID = try XCTUnwrap(env.store.createSplit(with: [a.id, b.id]))
+        defer {
+            env.store.dissolveSplit(groupID)
+            cleanup([a.id, b.id, c.id])
+        }
+        env.activateTab(a.id)
+        env.createSplit(existingTabID: b.id, newTabID: c.id, edge: .bottom)
+        env.activateTab(a.id)
+        let entries = SplitLayoutOption.menuEntries(forPaneOf: c, in: env)
+        XCTAssertTrue(try XCTUnwrap(entries.first(titled: "Move Up")).isEnabled)
+        XCTAssertTrue(try XCTUnwrap(entries.first(titled: "Move Left")).isEnabled)
+        XCTAssertFalse(try XCTUnwrap(entries.first(titled: "Move Right")).isEnabled)
+        XCTAssertFalse(try XCTUnwrap(entries.first(titled: "Grid")).isEnabled)
+        XCTAssertTrue(try XCTUnwrap(entries.first(titled: "Two and One")).isEnabled)
+        invoke(try XCTUnwrap(entries.first(titled: "Convert to Horizontal Split View")))
+        XCTAssertEqual(env.splitGroup(for: a.id)?.layout?.isFlat, true)
+        invoke(try XCTUnwrap(entries.first(titled: "Two and One")))
+        XCTAssertEqual(env.splitGroup(for: a.id)?.stackAxis(for: a.id), .vertical)
+        XCTAssertEqual(env.splitGroup(for: a.id)?.stackAxis(for: c.id), .horizontal)
+        env.focusSplitPane(toward: .right)
+        XCTAssertEqual(env.activeTabID, c.id)
     }
 
     func test_preferredSplitOrientation_splitsAlongTheLongerAxis() {

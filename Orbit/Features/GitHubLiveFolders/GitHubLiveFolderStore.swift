@@ -200,7 +200,8 @@ public final class GitHubLiveFolderStore {
                 guard let self else { return }
                 await self.refresh()
                 guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .seconds(self.nextRefreshInterval))
+                let interval = self.nextRefreshInterval
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval * 0.1))
             }
         }
     }

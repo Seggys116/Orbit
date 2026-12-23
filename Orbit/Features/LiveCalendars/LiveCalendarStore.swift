@@ -116,7 +116,9 @@ final class LiveCalendarStore {
     private(set) var authorization: Authorization = .notDetermined
     private(set) var nextEvent: LiveCalendarEvent?
 
-    private var refreshTask: Task<Void, Never>?
+    private(set) var settingsRevision = 0
+
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     // MARK: - Decisions (pure, no EventKit)
 
@@ -151,18 +153,26 @@ final class LiveCalendarStore {
     }
 
     func connect(source: EventSource = .eventKit()) async {
+        settingsRevision += 1
         _ = await source.requestAccess()
-        refresh(source: source)
+        startRefreshing(source: source)
     }
 
     func startRefreshing(source: EventSource = .eventKit()) {
         refreshTask?.cancel()
+        refreshTask = nil
         refresh(source: source)
+        guard LiveCalendarSettings.isEnabled else { return }
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(LiveCalendarCountdown.refreshInterval))
-                guard !Task.isCancelled else { return }
-                self?.refresh(source: source)
+                let interval = LiveCalendarCountdown.refreshInterval
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval * 0.1))
+                guard !Task.isCancelled, let self else { return }
+                self.refresh(source: source)
+                guard LiveCalendarSettings.isEnabled else {
+                    self.refreshTask = nil
+                    return
+                }
             }
         }
     }
@@ -170,7 +180,10 @@ final class LiveCalendarStore {
     func stopRefreshing() {
         refreshTask?.cancel()
         refreshTask = nil
+        settingsRevision += 1
     }
+
+    var isRefreshing: Bool { refreshTask != nil }
 
     func joinURLForActiveMeeting() -> URL? { nextEvent?.joinURL }
 }

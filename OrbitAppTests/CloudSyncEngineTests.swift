@@ -1121,6 +1121,79 @@ final class CloudSyncEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordCache.path), "The delayed write never happened without a flush.")
     }
 
+    func testOneChangedTabLeavesTheRecordCacheAloneAndSurvivesACrash() async throws {
+        let store = StubSyncableStore(state: makeLargeLibrary(spaceCount: 2, tabsPerSpace: 100))
+        let transport = RecordingSyncTransport()
+        let engine = makeEngine(store: store, transport: transport, cacheWriteDelay: .milliseconds(50))
+        engine.reconcile()
+        acceptQueuedSaves(engine: engine, transport: transport)
+        engine.flushPendingCacheWrites()
+        let recordCache = scratch.appendingPathComponent("record-cache.json")
+        let changes = scratch.appendingPathComponent("record-cache.changes")
+        func fileNumber() throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: recordCache.path)[.systemFileNumber] as? Int
+        }
+        let whole = try fileNumber()
+        let size = try Data(contentsOf: recordCache).count
+
+        let tabID = try XCTUnwrap(store.state.tabs.keys.first)
+        store.state.tabs[tabID]?.title = "Changed"
+        engine.reconcile()
+        engine.notePushSucceeded(savedRecords: [
+            try XCTUnwrap(engine.buildRecordForSave(recordID: CKRecord.ID(recordName: tabID.uuidString, zoneID: CloudSyncEngine.zoneID))),
+        ], deletedRecordIDs: [])
+        var waited = 0
+        while !FileManager.default.fileExists(atPath: changes.path), waited < 100 {
+            try await Task.sleep(for: .milliseconds(50))
+            waited += 1
+        }
+
+        XCTAssertEqual(try fileNumber(), whole, "One changed tab rewrote every record.")
+        XCTAssertLessThan(try Data(contentsOf: changes).count, size / 20)
+        let later = RecordingSyncTransport()
+        let relaunched = makeEngine(store: store, transport: later)
+        XCTAssertEqual(relaunched._test_cachedContentHashes, engine._test_cachedContentHashes)
+        relaunched.reconcile()
+        XCTAssertEqual(later.savedRecordNames, [], "A relaunch sent iCloud records it already has.")
+        relaunched.flushPendingCacheWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: changes.path))
+
+        engine.clearLocalCaches()
+        engine.flushPendingCacheWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordCache.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: changes.path))
+    }
+
+    func testTheChangesAreFoldedInOnTheirOwnWithoutAnotherChange() async throws {
+        let store = StubSyncableStore(state: makeLargeLibrary(spaceCount: 1, tabsPerSpace: 20))
+        let transport = RecordingSyncTransport()
+        let engine = CloudSyncEngine(
+            store: store, transport: transport, rootDirectory: scratch,
+            cacheWriteDelay: .milliseconds(20), cacheCompactDelay: .seconds(1)
+        )
+        engine.reconcile()
+        acceptQueuedSaves(engine: engine, transport: transport)
+        engine.flushPendingCacheWrites()
+        let tabID = try XCTUnwrap(store.state.tabs.keys.first)
+        store.state.tabs[tabID]?.title = "Changed"
+        engine.reconcile()
+        acceptQueuedSaves(engine: engine, transport: transport)
+
+        let changes = scratch.appendingPathComponent("record-cache.changes")
+        func wait(until exists: Bool) async throws {
+            var waited = 0
+            while FileManager.default.fileExists(atPath: changes.path) != exists, waited < 250 {
+                try await Task.sleep(for: .milliseconds(20))
+                waited += 1
+            }
+            XCTAssertEqual(FileManager.default.fileExists(atPath: changes.path), exists)
+        }
+        try await wait(until: true)
+        try await wait(until: false)
+        let relaunched = makeEngine(store: store, transport: RecordingSyncTransport())
+        XCTAssertEqual(relaunched._test_cachedContentHashes, engine._test_cachedContentHashes)
+    }
+
     func testClearingLocalCachesCancelsAWriteStillWaitingForItsDelay() {
         let fixture = makeFixture(includeIncognito: false)
         let store = StubSyncableStore(state: fixture.state)
@@ -4155,6 +4228,27 @@ final class CloudSyncReviewFixTests: XCTestCase {
         transport.reset()
         engine.reconcile()
         XCTAssertTrue(transport.savedRecordNames.contains(pane.id.uuidString), "The split was not saved back over the older copy.")
+    }
+
+    func testPanesReorderedOnAnotherDeviceKeepTheirSizes() throws {
+        let space = Space(name: "Work", profileID: UUID())
+        let tabs = (0..<2).map { Tab(spaceID: space.id, section: .today, url: URL(string: "https://example.com/\($0)")!, title: "\($0)") }
+        var state = OrbitState()
+        state.spaces = [space]
+        let group = SplitGroup(tabIDs: tabs.map(\.id), fractions: [0.3, 0.7])
+        state.splitGroups[group.id] = group
+        for (index, tab) in tabs.enumerated() {
+            state.tabs[tab.id] = tab
+            state.tabs[tab.id]?.splitGroupID = group.id
+            state.tabs[tab.id]?.splitIndex = 1 - index
+        }
+
+        XCTAssertTrue(CloudSyncEngine.healSplitGroups(&state))
+
+        let healed = try XCTUnwrap(state.splitGroups[group.id])
+        XCTAssertEqual(healed.tabIDs, [tabs[1].id, tabs[0].id])
+        XCTAssertEqual(healed.fractions[0], 0.7, accuracy: 0.0001)
+        XCTAssertEqual(healed.fractions[1], 0.3, accuracy: 0.0001)
     }
 
     func testATabShownAsAPaneAndAgainOnItsOwnHealsToOneSplitRow() {

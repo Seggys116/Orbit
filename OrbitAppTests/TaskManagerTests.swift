@@ -412,6 +412,18 @@ final class TaskManagerModelTests: XCTestCase {
         XCTAssertTrue(model.hasMeasuredCPU)
     }
 
+    func test_aWindowNobodyCanSeeIsNotSampled() {
+        let model = TaskManagerModel()
+        model.start()
+        defer { model.stop() }
+
+        model.windowVisibilityDidChange(isVisible: false)
+        XCTAssertFalse(model.isSampling)
+
+        model.windowVisibilityDidChange(isVisible: true)
+        XCTAssertTrue(model.isSampling)
+    }
+
     func test_theModelListsWhateverTheAttributionProviderReports() throws {
         let service = Process()
         service.executableURL = URL(fileURLWithPath: "/bin/sleep")

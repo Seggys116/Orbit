@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import OSLog
 
-// Polls activeTabID/mediaStates rather than a focus-change hook, which isn't exposed to this feature.
+// Watches activeTabID and mediaStates: there is no focus-change hook for this feature.
 @MainActor
 final class PiPController {
     static let shared = PiPController()
@@ -46,7 +46,7 @@ final class PiPController {
     static let tickInterval: TimeInterval = 0.5
 
     private var isStarted = false
-    private var isObservingIdle = false
+    private var isObserving = false
     private var startGeneration = 0
 
     func start(env: AppEnvironment) {
@@ -56,14 +56,8 @@ final class PiPController {
         notePlaybackCadence(env: env)
     }
 
-    /// Nothing playing, floating or pending: focus cannot open or close picture-in-picture, so no timer runs.
-    /// A pending request needs `tickInterval` because confirmation is counted in those ticks.
-    private func isBusy(env: AppEnvironment) -> Bool {
-        pendingRequest != nil
-            || pipTabID != nil
-            || returnCandidate != nil
-            || env.mediaStates.values.contains { $0.isPlaying || $0.isPictureInPictureActive }
-    }
+    /// Only an unconfirmed request or a just-closed window needs polling; other changes reach `observeChanges`.
+    private var needsTimer: Bool { pendingRequest != nil || returnCandidate != nil }
 
     private func armTimer(env: AppEnvironment) {
         guard timer == nil else { return }
@@ -72,48 +66,48 @@ final class PiPController {
         }
     }
 
-    /// While idle, a change to the media states or the active tab wakes the controller instead of a timer polling for it.
-    private func observeWhileIdle(env: AppEnvironment) {
-        guard !isObservingIdle else { return }
-        isObservingIdle = true
+    private func observeChanges(env: AppEnvironment) {
+        guard !isObserving else { return }
+        isObserving = true
         let generation = startGeneration
         withObservationTracking {
             _ = env.mediaStates
-            _ = env.activeTabID
+            _ = env.activeTabID.flatMap { env.splitGroup(for: $0) }
         } onChange: { [weak self] in
             Task { @MainActor in
                 // A registration left over from before stop() must not tick or clear the new one's flag.
                 guard let self, self.startGeneration == generation else { return }
-                self.isObservingIdle = false
+                self.isObserving = false
                 guard self.isStarted else { return }
-                self.tick(env: env)
+                self.tick(env: env, isTimed: false)
             }
         }
     }
 
     private func notePlaybackCadence(env: AppEnvironment) {
         guard isStarted else { return }
-        if isBusy(env: env) {
+        observeChanges(env: env)
+        if needsTimer {
             armTimer(env: env)
         } else {
             timer?.invalidate()
             timer = nil
-            observeWhileIdle(env: env)
         }
     }
 
     func stop() {
         isStarted = false
-        isObservingIdle = false
+        isObserving = false
         startGeneration += 1
         timer?.invalidate()
         timer = nil
     }
 
-    func tick(env: AppEnvironment) {
-        settlePendingRequest(env: env)
+    /// `isTimed` is false when a change to the media brought this on: only the timer's own ticks measure time.
+    func tick(env: AppEnvironment, isTimed: Bool = true) {
+        settlePendingRequest(env: env, isTimed: isTimed)
         adoptFloatingTabNobodyAskedFor(env: env)
-        settleFloatingWindowClosed(env: env)
+        settleFloatingWindowClosed(env: env, isTimed: isTimed)
         dismissIfUserReturned(env: env)
 
         let currentActive = env.activeTabID
@@ -178,7 +172,7 @@ final class PiPController {
     /// video paused is a dismissal. Closing it with the video still playing is the "return to tab" button, so
     /// the tab comes back to the front. The playing state is read a second time one tick later because a close
     /// pauses the video a moment after the window goes.
-    private func settleFloatingWindowClosed(env: AppEnvironment) {
+    private func settleFloatingWindowClosed(env: AppEnvironment, isTimed: Bool) {
         guard let floating = pipTabID, pendingRequest?.tabID != floating else {
             returnCandidate = nil
             return
@@ -199,15 +193,19 @@ final class PiPController {
         }
         guard returnCandidate == floating else {
             returnCandidate = floating
+            // The second reading is a whole interval away, however far along a timer already running is.
+            timer?.invalidate()
+            timer = nil
             return
         }
+        guard isTimed else { return }
         returnCandidate = nil
         pipTabID = nil
         env.activateTab(floating)
         presentApp(env)
     }
 
-    private func settlePendingRequest(env: AppEnvironment) {
+    private func settlePendingRequest(env: AppEnvironment, isTimed: Bool) {
         guard let pending = pendingRequest else { return }
 
         // A closed tab has no page left to answer, and nothing floats for it.
@@ -224,6 +222,7 @@ final class PiPController {
             return
         }
 
+        guard isTimed else { return }
         let remaining = pending.ticksRemaining - 1
         if remaining <= 0 {
             pendingRequest = nil
@@ -255,6 +254,7 @@ final class PiPController {
             ticksRemaining: Self.confirmationTicks,
             leftScreen: !Self.isOnScreen(tabID, env: env)
         )
+        notePlaybackCadence(env: env)
         return true
     }
 

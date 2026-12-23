@@ -42,6 +42,7 @@ extension AppEnvironment {
     static func removeSiteProfileStores(_ profiles: [SiteProfile], engine: (any BrowserEngine)?) async {
         guard let engine else { return }
         for profile in profiles {
+            CertificateExceptionStore.shared.removeAll(profile: profile.sessionIdentifier)
             guard let session = try? engine.session(identifier: profile.sessionIdentifier, persistent: true) else { continue }
             if let webKitSession = session as? WebKitSession {
                 webKitSession.clearContentSettings()

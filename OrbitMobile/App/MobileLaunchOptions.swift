@@ -18,6 +18,8 @@ struct MobileLaunchOptions {
         case reader
         // `-OrbitScene boost -OrbitPage URL`: the page, then its Boost sheet once it has loaded.
         case boost
+        // `-OrbitScene shortcuts -OrbitPage URL`: the page with the actions button's shortcuts raised, level with Share.
+        case shortcuts
     }
 
     var isDemo: Bool
@@ -100,6 +102,8 @@ struct MobileLaunchOptions {
         switch scene {
         case .page, .menu:
             break
+        case .shortcuts:
+            browser.shortcutPull = 131
         case .reader:
             if let openedTabID {
                 Task { @MainActor [weak browser] in await browser?.openReaderWhenReady(openedTabID) }

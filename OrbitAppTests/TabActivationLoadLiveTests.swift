@@ -80,8 +80,61 @@ final class TabActivationLoadLiveTests: LiveEnvironmentTestCase {
             XCTAssertEqual(self.env.activeTabID, second)
             XCTAssertNotNil(self.env.webContents[second], "The reopened tab is on screen with no renderer: a blank pane that never loads.")
             try await self.waitUntilLoaded(second, at: self.url("/b"))
-            XCTAssertEqual(self.requestCount("/b"), 2)
+            XCTAssertEqual(self.requestCount("/b"), 1, "A tab reopened straight away comes back as it was, with no second load.")
         }
+    }
+
+    private func navigationType(_ tabID: TabID) async throws -> String? {
+        try await env.webContents[tabID]?.evaluateJavaScript("performance.getEntriesByType('navigation')[0].type") as? String
+    }
+
+    func testATabThatSleptBrieflyIsNotLoadedAgainOverItsRestoredPage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            self.env._test_engineOverride = await WebKitLiveEngineHost.sharedEngine()
+            let tab = self.env.openTab(url: self.url("/a"), in: self.spaceID)
+            try await self.waitUntilLoaded(tab, at: self.url("/a"))
+            self.env.releaseWebContents(for: tab)
+
+            self.env.activateTab(tab)
+            try await self.waitUntilLoaded(tab, at: self.url("/a"))
+            try await Task.sleep(for: .seconds(1))
+
+            XCTAssertEqual(self.requestCount("/a"), 1)
+            let type = try await self.navigationType(tab)
+            XCTAssertNotEqual(type, "reload", "The restored page was thrown away and loaded a second time.")
+        }
+    }
+
+    func testATabThatSleptForLongIsLoadedFreshOverItsRestoredPage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            self.env._test_engineOverride = await WebKitLiveEngineHost.sharedEngine()
+            let tab = self.env.openTab(url: self.url("/a"), in: self.spaceID)
+            try await self.waitUntilLoaded(tab, at: self.url("/a"))
+            self.env.releaseWebContents(for: tab)
+            self.env.releasedSessionStates[tab]?.capturedAt = Date().addingTimeInterval(-31 * 60)
+
+            self.env.activateTab(tab)
+            try await self.waitForRequest("/a", count: 2)
+            let deadline = ContinuousClock.now + .seconds(10)
+            var type: String?
+            while type != "reload", ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+                type = try await self.navigationType(tab)
+            }
+            XCTAssertEqual(type, "reload", "An old page was left as it was instead of being loaded fresh.")
+        }
+    }
+
+    func testARestoredPageIsKeptForHalfAnHourUnlessItHadFailed() {
+        let now = Date()
+        func state(age: TimeInterval, failed: Bool = false) -> AppEnvironment.ReleasedSessionState {
+            .init(data: Data(), capturedAt: now.addingTimeInterval(-age), pageFailed: failed)
+        }
+        XCTAssertFalse(state(age: 0).needsReload(at: now))
+        XCTAssertFalse(state(age: 30 * 60).needsReload(at: now))
+        XCTAssertTrue(state(age: 30 * 60 + 1).needsReload(at: now))
+        XCTAssertTrue(state(age: 0, failed: true).needsReload(at: now))
+        XCTAssertTrue(state(age: -60).needsReload(at: now), "a clock set back must not make an old page look new")
     }
 
     func testSwitchingToASpaceWhoseActiveTabHasNoRendererLoadsIt() throws {
@@ -102,7 +155,7 @@ final class TabActivationLoadLiveTests: LiveEnvironmentTestCase {
             XCTAssertEqual(self.env.activeTabID, away)
             XCTAssertNotNil(self.env.webContents[away], "The Space's active tab is on screen with no renderer.")
             try await self.waitUntilLoaded(away, at: self.url("/c"))
-            XCTAssertEqual(self.requestCount("/c"), 2)
+            XCTAssertEqual(self.requestCount("/c"), 1, "The page comes back as it was, with no second load.")
         }
     }
 

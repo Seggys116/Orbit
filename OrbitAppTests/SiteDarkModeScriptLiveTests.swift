@@ -2,6 +2,7 @@
 //  fixture, checked through computed style, the way a user would see it.
 
 import Foundation
+import WebKit
 import XCTest
 @testable import Orbit
 
@@ -235,5 +236,168 @@ final class SiteDarkModeScriptLiveTests: XCTestCase {
     func testDimImagesFlagIsCarriedIntoTheScript() {
         XCTAssertTrue(SiteDarkModeScript.engineSource(fixups: []).contains("var DIM_IMAGES = true;"))
         XCTAssertTrue(SiteDarkModeScript.engineSource(fixups: [], dimImages: false).contains("var DIM_IMAGES = false;"))
+    }
+}
+
+/// Which pages carry the engine. One server answers as two sites: 127.0.0.1 stays light, localhost is dark.
+@MainActor
+final class SiteDarkModeNavigationLiveTests: XCTestCase {
+
+    private static let darkHost = "localhost"
+    private static let epoch = "document.documentElement.hasAttribute('data-orbit-dark-mode-epoch')"
+
+    private var savedDefaults: UserDefaults!
+    private var suiteName = ""
+
+    override func setUp() {
+        super.setUp()
+        savedDefaults = SiteDarkModeStore.defaults
+        suiteName = "SiteDarkModeNavigationLiveTests.\(UUID().uuidString)"
+        SiteDarkModeStore.defaults = UserDefaults(suiteName: suiteName)!
+        SiteDarkModeRuntime.shared.start()
+        SiteDarkModeStore.setEnabled(true, forHost: Self.darkHost)
+    }
+
+    override func tearDown() {
+        SiteDarkModeStore.setEnabled(false, forHost: Self.darkHost)
+        SiteDarkModeStore.defaults.removePersistentDomain(forName: suiteName)
+        SiteDarkModeStore.defaults = savedDefaults
+        super.tearDown()
+    }
+
+    private func makeServer() throws -> LiveHTTPTestServer {
+        let head = "<!doctype html><html><head><script>window.__early = \(Self.epoch);</script></head>"
+        return try LiveHTTPTestServer(routes: [
+            "/page": .init(contentType: "text/html", body: "\(head)<body style=\"background:#fff;color:#222\"><p>page</p></body></html>"),
+            "/child": .init(
+                contentType: "text/html",
+                body: "\(head)<body style=\"background:#fff\"><p>child</p><script>parent.postMessage({ early: window.__early }, '*');</script></body></html>"
+            ),
+        ])
+    }
+
+    private func darkURL(_ server: LiveHTTPTestServer, _ path: String) -> URL {
+        URL(string: "http://\(Self.darkHost):\(server.port)\(path)")!
+    }
+
+    private func lightURL(_ server: LiveHTTPTestServer, _ path: String) -> URL {
+        server.baseURL.appendingPathComponent(String(path.dropFirst()))
+    }
+
+    private func engineScripts(_ contents: WebKitWebContents) -> [WKUserScript] {
+        contents.webView.configuration.userContentController.userScripts.filter { $0.source.contains("data-orbit-dark-mode-epoch") }
+    }
+
+    private func waitUntil(_ what: String, _ condition: () async throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while try await !condition() {
+            guard ContinuousClock.now < deadline else {
+                throw EngineError(code: .engineUnavailable, underlyingDescription: "timed out: \(what)")
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func open(_ url: URL, landingOn landing: URL? = nil, in contents: WebKitWebContents) async throws {
+        contents.load(url)
+        try await arrive(at: landing ?? url, in: contents)
+    }
+
+    private func arrive(at url: URL, in contents: WebKitWebContents) async throws {
+        try await waitUntil("arrive at \(url)") {
+            contents.webView.backForwardList.currentItem?.url == url && !contents.webView.isLoading && !contents.navigationState.isLoading
+        }
+    }
+
+    func testOnlyTheDarkSitesOwnPagesCarryTheEngineAndItIsThereAtDocumentStart() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            let server = try self.makeServer()
+            defer { server.stop() }
+            let light = self.lightURL(server, "/page")
+            let dark = self.darkURL(server, "/page")
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+
+            try await self.open(light, in: contents)
+            XCTAssertTrue(self.engineScripts(contents).isEmpty, "a light site was given a dark site's script")
+            let lightEarly = try await contents.evaluateJavaScript("window.__early") as? Bool
+            XCTAssertEqual(lightEarly, false)
+
+            try await self.open(dark, in: contents)
+            XCTAssertEqual(self.engineScripts(contents).map(\.isForMainFrameOnly), [true], "ad frames on a dark site must not carry the engine")
+            let darkEarly = try await contents.evaluateJavaScript("window.__early") as? Bool
+            XCTAssertEqual(darkEarly, true, "the page painted before the theme was in place")
+
+            contents.reinstallScripts()
+            XCTAssertEqual(self.engineScripts(contents).count, 1, "a script reinstall lost or doubled the engine")
+
+            contents.goBack()
+            try await self.arrive(at: light, in: contents)
+            XCTAssertTrue(self.engineScripts(contents).isEmpty, "going back to the light site kept the dark site's script")
+
+            contents.goForward()
+            try await self.arrive(at: dark, in: contents)
+            XCTAssertEqual(self.engineScripts(contents).count, 1)
+            let themed = try await contents.evaluateJavaScript(Self.epoch) as? Bool
+            XCTAssertEqual(themed, true)
+        }
+    }
+
+    func testARedirectToADarkSiteStartsDark() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            let server = try self.makeServer()
+            defer { server.stop() }
+            let dark = self.darkURL(server, "/page")
+            let redirector = try LiveHTTPTestServer(routes: [:], redirectRoutes: ["/go": dark])
+            defer { redirector.stop() }
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+
+            try await self.open(self.lightURL(redirector, "/go"), landingOn: dark, in: contents)
+            XCTAssertEqual(self.engineScripts(contents).count, 1)
+            let early = try await contents.evaluateJavaScript("window.__early") as? Bool
+            XCTAssertEqual(early, true, "the redirect's destination started without the theme")
+        }
+    }
+
+    func testADarkSitesFrameInALightPageStartsDark() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            let server = try self.makeServer()
+            defer { server.stop() }
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+            try await self.open(self.lightURL(server, "/page"), in: contents)
+
+            _ = try await contents.evaluateJavaScript("""
+            window.addEventListener('message', function (event) { if (event.data && 'early' in event.data) { window.__child = event.data.early; } });
+            var frame = document.createElement('iframe');
+            frame.src = '\(self.darkURL(server, "/child").absoluteString)';
+            document.body.appendChild(frame);
+            true
+            """)
+            try await self.waitUntil("the frame to report") {
+                try await contents.evaluateJavaScript("typeof window.__child") as? String == "boolean"
+            }
+            let child = try await contents.evaluateJavaScript("window.__child") as? Bool
+            XCTAssertEqual(child, true, "a dark site's frame lost its theme")
+            let parent = try await contents.evaluateJavaScript(Self.epoch) as? Bool
+            XCTAssertEqual(parent, false, "the light page around the frame was themed")
+        }
+    }
+
+    func testSwitchingASiteOffWhileItsPageIsOpenRemovesTheThemeAndTheScript() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            let server = try self.makeServer()
+            defer { server.stop() }
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+            try await self.open(self.darkURL(server, "/page"), in: contents)
+            XCTAssertEqual(self.engineScripts(contents).count, 1)
+
+            SiteDarkModeStore.setEnabled(false, forHost: Self.darkHost)
+            try await self.waitUntil("the script to go") { self.engineScripts(contents).isEmpty }
+            let themed = try await contents.evaluateJavaScript(Self.epoch) as? Bool
+            XCTAssertEqual(themed, false)
+        }
     }
 }

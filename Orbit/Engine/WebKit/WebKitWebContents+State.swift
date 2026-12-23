@@ -5,6 +5,7 @@ import WebKit
 @MainActor
 final class WebKitContentsExtras {
     var observations: [NSKeyValueObservation] = []
+    var audioObserver: WebKitAudioObserver?
 
     var findGeneration = 0
     var findQuery = ""
@@ -26,6 +27,9 @@ final class WebKitContentsExtras {
     var closeHook: (@MainActor () -> Void)?
 
     var mainFrameNavigationType: WKNavigationType = .other
+    /// What the main frame is loading, while it is safe to ask for again: nil for a form being sent.
+    var repeatableMainFrameRequest: URLRequest?
+    var hasRetriedConnection = false
     var browserInitiatedLoad = false
     /// A windowless reload goes via about:blank first. `load` of the committed URL is not a reload.
     var originReloadURL: URL?
@@ -34,7 +38,7 @@ final class WebKitContentsExtras {
     var requestedLoadURL: URL?
     var redirectedLoadURL: URL?
 
-    /// Set while a restored page is loading from WebKit's cache: once it has finished, it is loaded again, so a page that slept is shown fresh over its restored back list.
+    /// Set only when a restored page is too old to keep, or came back broken: it is loaded again once the restore finishes.
     var reloadAfterRestore = false
 
     /// One answer per host for a main-frame navigation: WebKit repeats a failed trust challenge, and a refusal must not reopen the interstitial.
@@ -58,6 +62,8 @@ final class WebKitContentsExtras {
 
     func tearDown() {
         observations.removeAll()
+        audioObserver?.invalidate()
+        audioObserver = nil
         pendingContextMenu = nil
         passwords.reset()
         httpWebRequests.removeAll()

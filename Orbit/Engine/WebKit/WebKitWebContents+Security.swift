@@ -67,10 +67,65 @@ extension WebKitWebContents {
         return data.map { String(format: "%02X", $0) }.joined()
     }
 
-    /// Every challenge for the same host shares the first answer until the next main-frame navigation starts.
-    /// A refusal stays in that map, so a repeat does not open the interstitial again.
-    func trustDecision(for space: URLProtectionSpace, problem: CertificateProblem) async -> Bool {
-        let key = Self.trustDecisionKey(for: space)
+    var certificateExceptions: CertificateExceptionStore { .store(persistent: webKitSession.isPersistent) }
+
+    /// Nil when the user already accepted this certificate for this host, so nothing is asked.
+    nonisolated static func unapproved(
+        _ problem: CertificateProblem?, trust: SecTrust, space: URLProtectionSpace,
+        exceptions: CertificateExceptionStore, profile: String
+    ) -> CertificateProblem? {
+        guard var problem, !exceptions.isApproved(trust: trust, host: space.host, port: space.port, profile: profile) else { return nil }
+        if let previous = exceptions.previouslyApprovedDifferent(trust: trust, host: space.host, port: space.port, profile: profile) {
+            let date = previous.approvedAt.formatted(date: .abbreviated, time: .omitted)
+            problem.reason = "The certificate has changed since you approved it on \(date). \(problem.reason)"
+        }
+        return problem
+    }
+
+    /// Asks about an untrusted certificate and remembers a "Proceed Anyway".
+    func acceptsCertificate(_ trust: SecTrust, space: URLProtectionSpace, problem: CertificateProblem) async -> Bool {
+        // Another tab may have approved it since this challenge was evaluated.
+        if certificateExceptions.isApproved(trust: trust, host: space.host, port: space.port, profile: webKitSession.identifier) { return true }
+        let question = CertificateExceptionStore.fingerprint(of: trust) ?? ""
+        guard await trustDecision(for: space, question: question, problem: problem) else { return false }
+        if !isClosed {
+            certificateExceptions.approve(trust: trust, host: space.host, port: space.port, profile: webKitSession.identifier)
+        }
+        return true
+    }
+
+    @objc(webView:authenticationChallenge:shouldAllowDeprecatedTLS:)
+    func webView(
+        _ webView: WKWebView,
+        authenticationChallenge challenge: URLAuthenticationChallenge,
+        shouldAllowDeprecatedTLS decisionHandler: @escaping (Bool) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        // Read now, while the URLs still describe the navigation that raised the challenge.
+        let isMainDocument = Self.challengeIsForMainDocument(space, documentURLs: challengeDocumentURLs)
+        Task { @MainActor in
+            decisionHandler(await self.acceptsOutdatedEncryption(space: space, isMainDocument: isMainDocument))
+        }
+    }
+
+    func acceptsOutdatedEncryption(space: URLProtectionSpace, isMainDocument: Bool) async -> Bool {
+        let profile = webKitSession.identifier
+        if certificateExceptions.isOutdatedEncryptionApproved(host: space.host, port: space.port, profile: profile) { return true }
+        guard isMainDocument, !isClosed,
+              await trustDecision(for: space, question: "outdated-encryption", problem: .outdatedEncryption(host: space.host)),
+              !isClosed
+        else { return false }
+        certificateExceptions.approveOutdatedEncryption(host: space.host, port: space.port, profile: profile)
+        return true
+    }
+
+    var challengeDocumentURLs: [URL?] {
+        [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.redirectedLoadURL]
+    }
+
+    /// One answer per host question until the next main-frame navigation, refusals included so a repeat does not re-prompt.
+    func trustDecision(for space: URLProtectionSpace, question: String, problem: CertificateProblem) async -> Bool {
+        let key = "\(Self.trustDecisionKey(for: space)) \(question)"
         if let decided = extras.trustDecisions[key] { return await decided.value }
         let task = Task { @MainActor [weak self] () -> Bool in
             guard let self else { return false }
@@ -90,14 +145,36 @@ extension WebKitWebContents {
         return "\(host):\(space.port)"
     }
 
+    /// `mixedContent` is nil until the document commits: before that `serverTrust` still belongs to the previous page.
+    func securityLevel(for url: URL, mixedContent: Bool? = nil) -> SecurityLevel {
+        let trust = mixedContent == nil ? nil : webView.serverTrust
+        if certificateExceptions.isNotSecure(url: url, trust: trust, profile: webKitSession.identifier) { return .insecure }
+        return Self.security(for: url, mixedContent: mixedContent ?? false)
+    }
+
     /// Re-derives the lock state from WebKit. Mixed content can arrive long after the commit that set it.
     func refreshSecurity() {
         guard !isClosed, let url = webView.url, url == navigationState.url else { return }
         // Only https consults the mixed-content bit; other schemes ignore it.
         let mixedContent = url.scheme?.caseInsensitiveCompare("https") == .orderedSame && !webView.hasOnlySecureContent
-        let level = Self.security(for: url, mixedContent: mixedContent)
+        let level = securityLevel(for: url, mixedContent: mixedContent)
         guard level != navigationState.security else { return }
         navigationState.security = level
         delegate?.webContentsDidChangeNavigationState(self)
+    }
+}
+
+extension CertificateProblem {
+    /// net::ERR_SSL_OBSOLETE_CIPHER.
+    nonisolated static let outdatedEncryptionErrorCode = -172
+
+    nonisolated var isOutdatedEncryption: Bool { errorCode == Self.outdatedEncryptionErrorCode }
+
+    nonisolated static func outdatedEncryption(host: String) -> CertificateProblem {
+        CertificateProblem(
+            host: host,
+            reason: "This site uses outdated encryption that others on the network may be able to read.",
+            errorCode: outdatedEncryptionErrorCode
+        )
     }
 }

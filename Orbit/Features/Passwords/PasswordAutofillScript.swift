@@ -325,6 +325,7 @@ enum PasswordAutofillScript {
           activeObserver.disconnect();
           activeObserver = null;
         }
+        updateRemovalObserver();
       }
 
       function scheduleActiveCheck() {
@@ -369,6 +370,7 @@ enum PasswordAutofillScript {
 
       function noteInput(event) {
         if (!event.isTrusted) { return; }
+        hookPath(event);
         var now = Date.now();
         var type = event.type;
         if (type === 'keydown') {
@@ -406,6 +408,7 @@ enum PasswordAutofillScript {
       function onFocusIn(event) {
         if (filling || seen.has(event)) { return; }
         seen.add(event);
+        hookPath(event);
         var target = eventTarget(event);
         if (!isCandidate(target)) { return; }
         // A verification page puts the cursor in its code box itself, so a code field is offered without waiting for a key or a click. Passwords still wait for the person.
@@ -463,8 +466,10 @@ enum PasswordAutofillScript {
           h: h
         };
         if (window === window.top) {
+          var isNewFrame = !childRelayed || relayedFrame !== frame;
           childRelayed = true;
           relayedFrame = frame;
+          if (isNewFrame) { updateRemovalObserver(); }
           send({ t: 'rect', token: data.token, rect: rect });
         } else {
           try { window.parent.postMessage({ __orbitPwRect: 1, token: data.token, rect: rect }, '*'); } catch (e) {}
@@ -506,6 +511,7 @@ enum PasswordAutofillScript {
       function clearWatch() {
         watch = null;
         if (attributeObserver) { attributeObserver.disconnect(); attributeObserver = null; }
+        updateRemovalObserver();
       }
 
       function startWatch(info, el) {
@@ -521,6 +527,7 @@ enum PasswordAutofillScript {
           attributeObserver = new MutationObserver(scheduleWatchCheck);
           attributeObserver.observe(document, { attributes: true, subtree: true, attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'] });
         }
+        updateRemovalObserver();
       }
 
       function onInput(event) {
@@ -624,7 +631,7 @@ enum PasswordAutofillScript {
         });
       }
 
-      // MARK: - Shadow roots, added nodes, removal
+      // MARK: - Shadow roots, removal
 
       function hookRoot(root) {
         if (hooked.has(root)) { return; }
@@ -642,27 +649,55 @@ enum PasswordAutofillScript {
         root.addEventListener('contextmenu', onContextMenu, true);
       }
 
-      // A busy page adds thousands of nodes in bursts, and adopt scans every descendant of the node it is given.
-      // Added elements are collected, the ones inside another collected element are dropped (adopting that one covers them), and the rest are adopted once per batch.
-      var pendingAdopts = new Set();
-      var adoptTimer = 0;
-
-      var observer = new MutationObserver(function (records) {
-        var removed = false;
-        for (var i = 0; i < records.length; i++) {
-          var added = records[i].addedNodes;
-          for (var j = 0; j < added.length; j++) {
-            if (added[j].nodeType === 1) { pendingAdopts.add(added[j]); }
-          }
-          if (records[i].removedNodes.length) { removed = true; }
+      // submit, and a focus moving between two fields of one shadow root, never leave that root, so it needs listeners of its own. The key, press or focus that comes first crosses it and is where it is found.
+      function hookPath(event) {
+        var path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        for (var i = 0; i < path.length; i++) {
+          if (path[i].nodeType === 11 && path[i].host) { hookRoot(path[i]); }
         }
-        if (removed) {
+      }
+
+      function scanForRoots() {
+        var left = 5000;
+        var pending = [document];
+        while (pending.length && left > 0) {
+          var walker = document.createTreeWalker(pending.shift(), NodeFilter.SHOW_ELEMENT);
+          while (left-- > 0 && walker.nextNode()) {
+            var root = walker.currentNode.shadowRoot;
+            if (root) { hookRoot(root); pending.push(root); }
+          }
+        }
+      }
+
+      var observing = false;
+      var observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          if (!records[i].removedNodes.length) { continue; }
           scheduleActiveCheck();
           if (window === window.top && childRelayed) { scheduleFrameCheck(); }
+          if (watch) { scheduleWatchCheck(); }
+          return;
         }
-        if (pendingAdopts.size && !adoptTimer) { adoptTimer = setTimeout(flushAdopts, 0); }
-        if (removed && watch) { scheduleWatchCheck(); }
       });
+
+      // Removals matter only while a field, a watched sign-in or a frame's field is held, and only in the trees that contain it.
+      function updateRemovalObserver() {
+        var held = [];
+        if (active) { held.push(active.el); }
+        if (watch) { held.push(watch.passwordEl || watch.usernameEl); }
+        if (childRelayed && relayedFrame) { held.push(relayedFrame); }
+        if (!held.length) {
+          if (observing) { observer.disconnect(); observing = false; }
+          return;
+        }
+        observing = true;
+        observer.observe(document, { childList: true, subtree: true });
+        held.forEach(function (el) {
+          for (var root = el.getRootNode(); root && root.host; root = root.host.getRootNode()) {
+            observer.observe(root, { childList: true, subtree: true });
+          }
+        });
+      }
 
       // A frame's field is placed by the top frame, which is also the one that sees the frame go. Its sign-in step can be replaced without the frame ever reporting a blur.
       var frameCheckTimer = 0;
@@ -674,40 +709,9 @@ enum PasswordAutofillScript {
           if (!relayedFrame || (relayedFrame.isConnected && isShown(relayedFrame))) { return; }
           relayedFrame = null;
           childRelayed = false;
+          updateRemovalObserver();
           send({ t: 'scrolled' });
         }, 60);
-      }
-
-      function flushAdopts() {
-        adoptTimer = 0;
-        var collected = pendingAdopts;
-        pendingAdopts = new Set();
-        var roots = [];
-        collected.forEach(function (node) {
-          for (var up = node.parentNode; up; up = up.parentNode) {
-            if (collected.has(up)) { return; }
-          }
-          roots.push(node);
-        });
-        for (var i = 0; i < roots.length; i++) { adopt(roots[i]); }
-      }
-
-      function adopt(node) {
-        if (!node || node.nodeType !== 1) { return; }
-        var all = [node].concat(Array.prototype.slice.call(node.querySelectorAll('*')));
-        for (var i = 0; i < all.length; i++) {
-          var root = all[i].shadowRoot;
-          if (root && !hooked.has(root)) {
-            hookRoot(root);
-            observer.observe(root, { childList: true, subtree: true });
-            adopt2(root);
-          }
-        }
-      }
-
-      function adopt2(root) {
-        var children = root.children;
-        for (var i = 0; i < children.length; i++) { adopt(children[i]); }
       }
 
       function announce() {
@@ -723,15 +727,8 @@ enum PasswordAutofillScript {
       window.addEventListener('resize', onScroll, { passive: true });
       window.addEventListener('pagehide', onPageHide, true);
       window.addEventListener('message', onFrameMessage, true);
-      observer.observe(document, { childList: true, subtree: true });
 
-      function afterParse() {
-        if (document.documentElement) { adopt(document.documentElement); }
-      }
-      if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', afterParse, { once: true }); }
-      else { afterParse(); }
-
-      function afterLoad() { setTimeout(announce, 700); }
+      function afterLoad() { scanForRoots(); setTimeout(announce, 700); }
       if (document.readyState === 'complete') { afterLoad(); } else { window.addEventListener('load', afterLoad, { once: true }); }
 
       // MARK: - Filling and inspection, called by native code only

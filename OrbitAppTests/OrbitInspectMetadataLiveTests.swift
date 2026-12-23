@@ -2,6 +2,7 @@
 
 import AppKit
 import ImageIO
+import SwiftUI
 import XCTest
 @testable import Orbit
 
@@ -144,5 +145,71 @@ final class OrbitInspectMetadataLiveTests: XCTestCase {
             session.select(panel: .metadata)
             try await self.waitUntil("the panel to catch up on return") { model.snapshot?.title == "Changed while hidden" }
         }
+    }
+
+    func testShareImagesAndVideosAreShownLargeAndIconsSmall() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            let server = try LiveHTTPTestServer(routes: [
+                "/og.png": .init(contentType: "image/png", data: self.pngData(width: 1200, height: 630), supportsRangeRequests: true),
+                "/icon.png": .init(contentType: "image/png", data: self.pngData(width: 64, height: 64), supportsRangeRequests: true),
+                "/clip.mp4": .init(contentType: "video/mp4", data: LivePlatformCodecFixtures.avcAacMP4, supportsRangeRequests: true),
+                "/player": .init(contentType: "text/html; charset=utf-8", body: "<!DOCTYPE html><title>Player</title>"),
+            ])
+            let base = server.baseURL.absoluteString
+            server.setRoute(.init(contentType: "text/html; charset=utf-8", body: """
+                <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Media page</title>
+                <meta property="og:title" content="Media page"><meta property="og:image" content="\(base)/og.png">
+                <meta property="og:video" content="\(base)/clip.mp4"><meta name="twitter:player" content="\(base)/player">
+                <link rel="icon" href="/icon.png"></head><body><h1>Media</h1></body></html>
+                """), at: "/")
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            let window = LiveContextMenuGesture.host(contents)
+            defer {
+                server.stop()
+                window.orderOut(nil)
+                contents.close()
+            }
+            let session = OrbitDevToolsStore.shared.ensureSession(for: contents)
+            contents.load(server.baseURL)
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            OrbitDevToolsStore.shared.open(contents, panel: .metadata, inspectAt: nil, armPicker: false)
+            session.select(panel: .metadata)
+            let model = session.metadata
+
+            try await self.waitUntil("the pictures and the first frame", timeout: .seconds(20)) {
+                model.thumbnail(for: base + "/og.png") != nil && model.thumbnail(for: base + "/clip.mp4") != nil
+                    && model.thumbnail(for: base + "/icon.png") != nil && model.images[base + "/player"] != nil
+            }
+            XCTAssertEqual(model.videos.map(\.url), [base + "/clip.mp4", base + "/player"])
+            XCTAssertEqual(model.imageEntries.map(\.isShareImage), [true, false])
+            XCTAssertNotNil(model.images[base + "/clip.mp4"]?.width, "a video's size comes from its track")
+            XCTAssertNil(model.thumbnail(for: base + "/player"), "a player page is not a video file")
+
+            let picture = try await self.render(OrbitMetadataImagesSection(model: model).frame(width: 420), named: "metadata-media")
+            // the share image is flat blue: count how much of the panel's width it covers
+            let row = (0..<picture.pixelsWide).filter { x in
+                guard let color = picture.colorAt(x: x, y: picture.pixelsHigh / 8)?.usingColorSpace(.deviceRGB) else { return false }
+                return color.blueComponent > 0.6 && color.redComponent < 0.4
+            }
+            XCTAssertGreaterThan(Double(row.count) / Double(picture.pixelsWide), 0.85, "the share image is still small")
+        }
+    }
+
+    private func render(_ view: some View, named name: String) async throws -> NSBitmapImageRep {
+        let host = NSHostingView(rootView: view.background(Color.white).environment(\.colorScheme, .light))
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let attachment = XCTAttachment(data: try XCTUnwrap(rep.representation(using: .png, properties: [:])), uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        return rep
     }
 }

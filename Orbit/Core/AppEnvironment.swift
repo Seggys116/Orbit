@@ -1190,7 +1190,7 @@ final class AppEnvironment {
     // Reads webContents, not Tab.isUnloaded — that flag is untrustworthy
     // immediately after a relaunch or Restore Data restore, when no tab has a
     // renderer yet. webContents is the thing that actually knows.
-    func isTabOpen(_ id: TabID) -> Bool { webContents[id] != nil }
+    func isTabOpen(_ id: TabID) -> Bool { webContents[id].map { !isWarmed($0) } ?? false }
 
     /// The active tab id the closing verbs below compare against: this window's own selection when independent, the document's otherwise.
     private func activeTabIDForSuccession(in spaceID: SpaceID) -> TabID? {
@@ -1372,7 +1372,7 @@ final class AppEnvironment {
     private static let engineUnavailableRetryLimit = 6
 
     /// `isWake` is a page coming back for a tab that already existed (after its renderer was let go, at launch, or when a pane shows it): it is not a new visit, and its saved session, if any, is restored in place of loading the last address.
-    func materializeWebContents(for tabID: TabID, url: URL, retryCount: Int = 0, isWake: Bool = false) {
+    func materializeWebContents(for tabID: TabID, url: URL, retryCount: Int = 0, isWake: Bool = false, restoresSession: Bool = true) {
         guard webContents[tabID] == nil else { return }
 
         // The tab's page may already be live in another window (it was last used there). Moving that page here keeps its
@@ -1435,7 +1435,7 @@ final class AppEnvironment {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: delayNanoseconds)
                     guard let self, self.state.tabs[tabID] != nil else { return }
-                    self.materializeWebContents(for: tabID, url: url, retryCount: retryCount + 1, isWake: isWake)
+                    self.materializeWebContents(for: tabID, url: url, retryCount: retryCount + 1, isWake: isWake, restoresSession: restoresSession)
                 }
                 return
             }
@@ -1454,7 +1454,8 @@ final class AppEnvironment {
         BoostRuntime.shared.prepareSession(session, env: self)
         SiteDarkModeRuntime.shared.prepareSession(session, env: self)
         if isWake { quietLoadTabIDs.insert(tabID) }
-        if isWake, let saved = releasedSessionStates.removeValue(forKey: tabID), contents.restoreSessionState(saved) {
+        if isWake, restoresSession, let saved = releasedSessionStates.removeValue(forKey: tabID), contents.restoreSessionState(saved.data) {
+            if saved.needsReload(at: Date()) { (contents as? WebKitWebContents)?.reloadOnceRestored() }
             // The page and its whole back/forward list are back as they were; loading the last address instead would start a one-entry list.
             releasedSessionOrder.removeAll { $0 == tabID }
         } else if let hold = firstLoadHold {
@@ -1560,9 +1561,23 @@ final class AppEnvironment {
     private var lastPushedActiveTabID: TabID?
 
     // The back/forward list of every tab whose renderer was let go, kept for the next time it is shown. Newest last; the oldest are dropped past the limit.
-    @ObservationIgnored private var releasedSessionStates: [TabID: Data] = [:]
+    @ObservationIgnored var releasedSessionStates: [TabID: ReleasedSessionState] = [:]
     @ObservationIgnored private var releasedSessionOrder: [TabID] = []
     private static let releasedSessionLimit = 40
+
+    struct ReleasedSessionState {
+        static let freshness: TimeInterval = 30 * 60
+
+        var data: Data
+        var capturedAt: Date
+        /// The page had failed or crashed, so what is restored is not worth keeping.
+        var pageFailed: Bool
+
+        // a clock set back must not make an old page look new
+        func needsReload(at now: Date) -> Bool {
+            pageFailed || now < capturedAt || now.timeIntervalSince(capturedAt) > Self.freshness
+        }
+    }
     // Tabs whose next commit is a page coming back, not a visit.
     @ObservationIgnored var quietLoadTabIDs: Set<TabID> = []
 
@@ -1578,7 +1593,13 @@ final class AppEnvironment {
     }
 
     private func rememberSessionState(_ data: Data, for tabID: TabID) {
-        releasedSessionStates[tabID] = data
+        keepSessionState(ReleasedSessionState(
+            data: data, capturedAt: Date(), pageFailed: tabErrors[tabID] != nil || crashedTabs.contains(tabID)
+        ), for: tabID)
+    }
+
+    func keepSessionState(_ state: ReleasedSessionState, for tabID: TabID) {
+        releasedSessionStates[tabID] = state
         releasedSessionOrder.removeAll { $0 == tabID }
         releasedSessionOrder.append(tabID)
         while releasedSessionOrder.count > Self.releasedSessionLimit {
@@ -1818,15 +1839,14 @@ final class AppEnvironment {
 
     // MARK: - Background tab renderer policy
 
-    // No test asserts this value — tests lower liveRendererBudget instead
-    // and assert the behaviour that follows.
-    static let defaultLiveRendererBudget = 12
-
-    // While the Mac runs hot (thermal state serious or critical) or in Low Power Mode.
-    static let constrainedLiveRendererBudget = 6
+    static func rendererBudget(forPhysicalMemory bytes: UInt64) -> Int {
+        max(32, 3 * Int(bytes / (1 << 30)))
+    }
 
     // Read through the root only: one budget for every window, not one per window.
-    @ObservationIgnored private var sharedLiveRendererBudget = AppEnvironment.defaultLiveRendererBudget
+    @ObservationIgnored private var sharedLiveRendererBudget = AppEnvironment.rendererBudget(
+        forPhysicalMemory: ProcessInfo.processInfo.physicalMemory
+    )
 
     // Process-wide (the root's). Settable so tests can drive the overflow path; nothing in Orbit/UI writes it, no setting exposes it.
     var liveRendererBudget: Int {
@@ -1834,29 +1854,28 @@ final class AppEnvironment {
         set { rootEnvironment.sharedLiveRendererBudget = newValue }
     }
 
-    var effectiveLiveRendererBudget: Int {
-        let root = rootEnvironment
-        guard root.isRendererResourceConstrained else { return root.sharedLiveRendererBudget }
-        return min(root.sharedLiveRendererBudget, Self.constrainedLiveRendererBudget)
-    }
-
-    static let rendererReleaseIdleThreshold: TimeInterval = 120
+    // A memory warning only takes tabs left alone for longer than this.
+    static let rendererReleaseIdleThreshold: TimeInterval = 30 * 60
 
     // The budget never takes a tab used more recently than this, so flipping between a few tabs never reloads one.
     static let rendererRecentUseFloor: TimeInterval = 30
 
-    static let inactivitySuspendThreshold: TimeInterval = 15 * 60
-
-    static let inactivitySweepInterval: TimeInterval = 60
-
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
-    private var inactivitySweepTask: Task<Void, Never>?
+    // Exists only while the kernel reports critical pressure.
+    @ObservationIgnored private var criticalPressureTask: Task<Void, Never>?
 
-    @ObservationIgnored private var rendererResourceObservers: [NSObjectProtocol] = []
+    @ObservationIgnored var criticalPressureRoundInterval: Duration = .seconds(5)
 
-    // The root's copy is the one that counts; see setRendererResourceConstrained(_:).
-    @ObservationIgnored private(set) var isRendererResourceConstrained = false
+    var isUnderCriticalMemoryPressure: Bool { rootEnvironment.criticalPressureTask != nil }
+
+    // See AppEnvironment+TabWarmup.
+    @ObservationIgnored var tabWarmupTask: Task<Void, Never>?
+
+    // Root's copy only. Renderers built ahead of use and not yet shown.
+    var warmedRendererIDs: Set<UUID> = []
+    // What a warmed tab had saved, until its page is shown.
+    @ObservationIgnored var warmedSessionStates: [TabID: ReleasedSessionState] = [:]
 
     // Root's copy only. Renderers the budget has already counted; one it has not is the page adoptWebContents just
     // installed, which must never be what its own adoption frees, whatever its tab's last-access time says.
@@ -1898,7 +1917,7 @@ final class AppEnvironment {
     // one (Incognito) would just run the same kernel-signal pass twice.
     func startBackgroundTabRendererPolicy() {
         guard engineProvider == nil, memoryPressureSource == nil else { return }
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let event = self.memoryPressureSource?.data else { return }
@@ -1907,73 +1926,49 @@ final class AppEnvironment {
         }
         memoryPressureSource = source
         source.resume()
-
-        inactivitySweepTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(AppEnvironment.inactivitySweepInterval))
-                guard !Task.isCancelled else { break }
-                self?.runInactivitySweep()
-            }
-        }
-
-        // Both are posted on arbitrary threads; queue .main brings them to the main actor.
-        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
-            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.refreshRendererResourceConstraint()
-                }
-            }
-            rendererResourceObservers.append(token)
-        }
-        refreshRendererResourceConstraint()
+        startTabWarmup()
     }
 
     func stopBackgroundTabRendererPolicy() {
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
-        inactivitySweepTask?.cancel()
-        inactivitySweepTask = nil
-        for token in rendererResourceObservers {
-            NotificationCenter.default.removeObserver(token)
-        }
-        rendererResourceObservers.removeAll()
-    }
-
-    private func refreshRendererResourceConstraint() {
-        let info = ProcessInfo.processInfo
-        let isHot = info.thermalState == .serious || info.thermalState == .critical
-        setRendererResourceConstrained(isHot || info.isLowPowerModeEnabled)
-    }
-
-    /// Lowers the effective budget to constrainedLiveRendererBudget while true. Entering the constrained state
-    /// enforces at once; leaving it needs nothing more, since released tabs reload when shown and the full
-    /// budget applies from the next adoption.
-    func setRendererResourceConstrained(_ constrained: Bool) {
-        let root = rootEnvironment
-        guard root.isRendererResourceConstrained != constrained else { return }
-        root.isRendererResourceConstrained = constrained
-        if constrained { enforceLiveRendererBudget() }
-    }
-
-    @discardableResult
-    func runInactivitySweep(now: Date = Date()) -> [TabID] {
-        releaseBackgroundRenderers(
-            .inactivity(after: Self.inactivitySuspendThreshold),
-            now: now
-        )
+        endCriticalPressureRounds()
+        stopTabWarmup()
     }
 
     // Snapshots go first at either level: they are the cheapest memory to give back.
     func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
         if event.contains(.critical) {
-            rendererSnapshotCache.removeAll()
-            releaseBackgroundRenderers(.memoryPressureCritical)
-        } else if event.contains(.warning) {
-            rendererSnapshotCache.removeAll()
-            releaseBackgroundRenderers(
-                .memoryPressureWarning(idleThreshold: Self.rendererReleaseIdleThreshold)
-            )
+            beginCriticalPressureRounds()
+            return
         }
+        endCriticalPressureRounds()
+        guard event.contains(.warning) else { return }
+        rendererSnapshotCache.removeAll()
+        releaseBackgroundRenderers(
+            .memoryPressureWarning(idleThreshold: Self.rendererReleaseIdleThreshold)
+        )
+    }
+
+    private func beginCriticalPressureRounds() {
+        let root = rootEnvironment
+        guard root.criticalPressureTask == nil else { return }
+        rendererSnapshotCache.removeAll()
+        releaseBackgroundRenderers(.memoryPressureCritical)
+        let interval = root.criticalPressureRoundInterval
+        root.criticalPressureTask = Task { [weak root] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval, tolerance: interval / 10)
+                guard !Task.isCancelled, let root else { return }
+                root.releaseBackgroundRenderers(.memoryPressureCritical)
+            }
+        }
+    }
+
+    private func endCriticalPressureRounds() {
+        let root = rootEnvironment
+        root.criticalPressureTask?.cancel()
+        root.criticalPressureTask = nil
     }
 
     /// Every environment on this one's engine: the root, each open window's, and this one (a test's may be neither).
@@ -2019,14 +2014,17 @@ final class AppEnvironment {
         let environments = rendererPolicyEnvironments
         var liveTabIDs: Set<TabID> = []
         var protected = rendererOnScreenTabIDs.union(sparing)
+        var holdingInput: Set<TabID> = []
         for environment in environments {
             liveTabIDs.formUnion(environment.webContents.keys)
             protected.formUnion(environment.rendererPolicyProtectedTabIDs)
-            if policy.sparesTabsWithUnsavedInput { protected.formUnion(environment.rendererPolicyUnsavedInputTabIDs) }
+            holdingInput.formUnion(environment.rendererPolicyUnsavedInputTabIDs)
         }
+        if policy.sparesTabsWithUnsavedInput { protected.formUnion(holdingInput) }
         let released = store.tabsToReleaseRenderers(
             liveTabIDs: liveTabIDs,
             protectedTabIDs: protected,
+            lastResortTabIDs: holdingInput,
             policy: policy,
             now: now
         )
@@ -2075,9 +2073,10 @@ final class AppEnvironment {
         }
         root.budgetSeenRendererIDs = liveRendererIDs
         root.shownRendererIDs.formIntersection(liveRendererIDs)
+        if !root.warmedRendererIDs.isSubset(of: liveRendererIDs) { root.warmedRendererIDs.formIntersection(liveRendererIDs) }
         pruneRendererSnapshots()
 
-        let overshoot = liveCount - effectiveLiveRendererBudget
+        let overshoot = liveCount - liveRendererBudget
         guard overshoot > 0 else { return }
         releaseBackgroundRenderers(
             .budgetOvershoot(overshoot, idleThreshold: Self.rendererRecentUseFloor),
@@ -2099,6 +2098,7 @@ final class AppEnvironment {
     /// Called by the pane each time it puts a renderer on screen; a page never shown has no picture worth keeping.
     func noteRendererShown(_ contentsID: UUID) {
         rootEnvironment.shownRendererIDs.insert(contentsID)
+        warmedRendererWasShown(contentsID)
     }
 
     /// The picture of a released tab's page, only while it still shows what the tab would reload: the same URL

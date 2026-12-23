@@ -37,6 +37,9 @@ final class AppEnvironment {
     // The real one builds a released tab's page; the double has no engine, so a press has nothing to prefetch.
     func prefetchRenderer(for id: TabID) {}
 
+    @discardableResult
+    func warmTab(_ id: TabID) -> Bool { false }
+
     var spaces: [Space] { state.spaces.sorted { $0.order < $1.order } }
 
     // No window scoping here, so both take the ordinary-window branch; the torn-off branches are tested against the real AppEnvironment in OrbitAppTests.
@@ -338,4 +341,8 @@ struct SpaceSwitcherPagerView: View {
 
 extension Notification.Name {
     static let orbitPresentNewSpaceFlow = Notification.Name("OrbitPresentNewSpaceFlow")
+}
+
+enum SplitLayoutOption {
+    static func menuEntries(forPaneOf tab: Tab, in env: AppEnvironment) -> [OrbitContextMenuEntry] { [] }
 }

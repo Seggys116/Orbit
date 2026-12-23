@@ -14,8 +14,8 @@ struct WebContentView: UIViewRepresentable {
     }
 
     func updateUIView(_ container: WebContainerView, context: Context) {
-        container.show(webTab.webView)
         container.webTab = webTab
+        container.show(webTab.webView)
         container.onWidthChange = { [weak webTab] in
             guard let webTab else { return }
             PageFitCoordinator.shared.viewportDidChange(webTab)
@@ -34,6 +34,7 @@ struct WebContentView: UIViewRepresentable {
 
 final class WebContainerView: UIView, UIGestureRecognizerDelegate {
     private weak var current: WKWebView?
+    private weak var standIn: UIView?
     weak var webTab: WebTab?
     private var lastWidth: CGFloat = 0
     var onWidthChange: (() -> Void)?
@@ -148,8 +149,33 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
         if hadWidth { onWidthChange?() }
     }
 
+    func leaveStandIn() {
+        guard let webView = current, webView.superview === self, let picture = webView.snapshotView(afterScreenUpdates: false) else { return }
+        picture.frame = webView.frame
+        picture.isUserInteractionEnabled = false
+        insertSubview(picture, belowSubview: webView)
+        standIn?.removeFromSuperview()
+        standIn = picture
+        current = nil
+    }
+
+    // the page stays live here while the switch away from it is still drawn, and is parked only as this container goes.
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil, let window { park(in: window) }
+    }
+
+    private func park(in window: UIWindow) {
+        guard let webTab, current === webTab.webView, webTab.webView.superview === self, webTab.isLive else { return }
+        PageParking.shared.park(webTab, in: window)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window != nil, let webTab, webTab.webView.superview !== self, current === webTab.webView {
+            adopt(webTab.webView)
+            return
+        }
         guard let webTab, webTab.webView.superview === self else { return }
         if window == nil {
             webTab.state.needsRepaint = true
@@ -160,17 +186,31 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
 
     func show(_ webView: WKWebView) {
         guard current !== webView else { return }
-        current?.removeFromSuperview()
-        webView.removeFromSuperview()
+        // a container on its way out is still updated; it must not take the page back from the floating player.
+        if let webTab, MobileFloatingVideo.shared.isFloating(webTab.id), webTab.registry?.isOnScreen(webTab.id) != true { return }
+        if current?.superview === self { current?.removeFromSuperview() }
+        current = webView
+        webTab?.willShow()
+        if window != nil || webView.window == nil { adopt(webView) }
+    }
+
+    private func adopt(_ webView: WKWebView) {
+        let staysInWindow = webView.window != nil && webView.window === window
+        if let id = webTab?.id { PageParking.shared.didUnpark(id) }
         webView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(webView)
+        standIn?.removeFromSuperview()
+        standIn = nil
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: trailingAnchor),
             webView.topAnchor.constraint(equalTo: topAnchor),
             webView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        current = webView
+        if !staysInWindow, window != nil {
+            webTab?.state.needsRepaint = true
+            webTab?.awaitRepaint()
+        }
     }
 }
 
@@ -180,7 +220,7 @@ extension WebTab {
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
     """
 
-    fileprivate func awaitRepaint() {
+    func awaitRepaint() {
         guard state.needsRepaint else { return }
         state.repaintGeneration += 1
         let generation = state.repaintGeneration
@@ -199,7 +239,7 @@ extension WebTab {
             }
         }
         Task {
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(500))
             finish()
         }
     }

@@ -1177,9 +1177,25 @@ nonisolated public struct SplitGroup: Identifiable, Codable, Hashable, Sendable 
     }
 
     public var id: UUID
-    public var tabIDs: [TabID]
-    public var fractions: [Double]
-    public var axis: Axis
+    public private(set) var layout: SplitLayout?
+
+    public var tabIDs: [TabID] {
+        get { layout?.tabIDs ?? [] }
+        set { layout = SplitLayout.reconciled(layout, with: newValue, axis: axis) }
+    }
+
+    public var fractions: [Double] {
+        get { layout?.paneFractions ?? [] }
+        set {
+            guard newValue.count == tabIDs.count else { return }
+            layout = layout?.weighted(by: Dictionary(uniqueKeysWithValues: zip(tabIDs, newValue)))
+        }
+    }
+
+    public var axis: Axis {
+        get { layout?.axis ?? .horizontal }
+        set { layout = layout?.convertingStack(at: [], to: newValue) }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -1188,22 +1204,70 @@ nonisolated public struct SplitGroup: Identifiable, Codable, Hashable, Sendable 
         axis: Axis = .horizontal
     ) {
         self.id = id
-        self.tabIDs = tabIDs
-        self.axis = axis
-        let count = max(tabIDs.count, 1)
-        self.fractions = fractions ?? Array(repeating: 1.0 / Double(count), count: count)
+        layout = SplitLayout.reconciled(nil, with: tabIDs, axis: axis, fractions: fractions)
+    }
+
+    public func stackAxis(for tabID: TabID) -> Axis? {
+        layout?.parent(of: tabID)?.axis
+    }
+
+    @discardableResult
+    mutating func split(_ target: TabID, adding tab: TabID, axis: Axis, before: Bool) -> Bool {
+        guard let layout, tabIDs.count < Self.maximumPanes, !tabIDs.contains(tab),
+              tabIDs.contains(target) else { return false }
+        self.layout = layout.inserting(tab, beside: target, axis: axis, before: before)
+        return true
+    }
+
+    mutating func rearrange(_ tab: TabID, beside target: TabID, axis: Axis, before: Bool) {
+        guard let layout, tab != target, tabIDs.contains(tab), tabIDs.contains(target) else { return }
+        self.layout = layout.rearranging(tab, beside: target, axis: axis, before: before)
+    }
+
+    mutating func move(_ tab: TabID, toward direction: SplitDirection) {
+        guard let layout, let other = layout.neighbor(of: tab, toward: direction) else { return }
+        self.layout = layout.swapping(tab, other)
+    }
+
+    mutating func convertStack(containing tab: TabID, to axis: Axis) {
+        guard let parent = layout?.parent(of: tab) else { return }
+        layout = layout?.convertingStack(at: parent.path, to: axis)
+    }
+
+    mutating func apply(_ preset: SplitPreset) {
+        guard let replacement = preset.layout(for: tabIDs) else { return }
+        layout = replacement
+    }
+
+    mutating func resize(_ divider: SplitGeometry.Divider, by delta: CGFloat, minimum: Double) {
+        layout = layout?.resizing(divider, by: delta, minimum: minimum)
+    }
+
+    mutating func equalizeStack(at path: [Int]) {
+        layout = layout?.equalizing(at: path)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, tabIDs, fractions, axis
+        case id, tabIDs, fractions, axis, layout
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
-        tabIDs = try container.decode([TabID].self, forKey: .tabIDs)
-        fractions = try container.decode([Double].self, forKey: .fractions)
-        axis = try container.decodeIfPresent(Axis.self, forKey: .axis) ?? .horizontal
+        let ids = try container.decode([TabID].self, forKey: .tabIDs)
+        let weights = try container.decodeIfPresent([Double].self, forKey: .fractions)
+        let axis = try container.decodeIfPresent(Axis.self, forKey: .axis) ?? .horizontal
+        let tree = try? container.decode(SplitLayout.self, forKey: .layout)
+        layout = SplitLayout.reconciled(tree, with: ids, axis: axis, fractions: weights)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(tabIDs, forKey: .tabIDs)
+        try container.encode(fractions, forKey: .fractions)
+        try container.encode(axis, forKey: .axis)
+        try container.encodeIfPresent(layout, forKey: .layout)
     }
 }
 

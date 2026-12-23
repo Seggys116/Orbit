@@ -332,6 +332,7 @@ struct ProfilesSettingsPane: View {
 
     private func deleteProfile(_ profile: Profile) {
         guard env.store.deleteProfile(profile.id) else { return }
+        CertificateExceptionStore.shared.removeAll(profile: profile.sessionIdentifier)
         if selectedProfileID == profile.id {
             selectedProfileID = listedProfiles.first(where: { $0.id != profile.id })?.id
         }

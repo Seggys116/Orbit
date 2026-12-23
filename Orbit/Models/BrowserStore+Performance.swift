@@ -8,29 +8,29 @@ nonisolated public struct TabRendererReleasePolicy: Equatable, Sendable {
 
     public var limit: Int?
 
+    // The share of the eligible tabs one pass takes, never less than one; nil is no share limit.
+    public var fraction: Double?
+
     // Whether a released page that was on screen is photographed first, so reselecting it shows the page while it reloads.
     // Off under memory pressure: the picture costs memory and keeps the page's process alive for the capture.
     public var capturesSnapshot: Bool
 
-    // a page with a half-filled form is not released to make room or for sitting idle, since reloading empties the form; only critical memory overrides that
+    // a page with a half-filled form is not released to make room, since reloading empties the form; only critical memory overrides that, and takes such pages last
     public var sparesTabsWithUnsavedInput: Bool
 
-    public init(minimumIdle: TimeInterval, limit: Int?, capturesSnapshot: Bool = true, sparesTabsWithUnsavedInput: Bool = true) {
+    public init(minimumIdle: TimeInterval, limit: Int?, fraction: Double? = nil, capturesSnapshot: Bool = true, sparesTabsWithUnsavedInput: Bool = true) {
         self.minimumIdle = minimumIdle
         self.limit = limit
+        self.fraction = fraction
         self.capturesSnapshot = capturesSnapshot
         self.sparesTabsWithUnsavedInput = sparesTabsWithUnsavedInput
     }
 
-    public static func inactivity(after idleThreshold: TimeInterval) -> TabRendererReleasePolicy {
-        TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: nil)
-    }
-
     public static func memoryPressureWarning(idleThreshold: TimeInterval) -> TabRendererReleasePolicy {
-        TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: nil, capturesSnapshot: false)
+        TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: 2, capturesSnapshot: false)
     }
 
-    public static let memoryPressureCritical = TabRendererReleasePolicy(minimumIdle: 0, limit: nil, capturesSnapshot: false, sparesTabsWithUnsavedInput: false)
+    public static let memoryPressureCritical = TabRendererReleasePolicy(minimumIdle: 0, limit: nil, fraction: 0.25, capturesSnapshot: false, sparesTabsWithUnsavedInput: false)
 
     public static func budgetOvershoot(_ overshoot: Int, idleThreshold: TimeInterval) -> TabRendererReleasePolicy {
         TabRendererReleasePolicy(minimumIdle: idleThreshold, limit: max(0, overshoot))
@@ -53,6 +53,7 @@ public extension BrowserStore {
     func tabsToReleaseRenderers(
         liveTabIDs: Set<TabID>,
         protectedTabIDs: Set<TabID> = [],
+        lastResortTabIDs: Set<TabID> = [],
         policy: TabRendererReleasePolicy,
         now: Date = Date()
     ) -> [TabID] {
@@ -67,8 +68,12 @@ public extension BrowserStore {
             .sorted { $0.lastAccessedAt == $1.lastAccessedAt ? $0.id < $1.id : $0.lastAccessedAt < $1.lastAccessedAt }
             .map(\.id)
 
-        guard let limit = policy.limit else { return candidates }
-        return Array(candidates.prefix(limit))
+        let ordered = candidates.filter { !lastResortTabIDs.contains($0) } + candidates.filter { lastResortTabIDs.contains($0) }
+        var count = policy.limit ?? ordered.count
+        if let fraction = policy.fraction {
+            count = min(count, max(1, Int(Double(ordered.count) * fraction)))
+        }
+        return Array(ordered.prefix(count))
     }
 
     func setRendererLive(_ id: TabID, _ isLive: Bool) {

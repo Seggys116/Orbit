@@ -50,7 +50,7 @@ nonisolated enum DataResetCategory: String, CaseIterable, Identifiable, Sendable
         case .easels: return "Every Easel and its images."
         case .boosts: return "Every Boost, with its CSS and JavaScript."
         case .extensions: return "Every installed extension and its files."
-        case .siteSettings: return "Permissions, zoom, site searches and the ad-blocker allowlist."
+        case .siteSettings: return "Permissions, certificate exceptions, zoom, site searches and the ad-blocker allowlist."
         case .preferences: return "Every setting returns to its default."
         case .syncCache: return "Local sync data only. iCloud is untouched."
         }
@@ -196,6 +196,7 @@ extension AppEnvironment {
         case .history:
             return await clearAllHistory()
         case .cookiesAndLogins:
+            clearCertificateExceptions()
             return await clearEngineData(.cookies)
         case .cache:
             dataResetTargets.faviconCache.removeAll()
@@ -348,7 +349,13 @@ extension AppEnvironment {
         return true
     }
 
+    private func clearCertificateExceptions() {
+        CertificateExceptionStore.shared.removeAll()
+        CertificateExceptionStore.ephemeral.removeAll()
+    }
+
     private func resetSiteSettings() async -> Bool {
+        clearCertificateExceptions()
         SiteZoomStore.removeAll()
         siteSearchStore.deleteAllEngines()
         let controller = dataResetTargets.contentBlocking

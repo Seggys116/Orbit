@@ -1,4 +1,5 @@
 import AppKit
+import JavaScriptCore
 import XCTest
 @testable import Orbit
 
@@ -703,14 +704,30 @@ final class PageColorObserverScriptTests: XCTestCase {
     func test_source_watchesSinglePageAppNavigation() {
         XCTAssertFalse(
             observerSource.contains("history[name] = function"),
-            "history.pushState/.replaceState must not be wrapped — that is a native-function-integrity tell (Function.prototype.toString on it no longer reads '[native code]'), exactly the kind of check commercial anti-bot scripts run. SPA navigation without a popstate must instead be caught by the idle safety-net interval."
+            "history.pushState/.replaceState must not be wrapped — that is a native-function-integrity tell (Function.prototype.toString on it no longer reads '[native code]'), exactly the kind of check commercial anti-bot scripts run. SPA navigation without a popstate must instead be caught by navigatesuccess or by the click or key press behind it."
         )
-        XCTAssertTrue(observerSource.contains("addEventListener('popstate', schedule)"))
-        XCTAssertTrue(observerSource.contains("addEventListener('hashchange', schedule)"))
-        let idleMS = Int(PageColorObserverScript.idleReReadInterval.components.seconds * 1000)
+        for event in ["popstate", "hashchange", "pageshow", "navigatesuccess"] {
+            XCTAssertTrue(
+                observerSource.contains("addEventListener('\(event)', scheduleAndSettle)"),
+                "\(event) must read the page at once and again while the new route settles."
+            )
+        }
+        for event in ["click", "keyup"] {
+            XCTAssertTrue(
+                observerSource.contains("document.addEventListener('\(event)', settleAfterInput, { passive: true, capture: true })"),
+                "A pushState route change or a CSSOM-only restyle follows a \(event) and announces itself no other way."
+            )
+        }
+        XCTAssertTrue(observerSource.contains("if (event.isTrusted) { settle(); }"), "A page's own synthetic events must not keep the schedule running.")
+    }
+
+    func test_source_reReadsWhenAnAnimatedRootSettles() {
+        for event in ["transitionend", "animationend"] {
+            XCTAssertTrue(observerSource.contains("document.addEventListener('\(event)', scheduleIfPaintedRoot, { passive: true, capture: true })"))
+        }
         XCTAssertTrue(
-            observerSource.contains("IDLE_RE_READ_MS = \(idleMS)"),
-            "A pushState-driven SPA route change with no matching popstate must be caught by the same idle safety-net interval that already covers CSSOM-only restyles."
+            observerSource.contains("if (event.target === document.documentElement || event.target === document.body) { schedule(); }"),
+            "Only the two painted roots matter; every other element's animation would cost a read for nothing."
         )
     }
 
@@ -732,15 +749,103 @@ final class PageColorObserverScriptTests: XCTestCase {
             observerCodeOnly.contains("requestAnimationFrame"),
             "A rAF loop would re-read the computed background ~60 times a second on a completely static page. (Checked against the code only — the script's commentary explains this decision and must stay free to name it.)"
         )
-        let idleMS = Int(PageColorObserverScript.idleReReadInterval.components.seconds * 1000)
+        XCTAssertFalse(observerSource.contains("setInterval"), "A settled page must hold no timer, so nothing here may repeat for ever.")
+        XCTAssertEqual(PageColorObserverScript.settleReReadDelays, [.milliseconds(300), .seconds(1), .seconds(3), .seconds(8)])
         XCTAssertTrue(
-            observerSource.contains("IDLE_RE_READ_MS = \(idleMS)"),
-            "The safety-net cadence must come from PageColorObserverScript.idleReReadInterval, not a literal in the script."
+            observerSource.contains("SETTLE_DELAYS_MS = [300, 1000, 3000, 8000]"),
+            "The schedule must come from PageColorObserverScript.settleReReadDelays, not a literal in the script."
         )
         XCTAssertTrue(
-            observerSource.contains("if (!document.hidden) { armIdleTimer(); }") && observerSource.contains("clearInterval(idleTimer)"),
-            "A tab the user cannot see must cost nothing, not even a no-op timer; visibilitychange re-arms it and re-reads when it comes back."
+            observerSource.contains("if (document.hidden) { stopSettling(); } else { scheduleAndSettle(); }")
+                && observerSource.contains("if (!document.hidden) { armSettleStep(0); }"),
+            "A tab the user cannot see must cost nothing; visibilitychange re-reads and starts the schedule again when it comes back."
         )
+    }
+
+    // MARK: - Running the script
+
+    /// Runs the shipping script over a fake page whose clock the test moves, returning what the test's own JavaScript evaluates to.
+    private func runObserver(hidden: Bool = false, then test: String) throws -> JSValue {
+        let context = try XCTUnwrap(JSContext())
+        var failure: String?
+        context.exceptionHandler = { _, value in failure = value?.toString() }
+        context.evaluateScript("""
+        var clock = 0, nextID = 1, timers = {}, listeners = {}, reads = 0;
+        function setTimeout(fn, ms) { var id = nextID++; timers[id] = { at: clock + (ms || 0), fn: fn }; return id; }
+        function clearTimeout(id) { delete timers[id]; }
+        Date.now = function() { return clock; };
+        function pending() { return Object.keys(timers).length; }
+        function advance(ms) {
+          var end = clock + ms;
+          for (;;) {
+            var due = Object.keys(timers).filter(function(id) { return timers[id].at <= end; })
+              .sort(function(a, b) { return timers[a].at - timers[b].at || a - b; })[0];
+            if (due === undefined) { break; }
+            var timer = timers[due];
+            delete timers[due];
+            clock = Math.max(clock, timer.at);
+            timer.fn();
+          }
+          clock = end;
+        }
+        function target(name) {
+          return { addEventListener: function(type, fn) { (listeners[name + ':' + type] = listeners[name + ':' + type] || []).push(fn); } };
+        }
+        function fire(key, event) { (listeners[key] || []).forEach(function(fn) { fn(event || {}); }); }
+        function MutationObserver() { this.observe = function() {}; }
+        var window = target('window');
+        window.navigation = target('navigation');
+        window.__orbitPostMessage = function() {};
+        var document = target('document');
+        document.hidden = \(hidden);
+        document.documentElement = {};
+        document.body = {};
+        """)
+        // The colour rule needs a real DOM; only when it is asked matters here.
+        let script = observerSource.replacingOccurrences(
+            of: PageThemeColorScript.resolverSource,
+            with: "function __orbitReadPageColor() { reads++; return null; }\nfunction __orbitDeclaredMediaQueries() { return []; }"
+        )
+        context.evaluateScript(script)
+        let result = context.evaluateScript(test)
+        XCTAssertNil(failure, "The script threw.")
+        return try XCTUnwrap(result)
+    }
+
+    func test_aSettledPageHoldsNoTimerAndIsNeverReadAgain() throws {
+        let counts = try runObserver(then: "advance(9000); var settled = reads; advance(3600000); [pending(), settled, reads]")
+            .toArray() as? [Int]
+        XCTAssertEqual(counts, [0, 5, 5], "One read at once and one at 300 ms, 1 s, 3 s and 8 s, then nothing.")
+    }
+
+    func test_aHiddenPageArmsNothingUntilItIsShown() throws {
+        let counts = try runObserver(
+            hidden: true,
+            then: "advance(1000); var asleep = pending(); document.hidden = false; fire('document:visibilitychange'); [asleep, pending() > 0 ? 1 : 0]"
+        ).toArray() as? [Int]
+        XCTAssertEqual(counts, [0, 1])
+    }
+
+    func test_hidingThePageEndsTheSchedule() throws {
+        let counts = try runObserver(
+            then: "advance(600); var awake = pending(); document.hidden = true; fire('document:visibilitychange'); [awake, pending()]"
+        ).toArray() as? [Int]
+        XCTAssertEqual(counts, [1, 0])
+    }
+
+    func test_onlyRealInputAndNavigationStartTheScheduleAgain() throws {
+        for (event, restarts) in [
+            ("'document:click', { isTrusted: true }", true),
+            ("'document:keyup', { isTrusted: true }", true),
+            ("'navigation:navigatesuccess'", true),
+            ("'window:popstate'", true),
+            ("'document:click', { isTrusted: false }", false),
+            ("'document:transitionend', { target: {} }", false),
+            ("'document:transitionend', { target: document.body }", true),
+        ] {
+            let more = try runObserver(then: "advance(9000); var before = reads; fire(\(event)); advance(9000); reads - before").toInt32()
+            XCTAssertEqual(more > 0, restarts, "\(event) read the page \(more) more times.")
+        }
     }
 
     func test_source_coalescesBurstsAndNeverPostsTheSameColourTwice() {

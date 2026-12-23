@@ -8,7 +8,8 @@ public enum PageColorObserverScript {
 
     public static let minimumPostInterval: Duration = .milliseconds(250)
 
-    public static let idleReReadInterval: Duration = .seconds(2)
+    /// When the page is read again after something that may have changed its colour, counted from that moment. After the last one nothing runs until the next such event.
+    public static let settleReReadDelays: [Duration] = [.milliseconds(300), .seconds(1), .seconds(3), .seconds(8)]
 
     public static let scrollQuietInterval: Duration = .milliseconds(150)
 
@@ -17,13 +18,14 @@ public enum PageColorObserverScript {
     public static let bridgePostExpression =
         "__orbitPost('\(channelName)', JSON.stringify(payload))"
 
+    static func milliseconds(_ duration: Duration) -> Int {
+        Int(duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000)
+    }
+
     public static func source(postExpression: String) -> String {
-        let minimumPostIntervalMS = Int(minimumPostInterval.components.seconds * 1000
-            + minimumPostInterval.components.attoseconds / 1_000_000_000_000_000)
-        let idleReReadMS = Int(idleReReadInterval.components.seconds * 1000
-            + idleReReadInterval.components.attoseconds / 1_000_000_000_000_000)
-        let scrollQuietMS = Int(scrollQuietInterval.components.seconds * 1000
-            + scrollQuietInterval.components.attoseconds / 1_000_000_000_000_000)
+        let minimumPostIntervalMS = milliseconds(minimumPostInterval)
+        let settleDelaysMS = settleReReadDelays.map { String(milliseconds($0)) }.joined(separator: ", ")
+        let scrollQuietMS = milliseconds(scrollQuietInterval)
 
         return """
         (function() {
@@ -37,7 +39,7 @@ public enum PageColorObserverScript {
         \(PageThemeColorScript.resolverSource)
 
           var MINIMUM_POST_INTERVAL_MS = \(minimumPostIntervalMS);
-          var IDLE_RE_READ_MS = \(idleReReadMS);
+          var SETTLE_DELAYS_MS = [\(settleDelaysMS)];
           var SCROLL_QUIET_MS = \(scrollQuietMS);
 
           // undefined, not null: null is a real postable answer.
@@ -46,6 +48,7 @@ public enum PageColorObserverScript {
           var lastPostTime = 0;
           var pendingTimer = null;
           var scrollTimer = null;
+          var settleTimer = null;
           var mediaQueryLists = [];
 
           function post(payload) {
@@ -79,6 +82,39 @@ public enum PageColorObserverScript {
               scrollTimer = null;
               schedule();
             }, SCROLL_QUIET_MS);
+          }
+
+          function stopSettling() {
+            if (settleTimer !== null) { clearTimeout(settleTimer); settleTimer = null; }
+          }
+
+          function armSettleStep(step) {
+            if (step >= SETTLE_DELAYS_MS.length) { return; }
+            var elapsed = step === 0 ? 0 : SETTLE_DELAYS_MS[step - 1];
+            settleTimer = setTimeout(function() {
+              settleTimer = null;
+              schedule();
+              armSettleStep(step + 1);
+            }, SETTLE_DELAYS_MS[step] - elapsed);
+          }
+
+          // A hidden page has no chrome to colour; becoming visible starts this again.
+          function settle() {
+            stopSettling();
+            if (!document.hidden) { armSettleStep(0); }
+          }
+
+          function scheduleAndSettle() {
+            schedule();
+            settle();
+          }
+
+          function settleAfterInput(event) {
+            if (event.isTrusted) { settle(); }
+          }
+
+          function scheduleIfPaintedRoot(event) {
+            if (event.target === document.documentElement || event.target === document.body) { schedule(); }
           }
 
           function refreshMediaQueryListeners() {
@@ -136,8 +172,11 @@ public enum PageColorObserverScript {
 
           document.addEventListener('readystatechange', resubscribe, true);
           document.addEventListener('DOMContentLoaded', resubscribe, true);
-          window.addEventListener('load', resubscribe);
-          window.addEventListener('pageshow', schedule);
+          window.addEventListener('load', function() {
+            resubscribe();
+            settle();
+          });
+          window.addEventListener('pageshow', scheduleAndSettle);
 
           window.addEventListener('resize', schedule);
 
@@ -146,30 +185,25 @@ public enum PageColorObserverScript {
           document.addEventListener('scroll', scheduleAfterScrollSettles, { passive: true, capture: true });
           window.addEventListener('scroll', scheduleAfterScrollSettles, { passive: true, capture: true });
 
-          // pushState/replaceState are left unwrapped (a patched native fn fails anti-bot's toString() check); an unmatched route push is caught by the idle safety net instead.
-          window.addEventListener('popstate', schedule);
-          window.addEventListener('hashchange', schedule);
+          // pushState/replaceState are left unwrapped (a patched native fn fails anti-bot's toString() check); navigatesuccess, or the input behind the route change, covers them.
+          window.addEventListener('popstate', scheduleAndSettle);
+          window.addEventListener('hashchange', scheduleAndSettle);
+          try {
+            if (window.navigation) { window.navigation.addEventListener('navigatesuccess', scheduleAndSettle); }
+          } catch (e) {}
 
-          // The safety-net timer runs only while the page is visible: a hidden page has no chrome to colour, and even
-          // a no-op timer wakes its web process. Becoming visible re-reads at once and re-arms it.
-          var idleTimer = null;
+          document.addEventListener('click', settleAfterInput, { passive: true, capture: true });
+          document.addEventListener('keyup', settleAfterInput, { passive: true, capture: true });
 
-          function armIdleTimer() {
-            if (idleTimer === null) { idleTimer = setInterval(schedule, IDLE_RE_READ_MS); }
-          }
+          document.addEventListener('transitionend', scheduleIfPaintedRoot, { passive: true, capture: true });
+          document.addEventListener('animationend', scheduleIfPaintedRoot, { passive: true, capture: true });
 
           document.addEventListener('visibilitychange', function() {
-            if (document.hidden) {
-              if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null; }
-              return;
-            }
-            armIdleTimer();
-            schedule();
+            if (document.hidden) { stopSettling(); } else { scheduleAndSettle(); }
           });
 
-          if (!document.hidden) { armIdleTimer(); }
-
           resubscribe();
+          settle();
         })();
         """
     }

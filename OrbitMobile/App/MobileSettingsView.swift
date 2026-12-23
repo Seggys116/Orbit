@@ -9,6 +9,7 @@ struct MobileSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.screenGeometry) private var screen
     @State private var path = NavigationPath()
+    @AppStorage(MobileFloatingVideo.settingsKey, store: OrbitDefaults.standard) private var floatVideo = true
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -25,6 +26,7 @@ struct MobileSettingsView: View {
                     } label: {
                         Label("Fit Pages to This Screen", systemImage: "rectangle.portrait.arrowtriangle.2.inward")
                     }
+                    Toggle("Float video when leaving a tab", isOn: $floatVideo)
                     NavigationLink {
                         ReadingSettingsView()
                     } label: {

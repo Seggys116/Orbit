@@ -43,6 +43,6 @@ enum ExternalAppHandoff {
 
 extension AppEnvironment {
     func webContents(_ contents: WebContents, requestsOpenInExternalApp url: URL) -> Bool {
-        ExternalAppHandoff.offer(url, from: contents)
+        abandonWarmup(of: contents) || ExternalAppHandoff.offer(url, from: contents)
     }
 }

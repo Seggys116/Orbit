@@ -117,6 +117,27 @@ public enum PinnedNodeTree {
         return false
     }
 
+    public static func siblings(of id: UUID, in nodes: [SidebarNode]) -> [SidebarNode] {
+        if nodes.contains(where: { $0.id == id }) { return nodes }
+        for case .folder(let folder) in nodes {
+            let found = siblings(of: id, in: folder.children)
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
+    /// Where `id` goes to sit beside `anchorID`, counted with `id` already taken out of the tree. Nil when the anchor is missing, is `id`, or is inside it.
+    public static func placement(
+        of id: UUID,
+        _ side: SidebarSide,
+        beside anchorID: UUID,
+        in nodes: [SidebarNode]
+    ) -> (parentFolderID: FolderID?, index: Int)? {
+        let forest = removing(id, from: nodes).forest
+        guard let index = path(to: anchorID, in: forest)?.last else { return nil }
+        return (parentFolderID(of: anchorID, in: forest), side == .before ? index : index + 1)
+    }
+
     // MARK: - Folder preview / peek
 
     public static func peekedTabID(inCollapsedFolder folder: Folder, activeTabID: TabID?) -> TabID? {

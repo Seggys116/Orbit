@@ -364,8 +364,9 @@ final class MediaSessionBridgeTests: XCTestCase {
             "Without a poll, a lazily inserted <video> (an ad, a carousel) would never pick up Orbit's mute state."
         )
         XCTAssertTrue(
-            source.contains("if (document.hidden && !anyLiveMedia()) { disarmPoll(); return; }"),
-            "A hidden page with nothing playing must not keep scanning for media, and must drop its timer so the web process can nap."
+            source.contains("if (!anyLiveMedia()) { disarmPoll(); }"),
+            "A page with nothing playing must not keep scanning for media, and must drop its timer so the web process can nap."
         )
+        XCTAssertFalse(source.contains("\n          armPoll();"), "The timer must not start with the page; an idle page would wake for nothing.")
     }
 }

@@ -70,4 +70,32 @@ final class SplitDropPlacementTests: XCTestCase {
         env.addToSplit(tabID: c, groupID: group.id, edge: .left)
         XCTAssertEqual(env.splitGroup(for: a)?.tabIDs, [c, a, b])
     }
+
+    func test_perpendicularDropsBuildColumnsAndRearrangingCanChangeOnlyTheAxis() throws {
+        let (a, b, c) = splitOfTwo()
+        let d = tab("d")
+        env.createSplit(existingTabID: b, newTabID: c, edge: .bottom)
+        env.createSplit(existingTabID: a, newTabID: d, edge: .top)
+        let group = try XCTUnwrap(env.splitGroup(for: a))
+        XCTAssertEqual(group.tabIDs, [d, a, b, c])
+        XCTAssertEqual(group.axis, .horizontal)
+        XCTAssertEqual(group.stackAxis(for: a), .vertical)
+        XCTAssertEqual(group.stackAxis(for: b), .vertical)
+        for (index, id) in group.tabIDs.enumerated() {
+            XCTAssertEqual(env.tab(id)?.splitIndex, index)
+        }
+        let gap = OrbitMetrics.splitDividerThickness
+        let size = CGSize(width: 800 + gap, height: 600 + gap)
+        XCTAssertEqual(SplitViewContainer.paneFrames(group: group, size: size), [
+            CGRect(x: 0, y: 0, width: 400, height: 300),
+            CGRect(x: 0, y: 300 + gap, width: 400, height: 300),
+            CGRect(x: 400 + gap, y: 0, width: 400, height: 300),
+            CGRect(x: 400 + gap, y: 300 + gap, width: 400, height: 300)
+        ])
+        XCTAssertTrue(env.rearrangePane(c, onto: b, edge: .right))
+        let changed = try XCTUnwrap(env.splitGroup(for: b))
+        XCTAssertEqual(changed.tabIDs, group.tabIDs)
+        XCTAssertEqual(changed.stackAxis(for: b), .horizontal)
+        XCTAssertEqual(changed.stackAxis(for: a), .vertical)
+    }
 }

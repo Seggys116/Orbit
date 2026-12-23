@@ -92,6 +92,18 @@ final class PiPControllerTests: XCTestCase {
         )
     }
 
+    func test_mediaChangesDoNotUseUpTheTimeAPageHasToConfirm() throws {
+        let tabs = try videoTabAndAnother()
+        XCTAssertTrue(controller.requestPiP(for: tabs.video, env: env))
+        for _ in 0...PiPController.confirmationTicks * 3 {
+            controller.tick(env: env, isTimed: false)
+        }
+        XCTAssertTrue(controller._test_hasPendingRequest(for: tabs.video), "Changes that arrive in a burst are not seconds going by.")
+        reportPictureInPicture(true, for: tabs.video, contents: tabs.contents)
+        controller.tick(env: env, isTimed: false)
+        XCTAssertEqual(controller.pipTabID, tabs.video, "A confirmation is taken the moment it arrives.")
+    }
+
     func test_whenThePageConfirms_pipTabIDIsSet() throws {
         let tabs = try videoTabAndAnother()
         XCTAssertTrue(controller.requestPiP(for: tabs.video, env: env))

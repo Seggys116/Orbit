@@ -7,6 +7,39 @@ enum SidebarNewTabRowAction {
     }
 }
 
+private struct TodayTabRow: View, Equatable {
+    var value: TabRowValue
+    var spaceID: SpaceID
+    var theme: SpaceTheme
+    var bodyDropIntent: SidebarRowBodyDropIntent
+    var onDrop: (SidebarDragPayload, DropInsertion) -> Void
+
+    // onDrop is left out: it only ever acts on this Space's live state.
+    static func == (lhs: TodayTabRow, rhs: TodayTabRow) -> Bool {
+        lhs.value == rhs.value
+            && lhs.spaceID == rhs.spaceID
+            && lhs.theme == rhs.theme
+            && lhs.bodyDropIntent == rhs.bodyDropIntent
+    }
+
+    var body: some View {
+        let tab = value.tab
+        SidebarDropTarget(
+            payload: SidebarDragPayload(nodeID: tab.id, kind: .todayTab, spaceID: spaceID),
+            rowID: tab.id,
+            isFolder: false,
+            accentColor: theme.readableForeground,
+            bodyDropIntent: bodyDropIntent,
+            dragLabel: tab.displayTitle,
+            onDrop: onDrop
+        ) {
+            TabRowView(tab: tab, theme: theme, status: value.status)
+                .equatable()
+                .sidebarRowProbe(id: "single-\(tab.id)", tabs: [tab.id])
+        }
+    }
+}
+
 struct TodaySectionView: View {
     @Environment(AppEnvironment.self) private var env
     var spaceID: SpaceID
@@ -43,18 +76,14 @@ struct TodaySectionView: View {
                             onCloseGroup: { env.closeTidyGroup(named: name, in: spaceID) }
                         )
                     case .rows(.single(let tab)):
-                        SidebarDropTarget(
-                            payload: SidebarDragPayload(nodeID: tab.id, kind: .todayTab, spaceID: spaceID),
-                            rowID: tab.id,
-                            isFolder: false,
-                            accentColor: theme.readableForeground,
+                        TodayTabRow(
+                            value: TabRowValue(tab, in: env),
+                            spaceID: spaceID,
+                            theme: theme,
                             bodyDropIntent: splitIntent,
-                            dragLabel: tab.displayTitle,
                             onDrop: handleInsertion
-                        ) {
-                            TabRowView(tab: tab, theme: theme)
-                                .sidebarRowProbe(id: "single-\(tab.id)", tabs: [tab.id])
-                        }
+                        )
+                        .equatable()
                     case .rows(.split(let group, let members)):
                         SidebarDropTarget(
                             payload: SidebarDragPayload(nodeID: members[0].id, kind: .todayTab, spaceID: spaceID),
@@ -69,8 +98,10 @@ struct TodaySectionView: View {
                             SplitGroupRowView(
                                 group: group,
                                 tabs: members,
-                                theme: theme
+                                theme: theme,
+                                selection: SplitRowSelection(among: members, in: env)
                             )
+                            .equatable()
                             .sidebarRowProbe(id: "split-\(group.id)", tabs: members.map(\.id))
                         }
                     }

@@ -28,7 +28,7 @@ final class TaskManagerModel {
 
     private var baseline = OrbitProcessMonitor.Baseline.none
     private var timer: Timer?
-    private var isSampling = false
+    private(set) var isSampling = false
 
     // Read fresh on every use: a web view's process can change between a refresh and a click.
     private let attributionProvider: @MainActor () -> WebKitProcessAttribution
@@ -62,6 +62,12 @@ final class TaskManagerModel {
                 self.refresh()
             }
         }
+        timer?.tolerance = Self.refreshInterval * 0.1
+    }
+
+    func windowVisibilityDidChange(isVisible: Bool) {
+        guard isVisible != isSampling else { return }
+        if isVisible { start() } else { stop() }
     }
 
     func stop() {
@@ -153,6 +159,11 @@ final class TaskManagerWindowController: NSWindowController, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         return controller
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        model.windowVisibilityDidChange(isVisible: window.isVisible && window.occlusionState.contains(.visible))
     }
 
     func windowWillClose(_ notification: Notification) {

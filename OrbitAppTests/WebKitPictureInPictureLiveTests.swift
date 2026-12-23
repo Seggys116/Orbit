@@ -240,6 +240,59 @@ final class WebKitPictureInPictureLiveTests: LiveEnvironmentTestCase {
         )
     }
 
+    // MARK: - Orbit's own window
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testTheFloatingVideoLivesInOrbitsWindowAndAnswersItsControls
+
+    func testTheFloatingVideoLivesInOrbitsWindowAndAnswersItsControls() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withPlayingVideoPage { contents, _ in
+                try await self.enterPictureInPicture(contents)
+                let session = try XCTUnwrap(PictureInPicturePresenter.shared.session(for: contents), "the system's window was used instead of Orbit's")
+                let panel = session.panel
+                XCTAssertTrue(panel.isVisible)
+                let hosted = try await self.waitUntil { panel.videoHost.subviews.first.map { $0.frame.size == panel.videoHost.bounds.size } == true }
+                XCTAssertTrue(hosted, "WebKit's live video view never filled the window")
+                let reported = try await self.waitUntil { panel.controls.playback.duration != nil }
+                XCTAssertTrue(reported, "the page never reported its playback to the window")
+
+                panel.controls.playButton.action?()
+                try await self.waitUntilTrue(contents, "document.getElementById('v').paused")
+                panel.controls.onCommand?(.seek(0.1))
+                try await self.waitUntilTrue(contents, "Math.abs(document.getElementById('v').currentTime - 0.1) < 0.05")
+                panel.controls.onCommand?(.rate(1.5))
+                try await self.waitUntilTrue(contents, "document.getElementById('v').playbackRate === 1.5")
+                panel.controls.playButton.action?()
+                try await self.waitUntilTrue(contents, "!document.getElementById('v').paused")
+
+                panel.controls.returnButton.action?()
+                try await self.waitUntilTrue(contents, "document.getElementById('v').webkitPresentationMode === 'inline'")
+                let closed = try await self.waitUntil { !panel.isVisible && PictureInPicturePresenter.shared.session(for: contents) == nil }
+                XCTAssertTrue(closed, "the window stayed after its video went back to the page")
+                let playing = try await contents.evaluateJavaScript("!document.getElementById('v').paused") as? Bool
+                XCTAssertEqual(playing, true, "going back to the tab stopped the video")
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testClosingOrbitsWindowPausesTheVideoAndItCanFloatAgain
+
+    func testClosingOrbitsWindowPausesTheVideoAndItCanFloatAgain() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withPlayingVideoPage { contents, _ in
+                for _ in 0..<2 {
+                    _ = try await contents.evaluateJavaScript("document.getElementById('v').play(); true")
+                    try await self.enterPictureInPicture(contents)
+                    let session = try XCTUnwrap(PictureInPicturePresenter.shared.session(for: contents))
+                    session.panel.controls.closeButton.action?()
+                    try await self.waitUntilTrue(contents, "document.pictureInPictureElement === null && document.getElementById('v').paused")
+                    let gone = try await self.waitUntil { !session.panel.isVisible && !contents.mediaState.isPictureInPictureActive }
+                    XCTAssertTrue(gone)
+                }
+            }
+        }
+    }
+
     // MARK: - Leaving
 
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN testTogglingAgainLeavesPictureInPictureAndClearsMediaState
@@ -443,31 +496,31 @@ final class WebKitPictureInPictureLiveTests: LiveEnvironmentTestCase {
 
     // MARK: - The floating window itself
 
-    /// WebKit's own window is the only picture-in-picture surface. Orbit once painted a second, closable-but-immortal
-    /// NSPanel mirror of the video beside it; nothing of ours may float over the desktop any more.
-    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testEnteringOpensNoFloatingPanelOfOurOwn
-    func testEnteringOpensNoFloatingPanelOfOurOwn() throws {
-        let outcome = try WebKitLiveEngineHost.runLive(timeout: 90) { () -> (entered: Bool, strayPanels: Int) in
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testEnteringOpensOneFloatingWindowAndItHoldsTheVideo
+    func testEnteringOpensOneFloatingWindowAndItHoldsTheVideo() throws {
+        let outcome = try WebKitLiveEngineHost.runLive(timeout: 90) { () -> (entered: Bool, floating: Int, holdsTheVideo: Bool) in
             try await self.withPlayingVideoPage { contents, _ in
                 let before = Set(NSApp.windows.map(ObjectIdentifier.init))
                 try await self.enterPictureInPicture(contents)
                 // Long enough for the media watch to have probed several times; the old mirror opened on the first probe.
                 try await Task.sleep(for: .seconds(2))
-                let stray = NSApp.windows.filter { window in
+                let floating = NSApp.windows.filter { window in
                     window is NSPanel
                         && !before.contains(ObjectIdentifier(window))
                         && window.isVisible
                         && window.level == .floating
                 }
-                return (contents.mediaState.isPictureInPictureActive, stray.count)
+                let session = PictureInPicturePresenter.shared.session(for: contents)
+                return (
+                    contents.mediaState.isPictureInPictureActive, floating.count,
+                    session.map { $0.panel === floating.first && !$0.panel.videoHost.subviews.isEmpty } ?? false
+                )
             }
         }
 
         XCTAssertTrue(outcome.entered, "the page never reported being in Picture-in-Picture, so this test proved nothing")
-        XCTAssertEqual(
-            outcome.strayPanels, 0,
-            "entering Picture-in-Picture opened a floating NSPanel owned by Orbit beside WebKit's own window"
-        )
+        XCTAssertEqual(outcome.floating, 1, "a floating video has exactly one window")
+        XCTAssertTrue(outcome.holdsTheVideo, "the one floating window is not the one WebKit's video view is in")
     }
 
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN testWebKitAskingForTheFloatingPageBackReachesTheDelegate

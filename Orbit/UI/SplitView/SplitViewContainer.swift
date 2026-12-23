@@ -38,31 +38,37 @@ struct SplitViewContainer: View {
     var body: some View {
         let group = env.splitGroup(for: rootTabID)
         let tabIDs = group?.tabIDs ?? [rootTabID]
-        let orientation = group?.axis ?? .horizontal
+        let layout = group?.layout ?? .pane(rootTabID)
         GeometryReader { proxy in
-            let total = orientation == .horizontal ? proxy.size.width : proxy.size.height
-            Group {
-                if orientation == .horizontal {
-                    HStack(spacing: 0) { paneItems(group: group, tabIDs: tabIDs, total: total, orientation: orientation) }
-                } else {
-                    VStack(spacing: 0) { paneItems(group: group, tabIDs: tabIDs, total: total, orientation: orientation) }
+            let geometry = SplitGeometry(layout, size: proxy.size, dividerThickness: OrbitMetrics.splitDividerThickness)
+            ZStack(alignment: .topLeading) {
+                paneItems(group: group, tabIDs: tabIDs, geometry: geometry, size: proxy.size)
+                if let group {
+                    ForEach(geometry.dividers) { divider in
+                        SplitDividerView(group: group, geometry: geometry, divider: divider)
+                            .position(x: divider.frame.midX, y: divider.frame.midY)
+                    }
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            .coordinateSpace(name: group?.id ?? rootTabID)
             // Hold Command and drag a pane to move it beside another. Absent in screenshot mode with the other AppKit observers.
             .background {
                 if mountsFocusObserver, let group, group.tabIDs.count > 1 {
                     PaneRearrangeObserver(
-                        frames: Self.paneFrames(group: group, size: proxy.size),
-                        axis: orientation,
+                        frames: tabIDs.map { geometry.frames[$0] ?? .zero },
                         onTarget: { target, edge in
-                            guard let target, let edge else { env.activeSplitDropZone = nil; return }
-                            env.activeSplitDropZone = SplitDropZone(edge: edge, targetTabID: group.tabIDs[target])
+                            guard let target, let edge, tabIDs.indices.contains(target) else {
+                                env.activeSplitDropZone = nil
+                                return
+                            }
+                            env.activeSplitDropZone = SplitDropZone(edge: edge, targetTabID: tabIDs[target])
                         },
                         onDrop: { source, target, edge in
                             env.activeSplitDropZone = nil
+                            guard tabIDs.indices.contains(source), tabIDs.indices.contains(target) else { return }
                             withAnimation(layoutAnimation) {
-                                env.rearrangePane(group.tabIDs[source], onto: group.tabIDs[target], edge: edge)
+                                env.rearrangePane(tabIDs[source], onto: tabIDs[target], edge: edge)
                             }
                         },
                         onEnd: { env.activeSplitDropZone = nil }
@@ -82,21 +88,9 @@ struct SplitViewContainer: View {
 
     /// Each pane's rectangle in the container, top-left origin: the same arithmetic the layout below uses.
     static func paneFrames(group: SplitGroup, size: CGSize) -> [CGRect] {
-        let horizontal = group.axis == .horizontal
-        let total = horizontal ? size.width : size.height
-        let count = group.tabIDs.count
-        let available = max(0, total - CGFloat(max(0, count - 1)) * OrbitMetrics.splitDividerThickness)
-        var frames: [CGRect] = []
-        var cursor: CGFloat = 0
-        for index in 0..<count {
-            let fraction = group.fractions.indices.contains(index) ? group.fractions[index] : 1.0 / Double(count)
-            let length = available * CGFloat(fraction)
-            frames.append(horizontal
-                ? CGRect(x: cursor, y: 0, width: length, height: size.height)
-                : CGRect(x: 0, y: cursor, width: size.width, height: length))
-            cursor += length + OrbitMetrics.splitDividerThickness
-        }
-        return frames
+        guard let layout = group.layout else { return [] }
+        let geometry = SplitGeometry(layout, size: size, dividerThickness: OrbitMetrics.splitDividerThickness)
+        return group.tabIDs.map { geometry.frames[$0] ?? .zero }
     }
 
     private var layoutAnimation: Animation {
@@ -137,57 +131,37 @@ struct SplitViewContainer: View {
     }
 
     @ViewBuilder
-    private func paneItems(group: SplitGroup?, tabIDs: [TabID], total: CGFloat, orientation: SplitOrientation) -> some View {
-        let dividerCount = max(0, tabIDs.count - 1)
-        let available = max(0, total - CGFloat(dividerCount) * OrbitMetrics.splitDividerThickness)
-        let lastIndex = tabIDs.count - 1
-        let lengths = tabIDs.indices.map { i -> CGFloat in
-            available * CGFloat(group.map { $0.fractions.indices.contains(i) ? $0.fractions[i] : 1.0 / Double(tabIDs.count) } ?? 1.0)
-        }
+    private func paneItems(group: SplitGroup?, tabIDs: [TabID], geometry: SplitGeometry, size: CGSize) -> some View {
         let keys = slots.keys(for: tabIDs)
         let entries = tabIDs.enumerated().map { PaneEntry(index: $0.offset, tabID: $0.element, key: keys[$0.offset]) }
+        let arrival = env.splitMotion
+        let previous = arrival?.previousLayout.map {
+            SplitGeometry($0, size: size, dividerThickness: OrbitMetrics.splitDividerThickness)
+        }
+        let horizontal = arrival?.edge.orientation != .vertical
         ForEach(entries, id: \.key) { entry in
             let index = entry.index
             let tabID = entry.tabID
-            if let tab = env.tab(tabID) {
-                let fraction = group.map { $0.fractions.indices.contains(index) ? $0.fractions[index] : 1.0 / Double(tabIDs.count) } ?? 1.0
-                let length = available * CGFloat(fraction)
-                let motion = Self.paneMotion(motion: env.splitMotion, index: index, tabIDs: tabIDs, lengths: lengths, divider: OrbitMetrics.splitDividerThickness, reduceMotion: reduceMotion)
-                // Padding applied before .frame(width:), not after: SwiftUI's .padding() adds to a view's ideal size, so padding an already-fixed view would overflow the total width instead of shrinking the inner content.
-                let leadingGap = (orientation == .horizontal && index > 0) ? OrbitSplitPaneMetrics.paneGap : 0
-                let trailingGap = (orientation == .horizontal && index < lastIndex) ? OrbitSplitPaneMetrics.paneGap : 0
-                let topGap = (orientation == .vertical && index > 0) ? OrbitSplitPaneMetrics.paneGap : 0
-                let bottomGap = (orientation == .vertical && index < lastIndex) ? OrbitSplitPaneMetrics.paneGap : 0
+            if let tab = env.tab(tabID), let frame = geometry.frames[tabID] {
+                let motion = self.motion(for: entry, arrival: arrival, tabIDs: tabIDs, geometry: geometry, previous: previous)
+                let leadingGap = frame.minX > 0 ? OrbitSplitPaneMetrics.paneGap : 0
+                let trailingGap = frame.maxX < size.width - 0.001 ? OrbitSplitPaneMetrics.paneGap : 0
+                let topGap = frame.minY > 0 ? OrbitSplitPaneMetrics.paneGap : 0
+                let bottomGap = frame.maxY < size.height - 0.001 ? OrbitSplitPaneMetrics.paneGap : 0
                 SingleTabContentView(tab: tab, isFocusedPane: group == nil || env.focusedSplitPaneIndex == index)
                     .transformEnvironment(\.paneCardFlushEdges) { edges in
-                        let innerLeading = orientation == .horizontal && index > 0
-                        let innerTrailing = orientation == .horizontal && index < lastIndex
-                        let innerTop = orientation == .vertical && index > 0
-                        let innerBottom = orientation == .vertical && index < lastIndex
-                        if innerLeading { edges.remove(.leading) }
-                        if innerTrailing { edges.remove(.trailing) }
-                        if innerTop { edges.remove(.top) }
-                        if innerBottom { edges.remove(.bottom) }
+                        if frame.minX > 0 { edges.remove(.leading) }
+                        if frame.maxX < size.width - 0.001 { edges.remove(.trailing) }
+                        if frame.minY > 0 { edges.remove(.top) }
+                        if frame.maxY < size.height - 0.001 { edges.remove(.bottom) }
                     }
-                    // The page is given its own length plus the motion's extra, and the place it takes in the row stays `length` below: what overflows the place is drawn over the neighbour.
                     .frame(
-                        width: orientation == .horizontal ? max(0, length - leadingGap - trailingGap + motion.extraLength) : nil,
-                        height: orientation == .vertical ? max(0, length - topGap - bottomGap + motion.extraLength) : nil,
-                        alignment: orientation == .horizontal ? .leading : .top
+                        width: max(0, frame.width - leadingGap - trailingGap + (horizontal ? motion.extraLength : 0)),
+                        height: max(0, frame.height - topGap - bottomGap + (horizontal ? 0 : motion.extraLength)),
+                        alignment: .topLeading
                     )
-                    .padding(.leading, leadingGap)
-                    .padding(.trailing, trailingGap)
-                    .padding(.top, topGap)
-                    .padding(.bottom, bottomGap)
-                    .frame(
-                        width: orientation == .horizontal ? length : nil,
-                        height: orientation == .vertical ? length : nil,
-                        alignment: orientation == .horizontal ? .leading : .top
-                    )
-                    // The page already there takes its new size in one step; what moves is the arrival's motion, below, which only transforms what is drawn.
-                    .animation(nil, value: tabIDs.count)
-                    .offset(x: orientation == .horizontal ? motion.shift : 0, y: orientation == .vertical ? motion.shift : 0)
-                    .opacity(motion.opacity)
+                    .padding(EdgeInsets(top: topGap, leading: leadingGap, bottom: bottomGap, trailing: trailingGap))
+                    .frame(width: frame.width, height: frame.height, alignment: .topLeading)
                     // A plain .onTapGesture here would win the mouse-down/up pair before AppKit routes it to the embedded engine view, swallowing the first click on any page control. SplitPaneFocusObserver observes instead of claiming the click.
                     .background {
                         if mountsFocusObserver, group != nil {
@@ -202,12 +176,31 @@ struct SplitViewContainer: View {
                             )
                         }
                     }
+                    .position(x: frame.midX, y: frame.midY)
+                    .animation(nil, value: tabIDs.count)
+                    .offset(x: horizontal ? motion.shift : 0, y: horizontal ? 0 : motion.shift)
+                    .opacity(motion.opacity)
                     .transition(.identity)
             }
-            if index < lastIndex, let group {
-                SplitDividerView(group: group, dividerIndex: index, orientation: orientation, totalLength: available)
-            }
         }
+    }
+
+    private func motion(
+        for entry: PaneEntry, arrival: SplitMotion?, tabIDs: [TabID], geometry: SplitGeometry, previous: SplitGeometry?
+    ) -> PaneMotion {
+        guard let arrival, tabIDs.contains(arrival.arrivingTabID) else { return PaneMotion() }
+        let horizontal = arrival.edge.orientation == .horizontal
+        if let previous, let old = previous.frames[entry.tabID], let frame = geometry.frames[entry.tabID] {
+            guard !reduceMotion else { return PaneMotion() }
+            let shift = horizontal ? old.minX - frame.minX : old.minY - frame.minY
+            return PaneMotion(shift: shift * (1 - arrival.progress))
+        }
+        let lengths = tabIDs.map { id -> CGFloat in
+            guard let frame = geometry.frames[id] else { return 0 }
+            return horizontal ? frame.width : frame.height
+        }
+        return Self.paneMotion(motion: arrival, index: entry.index, tabIDs: tabIDs, lengths: lengths,
+                               divider: OrbitMetrics.splitDividerThickness, reduceMotion: reduceMotion)
     }
 }
 
@@ -247,43 +240,48 @@ final class SplitPaneSlots {
 struct SplitDividerView: View {
     @Environment(AppEnvironment.self) private var env
     var group: SplitGroup
-    var dividerIndex: Int
-    var orientation: SplitOrientation
-    var totalLength: CGFloat
+    var geometry: SplitGeometry
+    var divider: SplitGeometry.Divider
 
-    @State private var startFractions: [Double]?
+    private struct DragStart {
+        let group: SplitGroup
+        let dividers: [SplitGeometry.Divider]
+    }
+
+    @State private var start: DragStart?
     @State private var isHovering = false
 
     var body: some View {
         Rectangle()
             .fill(isHovering ? Color.white.opacity(0.16) : Color.clear)
-            .frame(
-                width: orientation == .horizontal ? OrbitMetrics.splitDividerThickness : nil,
-                height: orientation == .vertical ? OrbitMetrics.splitDividerThickness : nil
-            )
+            .frame(width: divider.frame.width, height: divider.frame.height)
             .contentShape(Rectangle())
             .onHover { hovering in
                 isHovering = hovering
                 if hovering {
-                    (orientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+                    (divider.axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
                 } else {
                     NSCursor.pop()
                 }
             }
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onTapGesture(count: 2) {
+                env.store.updateSplit(group.id) { $0.equalizeStack(at: divider.path) }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named(group.id))
                     .onChanged { value in
-                        if startFractions == nil { startFractions = group.fractions }
-                        guard let startFractions, totalLength > 0 else { return }
-                        let delta = orientation == .horizontal ? value.translation.width : value.translation.height
-                        let deltaFraction = Double(delta / totalLength)
-                        var fractions = startFractions
-                        guard fractions.indices.contains(dividerIndex + 1) else { return }
-                        fractions[dividerIndex] += deltaFraction
-                        fractions[dividerIndex + 1] -= deltaFraction
-                        env.resizeSplit(group.id, fractions: fractions)
+                        if start == nil {
+                            start = DragStart(group: group, dividers: geometry.meeting(divider, at: value.startLocation))
+                        }
+                        guard let start, start.group.tabIDs == group.tabIDs else { return }
+                        var resized = start.group
+                        for handle in start.dividers {
+                            let delta = handle.axis == .horizontal ? value.translation.width : value.translation.height
+                            resized.resize(handle, by: delta, minimum: OrbitMetrics.splitMinimumFraction)
+                        }
+                        env.store.updateSplit(group.id) { $0 = resized }
                     }
-                    .onEnded { _ in startFractions = nil }
+                    .onEnded { _ in start = nil }
             )
     }
 }
@@ -364,7 +362,6 @@ private struct SplitPaneFocusObserver: NSViewRepresentable {
 /// Command-drag on a pane of a split moves it. A Command press that never moves is an ordinary click and goes to the page unchanged.
 private struct PaneRearrangeObserver: NSViewRepresentable {
     var frames: [CGRect]
-    var axis: SplitOrientation
     /// The pane under the pointer (never the dragged one) and the side of it the drop would land on.
     var onTarget: (_ target: Int?, _ edge: SplitEdge?) -> Void
     var onDrop: (_ source: Int, _ target: Int, _ edge: SplitEdge) -> Void
@@ -374,7 +371,6 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
 
     func updateNSView(_ view: ObserverView, context: Context) {
         view.frames = frames
-        view.axis = axis
         view.onTarget = onTarget
         view.onDrop = onDrop
         view.onEnd = onEnd
@@ -382,7 +378,6 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var frames: [CGRect] = []
-        var axis: SplitOrientation = .horizontal
         var onTarget: ((Int?, SplitEdge?) -> Void)?
         var onDrop: ((Int, Int, SplitEdge) -> Void)?
         var onEnd: (() -> Void)?
@@ -496,8 +491,7 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
                 target = index
                 edge = SplitDropZoneGeometry.edge(
                     at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY),
-                    in: frame.size,
-                    allowedOrientation: axis
+                    in: frame.size
                 )
             }
             phase = .dragging(source: source, target: target, edge: edge)

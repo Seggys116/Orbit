@@ -233,9 +233,9 @@ final class OrbitServices {
         sync?.flushPendingCacheWrites()
     }
 
-    // every window keeps the page it shows; everything else drops its web view and reloads when shown again.
     func handleMemoryWarning() {
-        pages.discardAll(except: Set(liveWindows.compactMap { $0.activeTab?.id }))
+        TabSnapshots.shared.releaseMemory(keeping: Set(liveWindows.compactMap { $0.activeTab?.id }))
+        pages.handleMemoryWarning()
     }
 }
 

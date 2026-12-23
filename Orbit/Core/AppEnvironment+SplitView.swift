@@ -3,23 +3,9 @@ import SwiftUI
 
 typealias SplitOrientation = SplitGroup.Axis
 
-enum SplitEdge: Sendable {
-    case left, right, top, bottom
+typealias SplitEdge = SplitDirection
 
-    var orientation: SplitOrientation {
-        switch self {
-        case .left, .right: return .horizontal
-        case .top, .bottom: return .vertical
-        }
-    }
-
-    var insertsBefore: Bool {
-        switch self {
-        case .left, .top: return true
-        case .right, .bottom: return false
-        }
-    }
-
+extension SplitDirection {
     var label: String {
         switch self {
         case .left: "Left"
@@ -49,6 +35,7 @@ struct SplitMotion: Equatable {
     var arrivingTabID: TabID
     var edge: SplitEdge
     var progress: CGFloat
+    var previousLayout: SplitLayout?
 }
 
 enum SplitDropZoneGeometry {
@@ -64,19 +51,12 @@ enum SplitDropZoneGeometry {
         let top = location.y / size.height
         let bottom = 1 - top
 
-        switch allowedOrientation {
-        case .horizontal:
+        let nearestHorizontal = min(left, right)
+        let nearestVertical = min(top, bottom)
+        if nearestHorizontal < nearestVertical || (nearestHorizontal == nearestVertical && allowedOrientation != .vertical) {
             return left <= right ? .left : .right
-        case .vertical:
-            return top <= bottom ? .top : .bottom
-        case nil:
-            let nearestHorizontal = min(left, right)
-            let nearestVertical = min(top, bottom)
-            if nearestHorizontal <= nearestVertical {
-                return left <= right ? .left : .right
-            }
-            return top <= bottom ? .top : .bottom
         }
+        return top <= bottom ? .top : .bottom
     }
 }
 
@@ -223,8 +203,8 @@ extension AppEnvironment {
     }
 
     /// Starts a pane's arrival at progress 0 in the same turn as the layout change, so the first frame already shows it at its start, and eases progress to 1 on the next turn. The motion is cleared once it has landed, so a settled split carries no transform.
-    func beginSplitMotion(arriving tabID: TabID, edge: SplitEdge) {
-        let motion = SplitMotion(arrivingTabID: tabID, edge: edge, progress: 0)
+    func beginSplitMotion(arriving tabID: TabID, edge: SplitEdge, previousLayout: SplitLayout? = nil) {
+        let motion = SplitMotion(arrivingTabID: tabID, edge: edge, progress: 0, previousLayout: previousLayout)
         splitMotion = motion
         DispatchQueue.main.async { [weak self] in
             guard let self, self.splitMotion?.id == motion.id else { return }
@@ -236,25 +216,23 @@ extension AppEnvironment {
         }
     }
 
-    // Sets the group's axis to edge's own orientation — a pane added from a
-    // perpendicular edge without this would silently lay out along the
-    // group's existing axis instead of the one the drop highlight showed.
     @discardableResult
-    func addToSplit(tabID: TabID, groupID: UUID, edge: SplitEdge, beside anchorTabID: TabID? = nil) -> UUID? {
+    func addToSplit(tabID: TabID, groupID: UUID, edge requestedEdge: SplitEdge, beside anchorTabID: TabID? = nil) -> UUID? {
         guard let group = state.splitGroups[groupID] else { return nil }
-        beginSplitMotion(arriving: tabID, edge: edge)
-        // Dropped on a pane of the split, the new pane goes beside that pane, on the side that was shown; with no pane named (the layout menu, the keyboard) it goes at that end of the split.
-        let insertIndex: Int?
-        if let anchorTabID, let anchorIndex = group.tabIDs.firstIndex(of: anchorTabID) {
-            insertIndex = edge.insertsBefore ? anchorIndex : anchorIndex + 1
-        } else {
-            insertIndex = edge.insertsBefore ? 0 : nil
-        }
-        guard store.addToSplit(tabID, groupID: groupID, at: insertIndex) else {
+        let flat = group.layout?.isFlat == true
+        let focused = !flat && anchorTabID == nil && activeSplitGroup?.id == groupID ? activeTabID : nil
+        let target = anchorTabID ?? focused ?? (requestedEdge.insertsBefore ? group.tabIDs.first : group.tabIDs.last)
+        let edge = focused.flatMap { group.stackAxis(for: $0) }.map { axis -> SplitEdge in
+            if axis == .vertical { return requestedEdge.insertsBefore ? .top : .bottom }
+            return requestedEdge.insertsBefore ? .left : .right
+        } ?? requestedEdge
+        beginSplitMotion(arriving: tabID, edge: edge, previousLayout: group.layout)
+        let extendsFlatStack = anchorTabID == nil && flat && edge.orientation == group.axis
+        guard store.addToSplit(tabID, groupID: groupID, at: edge.insertsBefore ? 0 : nil,
+                               beside: extendsFlatStack ? nil : target, axis: edge.orientation, before: edge.insertsBefore) else {
             splitMotion = nil
-            return groupID
+            return nil
         }
-        store.setSplitAxis(edge.orientation, forGroup: groupID)
         materializeWebContents(for: tabID, url: store.tab(tabID)?.url ?? URL(string: "orbit://new-tab")!, isWake: true)
         // The pane that just arrived takes focus, as the active tab, when the split is the one on screen.
         if activeSplitGroup?.id == groupID, let index = state.splitGroups[groupID]?.tabIDs.firstIndex(of: tabID) {
@@ -279,11 +257,23 @@ extension AppEnvironment {
     /// Moves a pane to the side of another pane of the same split. The active tab does not change, so the focus follows the page.
     @discardableResult
     func rearrangePane(_ tabID: TabID, onto targetTabID: TabID, edge: SplitEdge) -> Bool {
-        guard tabID != targetTabID, let group = splitGroup(for: tabID), group.tabIDs.contains(targetTabID),
-              let source = group.tabIDs.firstIndex(of: tabID), let target = group.tabIDs.firstIndex(of: targetTabID) else { return false }
-        let destination = Self.rearrangedIndex(from: source, onto: target, edge: edge)
-        guard destination != source else { return false }
-        return movePane(tabID, by: destination - source)
+        guard let group = splitGroup(for: tabID) else { return false }
+        return store.updateSplit(group.id) {
+            $0.rearrange(tabID, beside: targetTabID, axis: edge.orientation, before: edge.insertsBefore)
+        }
+    }
+
+    @discardableResult
+    func movePane(_ tabID: TabID, toward edge: SplitEdge) -> Bool {
+        guard let group = splitGroup(for: tabID) else { return false }
+        return store.updateSplit(group.id) { $0.move(tabID, toward: edge) }
+    }
+
+    func focusSplitPane(toward edge: SplitEdge) {
+        guard let group = activeSplitGroup, let activeTabID,
+              let neighbor = group.layout?.neighbor(of: activeTabID, toward: edge),
+              let index = group.tabIDs.firstIndex(of: neighbor) else { return }
+        focusSplitPane(index: index)
     }
 
     /// Takes the pane out of its split and leaves its page open. The pane's close control is `closeSplitPaneTab`.
@@ -296,9 +286,9 @@ extension AppEnvironment {
     /// full size. Focus lands on the pane beside the closed one, not on whichever tab the Space last used.
     func closeSplitPaneTab(_ tabID: TabID) {
         let survivor = splitGroup(for: tabID).flatMap { group -> TabID? in
-            guard let index = group.tabIDs.firstIndex(of: tabID) else { return nil }
-            let neighbours = [index + 1, index - 1].filter { group.tabIDs.indices.contains($0) }
-            return neighbours.first.map { group.tabIDs[$0] }
+            let stacked = group.stackAxis(for: tabID) == .vertical
+            return group.layout?.neighbor(of: tabID, toward: stacked ? .bottom : .right)
+                ?? group.layout?.neighbor(of: tabID, toward: stacked ? .top : .left)
         }
         let wasActive = activeTabID == tabID
 

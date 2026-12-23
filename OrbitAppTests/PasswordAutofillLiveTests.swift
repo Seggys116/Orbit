@@ -346,6 +346,89 @@ final class PasswordAutofillLiveTests: XCTestCase {
         XCTAssertEqual(focused, [.username, .currentPassword])
     }
 
+    private enum ShadowSubmission: CaseIterable {
+        case click, enter, script
+    }
+
+    /// The form is attached long after load, inside a shadow root of a shadow root, so only the person's own click can lead to it.
+    private static let lateShadowLogin = """
+    <html><body style="margin:0;font:14px sans-serif"><div id="outer"></div>
+    <script>
+    window.addEventListener('load', function () {
+      setTimeout(function () {
+        var outer = document.getElementById('outer').attachShadow({ mode: 'open' });
+        outer.innerHTML = '<div id="inner"></div>';
+        var root = outer.getElementById('inner').attachShadow({ mode: 'open' });
+        root.innerHTML = '<form id="f" action="/session"><input id="u" type="email" name="email" autocomplete="username">'
+          + '<input id="p" type="password" name="password" autocomplete="current-password"><button id="go" type="submit">Sign in</button></form>';
+        window.__login = root;
+      }, 200);
+    });
+    </script></body></html>
+    """
+
+    func testALoginInAShadowRootAttachedAfterLoadIsFilledAndCapturedHoweverItIsSubmitted() throws {
+        for submission in ShadowSubmission.allCases {
+            try WebKitLiveEngineHost.runLive(timeout: 90) {
+                let server = try LiveHTTPTestServer(routes: [
+                    "/": LiveHTTPTestServer.Route(contentType: "text/html; charset=utf-8", body: Self.lateShadowLogin),
+                    "/session": LiveHTTPTestServer.Route(contentType: "text/html; charset=utf-8", body: "<html><body>Welcome back</body></html>"),
+                ])
+                defer { server.stop() }
+                let contents = try await WebKitLiveEngineHost.makeContents()
+                let recorder = Recorder()
+                let page = self.host(contents, recorder: recorder)
+                defer { page.close() }
+                contents.load(server.baseURL)
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+                try await Task.sleep(for: .milliseconds(800))
+
+                try await self.trustedClick(onElement: "window.__login.getElementById('p')", in: page)
+                try await self.waitFor("\(submission): the shadow root's field was never reported") {
+                    recorder.focuses.contains { $0.kind == .currentPassword }
+                }
+                guard let field = recorder.focuses.last else { return }
+
+                if submission == .script {
+                    // Values set by the page leave no typed input to fall back on, so only the submit event can report them.
+                    _ = try await contents.evaluateJavaScript("""
+                    window.__login.getElementById('u').value = 'erin@example.test';
+                    window.__login.getElementById('p').value = 'erin-pw';
+                    window.__login.getElementById('f').requestSubmit();
+                    true
+                    """)
+                } else {
+                    let outcome = await contents.fillPassword(
+                        into: field.token, credentials: self.credentials(server.baseURL.absoluteString, "erin@example.test", "erin-pw")
+                    )
+                    XCTAssertEqual(outcome, .filled(username: true, password: true), "\(submission)")
+                    if submission == .click {
+                        try await self.trustedClick(onElement: "window.__login.getElementById('go')", in: page)
+                    } else {
+                        try self.pressReturn(in: page)
+                    }
+                }
+
+                try await self.waitFor("\(submission): the sign-in was not captured", timeout: .seconds(15)) { !recorder.submissions.isEmpty }
+                XCTAssertEqual(recorder.submissions.first?.username, "erin@example.test", "\(submission)")
+                XCTAssertEqual(recorder.submissions.first?.password, "erin-pw", "\(submission)")
+            }
+        }
+    }
+
+    private func pressReturn(in page: Page) throws {
+        let webView = page.contents.webView
+        page.window.makeFirstResponder(webView)
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: page.window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                isARepeat: false, keyCode: 36
+            ))
+            if type == .keyDown { webView.keyDown(with: event) } else { webView.keyUp(with: event) }
+        }
+    }
+
     // MARK: - Focus reports
 
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN testFocusingAFieldReportsItsKindFrameOriginAndScreenRectAtAnyZoom

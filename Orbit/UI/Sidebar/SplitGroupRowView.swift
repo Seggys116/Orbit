@@ -78,19 +78,39 @@ func groupedSidebarRows(
 
 // MARK: - Joined row
 
-struct SplitGroupRowView: View {
+struct SplitRowSelection: Equatable {
+    var activeTabID: TabID?
+
+    init(among tabs: [Tab], in env: AppEnvironment) {
+        let active = env.activeTabID
+        activeTabID = tabs.contains { $0.id == active } ? active : nil
+    }
+}
+
+struct SplitGroupRowView: View, Equatable {
     @Environment(AppEnvironment.self) private var env
     var group: SplitGroup
     var tabs: [Tab]
     var depth: Int = 0
     var theme: SpaceTheme
+    /// From the list that owns the row; a row hosted on its own reads it itself.
+    var selection: SplitRowSelection?
 
     @State private var hoveredPaneID: TabID?
 
+    static func == (lhs: SplitGroupRowView, rhs: SplitGroupRowView) -> Bool {
+        lhs.group == rhs.group
+            && lhs.depth == rhs.depth
+            && lhs.theme == rhs.theme
+            && lhs.selection == rhs.selection
+            && lhs.tabs.elementsEqual(rhs.tabs, by: { TabRowPresentation.visibleTabMatches($0, $1) })
+    }
+
     var body: some View {
+        let activeTabID = (selection ?? SplitRowSelection(among: tabs, in: env)).activeTabID
         HStack(spacing: OrbitMetrics.sidebarSplitGroupInnerInset) {
             ForEach(tabs) { tab in
-                paneSegment(tab)
+                paneSegment(tab, isActive: tab.id == activeTabID)
             }
         }
         .padding(.horizontal, OrbitMetrics.sidebarSplitGroupInnerInset)
@@ -121,6 +141,13 @@ struct SplitGroupRowView: View {
             .divider(),
         ]
         for tab in tabs {
+            entries.append(.item(OrbitContextMenuItem(
+                title: tab.displayTitle, systemImage: "rectangle.split.2x1",
+                submenu: SplitLayoutOption.menuEntries(forPaneOf: tab, in: env)
+            )))
+        }
+        entries.append(.divider())
+        for tab in tabs {
             entries.append(.item(OrbitContextMenuItem(title: "Close \(tab.displayTitle)", systemImage: "xmark") {
                 env.closeTabPreservingBookmark(tab.id)
             }))
@@ -131,8 +158,7 @@ struct SplitGroupRowView: View {
         return entries
     }
 
-    private func paneSegment(_ tab: Tab) -> some View {
-        let isActive = tab.id == env.activeTabID
+    private func paneSegment(_ tab: Tab, isActive: Bool) -> some View {
         let isPaneHovered = hoveredPaneID == tab.id
         return HStack(spacing: OrbitMetrics.sidebarSplitGroupContentSpacing) {
             FaviconView(url: tab.faviconURL, host: tab.url.host() ?? tab.url.absoluteString)

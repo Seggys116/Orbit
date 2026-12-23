@@ -118,13 +118,11 @@ final class OrbitAnimationsModel: OrbitInspectModule {
 
         // Cap records at 500; prefer removing oldest gone entries first
         if records.count > 500 {
-            var removed = 0
+            var excess = records.count - 500
             records.removeAll { record in
-                if removed < records.count - 500, record.isGone {
-                    removed += 1
-                    return true
-                }
-                return false
+                guard excess > 0, record.isGone else { return false }
+                excess -= 1
+                return true
             }
             if records.count > 500 {
                 records.removeFirst(records.count - 500)

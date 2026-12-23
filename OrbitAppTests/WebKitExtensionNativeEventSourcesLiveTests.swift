@@ -137,4 +137,121 @@ final class WebKitExtensionNativeEventSourcesLiveTests: XCTestCase {
         XCTAssertEqual(seen.filter { $0.kind == "webNavigation.onCompleted" }.count, 1,
                        "onCompleted must fire once per load, never replayed: \(seen)")
     }
+
+    // MARK: - Pages pay only for what a loaded extension uses
+
+    private func writeExtension(permissions: [String] = [], webAccessible: Bool = false) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbitAppTests-PageCost-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        temporaryDirectories.append(directory)
+        let resources = webAccessible
+            ? #""web_accessible_resources": [{ "resources": ["shared.js"], "matches": ["<all_urls>"] }],"# : ""
+        try """
+        {
+          "manifest_version": 3,
+          "name": "Orbit Page Cost",
+          "version": "1.0",
+          "permissions": [\(permissions.map { "\"\($0)\"" }.joined(separator: ", "))],
+          "host_permissions": ["http://127.0.0.1/*"],
+          \(resources)
+          "background": { "service_worker": "background.js" }
+        }
+        """.write(to: directory.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "/* nothing to do */".write(to: directory.appendingPathComponent("background.js"), atomically: true, encoding: .utf8)
+        try "window.__orbitShared = 'shared-ran';".write(to: directory.appendingPathComponent("shared.js"), atomically: true, encoding: .utf8)
+        return directory
+    }
+
+    private static let nativeProbe = """
+    (function () {
+      function native(fn) { return /\\[native code\\]/.test(Function.prototype.toString.call(fn)); }
+      return [
+        native(Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set),
+        native(window.fetch),
+        native(Element.prototype.setAttribute)
+      ].join(',');
+    })()
+    """
+
+    func testCookieAndResourceWrappersAreOnThePageOnlyWhileAnExtensionNeedsThem() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            try await WebKitLiveEngineHost.withFreshEngine { engine in
+                let server = try LiveHTTPTestServer(routes: [
+                    "/page": LiveHTTPTestServer.Route(contentType: "text/html", body: "<html><body>orbit-page-cost</body></html>"),
+                ])
+                defer { server.stop() }
+                let page = server.baseURL.appendingPathComponent("page")
+                let contents = try await WebKitLiveEngineHost.makeContents(engine: engine)
+                defer { contents.close() }
+                func probe() async throws -> String? { try await contents.evaluateJavaScript(Self.nativeProbe) as? String }
+
+                contents.load(page)
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+                let bare = try await probe()
+                XCTAssertEqual(bare, "true,true,true", "a page with no extension loaded had its built-ins wrapped")
+
+                let plain = try await engine.loadExtension(at: try self.writeExtension(), session: engine.defaultSession)
+                let withPlain = try await probe()
+                XCTAssertEqual(withPlain, "true,true,true", "an extension that uses neither still cost the page the wrappers")
+
+                let cookies = try await engine.loadExtension(
+                    at: try self.writeExtension(permissions: ["cookies"]), session: engine.defaultSession
+                )
+                let withCookies = try await probe()
+                XCTAssertEqual(withCookies, "false,true,true", "a page already open must report its cookie writes")
+
+                let shared = try await engine.loadExtension(at: try self.writeExtension(webAccessible: true), session: engine.defaultSession)
+                contents.load(page)
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+                let withBoth = try await probe()
+                XCTAssertEqual(withBoth, "false,false,false")
+                _ = try await contents.evaluateJavaScript("""
+                var script = document.createElement('script');
+                script.setAttribute('src', 'chrome-extension://\(shared.id)/shared.js');
+                document.body.appendChild(script);
+                true
+                """)
+                try await Self.pollUntil("the page to run the extension's web-accessible script") {
+                    try await contents.evaluateJavaScript("window.__orbitShared") as? String == "shared-ran"
+                }
+
+                for id in [plain.id, cookies.id, shared.id] { engine.unloadExtension(id: id, session: engine.defaultSession) }
+                contents.load(page)
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+                let after = try await probe()
+                XCTAssertEqual(after, "true,true,true", "the wrappers outlived the extensions that needed them")
+            }
+        }
+    }
+
+    func testNoRequestRecordIsBuiltUntilAnExtensionCanReadIt() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            try await WebKitLiveEngineHost.withFreshEngine { engine in
+                let server = try LiveHTTPTestServer(
+                    routes: ["/page": LiveHTTPTestServer.Route(contentType: "text/html", body: "<html><body>orbit-page-cost</body></html>")],
+                    stallingRoutes: ["/slow-a", "/slow-b"]
+                )
+                defer { server.stop() }
+                let contents = try await WebKitLiveEngineHost.makeContents(engine: engine)
+                defer { contents.close() }
+                contents.load(server.baseURL.appendingPathComponent("page"))
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+
+                func request(_ path: String) async throws {
+                    _ = try await contents.evaluateJavaScript("fetch('\(path)').catch(function () {}); true")
+                    try await Self.pollUntil("\(path) to reach the server") { server.requestLog.first(path: path) != nil }
+                }
+                try await request("/slow-a")
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertTrue(contents.extras.httpWebRequests.isEmpty, "a record was built with nobody to read it")
+
+                _ = try await engine.loadExtension(at: try self.writeExtension(permissions: ["webRequest"]), session: engine.defaultSession)
+                try await request("/slow-b")
+                try await Self.pollUntil("a record for the extension to read") {
+                    contents.extras.httpWebRequests.values.contains { $0.url.path == "/slow-b" }
+                }
+            }
+        }
+    }
 }

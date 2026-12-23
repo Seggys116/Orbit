@@ -1,9 +1,9 @@
 import AppKit
-import CryptoKit
 import Foundation
 import OSLog
+import WebKit
 
-// keeps the engine's document-start scripts and every open page in step with SiteDarkModeStore.
+// keeps each page's document-start script and every open page in step with SiteDarkModeStore.
 @MainActor
 final class SiteDarkModeRuntime {
     static let shared = SiteDarkModeRuntime()
@@ -12,11 +12,12 @@ final class SiteDarkModeRuntime {
     static let worldName = "OrbitDarkMode"
 
     private let intelligence = SiteDarkModeIntelligence()
-    private var installedEngine: ObjectIdentifier?
-    private var installed: [UUID: UserScript] = [:]
+    private let installations = NSMapTable<WKUserContentController, Installation>.weakToStrongObjects()
+    private var compiled: [CompiledKey: CompiledScript] = [:]
     private var revision = 0
     private var syncedRevision: Int?
     private var knownEnabled: Set<String> = []
+    private var switchedOff: Set<String> = []
     private var observer: NSObjectProtocol?
 
     init() {}
@@ -99,66 +100,127 @@ final class SiteDarkModeRuntime {
         SiteDarkModeStore.endPrivateSession()
     }
 
-    // MARK: - engine scripts
+    // MARK: - page scripts
 
-    func prepareSession(_ session: any EngineSession, env: AppEnvironment) {
-        guard let engine = env.engine else { return }
-        syncScripts(engine: engine, session: session)
+    // one per content controller, which a popup shares with its opener
+    private final class Installation {
+        struct Page {
+            var mainHost: String?
+            var frameHosts: Set<String> = []
+        }
+
+        var pages: [UUID: Page] = [:]
+        var scripts: [String: WKUserScript] = [:]
     }
 
-    private func syncScripts(engine: any BrowserEngine, session: any EngineSession) {
-        let engineID = ObjectIdentifier(engine)
-        if installedEngine != engineID {
-            installedEngine = engineID
-            installed = [:]
-            syncedRevision = nil
+    private struct CompiledKey: Hashable {
+        var host: String
+        var allFrames: Bool
+    }
+
+    private struct CompiledScript {
+        var fixups: [SiteDarkModeFixup]
+        var script: WKUserScript
+    }
+
+    // called before a navigation commits and again for its final address, so the script is there at document start
+    func prepareNavigation(_ contents: WebKitWebContents, to url: URL, isMainFrame: Bool) {
+        let controller = contents.webView.configuration.userContentController
+        let host = SiteDarkModeStore.hostKey(for: url)
+        let privateSession = !contents.session.isPersistent
+        let installation: Installation
+        if let existing = installations.object(forKey: controller) {
+            installation = existing
+        } else {
+            installation = Installation()
+            installations.setObject(installation, forKey: controller)
         }
+        if isMainFrame {
+            installation.pages[contents.id] = Installation.Page(mainHost: host)
+        } else {
+            guard let host, SiteDarkModeStore.isEnabled(forHost: host, privateSession: privateSession) else { return }
+            installation.pages[contents.id, default: Installation.Page()].frameHosts.insert(host)
+        }
+        if installation.pages.count > 1 {
+            let live = Set(WebKitLiveContents.all.map(\.id))
+            installation.pages = installation.pages.filter { live.contains($0.key) }
+        }
+        apply(installation, to: controller, privateSession: privateSession)
+    }
+
+    // the engine has just dropped every script on the controller
+    func restoreScripts(on controller: WKUserContentController) {
+        guard let installation = installations.object(forKey: controller) else { return }
+        for script in installation.scripts.values { controller.addUserScript(script) }
+    }
+
+    // a page can open or commit while a change still waits for the old theme to be removed
+    func prepareSession(_ session: any EngineSession, env: AppEnvironment) {
+        syncScripts(WebKitLiveContents.all)
+    }
+
+    private func syncScripts(_ live: [WebKitWebContents]) {
         guard syncedRevision != revision else { return }
         syncedRevision = revision
+        for contents in live {
+            let controller = contents.webView.configuration.userContentController
+            guard let installation = installations.object(forKey: controller) else { continue }
+            apply(installation, to: controller, privateSession: !contents.session.isPersistent)
+        }
+    }
 
-        // each kind of session gets the scripts for the hosts that are dark in it
-        var desired: [UUID: UserScript] = [:]
-        for privateSession in [false, true] {
-            for host in SiteDarkModeStore.enabledHosts(privateSession: privateSession) {
-                let fixups = SiteDarkModeStore.fixups(forHost: host) ?? []
-                let script = UserScript(
-                    id: Self.scriptID(forHost: host, privateSession: privateSession),
-                    kind: .javaScript,
-                    source: SiteDarkModeScript.engineSource(fixups: fixups),
-                    injectionTime: .documentStart,
-                    matchPatterns: Self.matchPatterns(forHost: host),
-                    allFrames: true,
-                    contentWorld: Self.worldName,
-                    sessionScope: privateSession ? .nonPersistent : .persistent
-                )
-                desired[script.id] = script
-            }
+    // other frames get a script only once one of them goes to a dark host, so ad frames never carry it otherwise
+    private func apply(_ installation: Installation, to controller: WKUserContentController, privateSession: Bool) {
+        var wanted: [String: Bool] = [:]
+        for page in installation.pages.values {
+            for host in page.frameHosts { wanted[host] = true }
+            if let host = page.mainHost, wanted[host] == nil { wanted[host] = false }
         }
-        for id in Array(installed.keys) where desired[id] == nil {
-            engine.removeUserScript(id: id, session: session)
-            installed[id] = nil
+        var desired: [String: WKUserScript] = [:]
+        for (host, allFrames) in wanted where SiteDarkModeStore.isEnabled(forHost: host, privateSession: privateSession) {
+            desired[host] = compiledScript(forHost: host, allFrames: allFrames)
         }
-        for (id, script) in desired where installed[id] != script {
-            engine.addUserScript(script, session: session)
-            installed[id] = script
+        for (host, script) in installation.scripts where desired[host] !== script {
+            Self.remove(script, from: controller)
+            installation.scripts[host] = nil
         }
+        for (host, script) in desired where installation.scripts[host] == nil {
+            controller.addUserScript(script)
+            installation.scripts[host] = script
+        }
+    }
+
+    private func compiledScript(forHost host: String, allFrames: Bool) -> WKUserScript {
+        let key = CompiledKey(host: host, allFrames: allFrames)
+        let fixups = SiteDarkModeStore.fixups(forHost: host) ?? []
+        if let current = compiled[key], current.fixups == fixups { return current.script }
+        let script = WKUserScript(
+            source: UserScriptSource.scoped(
+                SiteDarkModeScript.engineSource(fixups: fixups), patterns: Self.matchPatterns(forHost: host)
+            ),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: !allFrames,
+            in: WKContentWorld.world(name: Self.worldName)
+        )
+        compiled[key] = CompiledScript(fixups: fixups, script: script)
+        return script
+    }
+
+    private static func remove(_ script: WKUserScript, from controller: WKUserContentController) {
+        let selector = NSSelectorFromString("_removeUserScript:")
+        if controller.responds(to: selector) {
+            _ = controller.perform(selector, with: script)
+            return
+        }
+        let others = controller.userScripts.filter { $0 !== script && $0.source != script.source }
+        controller.removeAllUserScripts()
+        for other in others { controller.addUserScript(other) }
     }
 
     static func matchPatterns(forHost host: String) -> [String] {
         var hosts = [host]
         if !host.hasPrefix("www.") { hosts.append("www.\(host)") }
         return hosts.flatMap { ["https://\($0)/*", "http://\($0)/*"] }
-    }
-
-    static func scriptID(forHost host: String, privateSession: Bool) -> UUID {
-        let digest = SHA256.hash(data: Data("orbit.sitedarkmode.\(privateSession ? "private" : "saved").\(host)".utf8))
-        var bytes = Array(digest.prefix(16))
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        return UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-        ))
     }
 
     // MARK: - live pages
@@ -179,10 +241,15 @@ final class SiteDarkModeRuntime {
             let key = Self.knownKey(host, privateSession: privateSession)
             if SiteDarkModeStore.isEnabled(forHost: host, privateSession: privateSession) {
                 becameEnabled[privateSession] = knownEnabled.insert(key).inserted
+                switchedOff.remove(key)
             } else {
-                knownEnabled.remove(key)
+                if knownEnabled.remove(key) != nil { switchedOff.insert(key) }
                 becameEnabled[privateSession] = false
             }
+        }
+        if !knownEnabled.contains(Self.knownKey(host, privateSession: false)),
+           !knownEnabled.contains(Self.knownKey(host, privateSession: true)) {
+            compiled = compiled.filter { $0.key.host != host }
         }
 
         let affected = live.filter {
@@ -241,11 +308,6 @@ final class SiteDarkModeRuntime {
         }
     }
 
-    private func syncScripts(_ live: [WebKitWebContents]) {
-        guard let first = live.first else { return }
-        syncScripts(engine: first.engine, session: first.session)
-    }
-
     private func evaluate(_ source: String, in contents: any WebContents) {
         Task { _ = try? await contents.evaluateJavaScript(source, inWorld: Self.worldName) }
     }
@@ -253,8 +315,15 @@ final class SiteDarkModeRuntime {
     // MARK: - refinement
 
     func pageDidFinishLoading(_ contents: any WebContents, url: URL) {
-        guard let host = SiteDarkModeStore.hostKey(for: url),
-              SiteDarkModeStore.isEnabled(forHost: host, privateSession: !contents.session.isPersistent) else { return }
+        guard let host = SiteDarkModeStore.hostKey(for: url) else { return }
+        let privateSession = !contents.session.isPersistent
+        guard SiteDarkModeStore.isEnabled(forHost: host, privateSession: privateSession) else {
+            // back and forward can bring a page back whole, still wearing a theme switched off since
+            if switchedOff.contains(Self.knownKey(host, privateSession: privateSession)) {
+                evaluate(SiteDarkModeScript.removalSource(), in: contents)
+            }
+            return
+        }
         refine(contents, host: host)
     }
 
