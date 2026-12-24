@@ -188,6 +188,7 @@ final class ProductCopyLeakGuardTests: XCTestCase {
         "upgrade-insecure-requests",
         // an interpolated variable name, not copy
         "plan.searchEngine",
+        "plan.rebuilt",
         // upgrading a vulnerable web library is a software update, not a feature tier
         "Upgrade each listed library",
         // macOS shows the pairing code only while the Mac itself is unlocked

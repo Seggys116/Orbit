@@ -61,6 +61,39 @@ final class WebKitJavaScriptAndUserScriptLiveTests: XCTestCase {
 
     // MARK: - Document-start user scripts + the postMessage channel
 
+    func testATrackAnnouncedLongAfterLoadingShowsOnceThePageIsUsed() throws {
+        let titles = try WebKitLiveEngineHost.runLive(timeout: 60) { () -> [String?] in
+            let engine = await WebKitLiveEngineHost.sharedEngine()
+            engine.addUserScript(MediaSessionObserverScript.userScript, session: engine.defaultSession)
+            let contents = try await WebKitLiveEngineHost.makeContents(engine: engine)
+            // a page in no window has its timers slowed
+            let window = LiveContextMenuGesture.host(contents)
+            defer {
+                window.orderOut(nil)
+                contents.close()
+            }
+            try await Task.sleep(for: .seconds(9))
+            _ = try await contents.evaluateJavaScript("""
+            navigator.mediaSession.metadata = new MediaMetadata({ title: 'First' });
+            navigator.mediaSession.playbackState = 'playing';
+            document.dispatchEvent(new PointerEvent('pointermove'));
+            true;
+            """)
+            var seen: [String?] = []
+            for title in ["First", "Second"] {
+                let deadline = ContinuousClock.now + .seconds(12)
+                while contents.mediaState.nowPlayingTitle != title, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                seen.append(contents.mediaState.nowPlayingTitle)
+                // nobody touches the page for the next track
+                _ = try await contents.evaluateJavaScript("navigator.mediaSession.metadata = new MediaMetadata({ title: 'Second' }); true;")
+            }
+            return seen
+        }
+        XCTAssertEqual(titles, ["First", "Second"])
+    }
+
     /// End-to-end: document-start injection -> real navigator.mediaSession ->
     /// setInterval poll -> window.__orbitPostMessage -> WebKitWebContents.mediaState. No step is mocked.
     func testMediaSessionUserScriptPostsMessageBackToMediaState() throws {

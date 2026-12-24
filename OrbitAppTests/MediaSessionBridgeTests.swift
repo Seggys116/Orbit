@@ -360,8 +360,8 @@ final class MediaSessionBridgeTests: XCTestCase {
             "enforceMute must be swept over every media element, not just the one that fired an event."
         )
         XCTAssertTrue(
-            source.contains("setInterval"),
-            "Without a poll, a lazily inserted <video> (an ad, a carousel) would never pick up Orbit's mute state."
+            source.contains("__orbitMuteWatch.observe(document, { childList: true, subtree: true })"),
+            "Unwatched, a lazily inserted <video> (an ad, a carousel) would never pick up Orbit's mute state."
         )
         XCTAssertTrue(
             source.contains("if (!anyLiveMedia()) { disarmPoll(); }"),

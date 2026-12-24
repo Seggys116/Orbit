@@ -55,6 +55,27 @@ public enum MediaSessionObserverScript {
             el.muted = window.__orbitDesiredMuted;
           }
 
+          // only a muted page is watched for media added later
+          var __orbitMuteWatch = null;
+          window.__orbitWatchMute = function() {
+            if (window.__orbitDesiredMuted !== true) {
+              if (__orbitMuteWatch) { __orbitMuteWatch.disconnect(); __orbitMuteWatch = null; }
+              return;
+            }
+            if (__orbitMuteWatch) { return; }
+            __orbitMuteWatch = new MutationObserver(function(records) {
+              records.forEach(function(record) {
+                record.addedNodes.forEach(function(node) {
+                  if (node.nodeType !== 1) { return; }
+                  if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') { enforceMute(node); }
+                  else if (node.firstElementChild) { node.querySelectorAll('video, audio').forEach(enforceMute); }
+                });
+              });
+            });
+            __orbitMuteWatch.observe(document, { childList: true, subtree: true });
+          };
+          window.__orbitWatchMute();
+
           function sessionPlaybackState() {
             try {
               if (!('mediaSession' in navigator)) { return 'none'; }
@@ -227,11 +248,23 @@ public enum MediaSessionObserverScript {
             checkMediaSession();
           }, true);
 
-          window.__orbitMediaWake = function() {
+          function look() {
             reportPlaybackState();
             checkMediaSession();
             if (anyLiveMedia()) { armPoll(); }
-          };
+          }
+          window.__orbitMediaWake = look;
+
+          // a page can announce a track with no media element and no event: look as it settles, then only while it is used
+          [1000, 3000, 8000].forEach(function(delay) { setTimeout(look, delay); });
+          var __orbitLookPending = false;
+          ['click', 'keydown', 'pointermove'].forEach(function(eventName) {
+            document.addEventListener(eventName, function() {
+              if (__orbitLookPending || __orbitPollTimer !== null) { return; }
+              __orbitLookPending = true;
+              setTimeout(function() { __orbitLookPending = false; look(); }, 2000);
+            }, { capture: true, passive: true });
+          });
         })();
         """
     }
@@ -260,6 +293,7 @@ public enum MediaSessionObserverScript {
         (function() {
           window.__orbitDesiredMuted = \(muted);
           document.querySelectorAll('video, audio').forEach(function(el) { el.muted = \(muted); });
+          if (window.__orbitWatchMute) { window.__orbitWatchMute(); }
           return true;
         })();
         """
