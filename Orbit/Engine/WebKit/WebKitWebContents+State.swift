@@ -42,7 +42,7 @@ final class WebKitContentsExtras {
     var reloadAfterRestore = false
 
     /// One answer per host for a main-frame navigation: WebKit repeats a failed trust challenge, and a refusal must not reopen the interstitial.
-    var trustDecisions: [String: Task<Bool, Never>] = [:]
+    var trustDecisions: [String: TrustDecision] = [:]
 
     /// A password prompt that is on screen, keyed by protection space. A second challenge for the same space waits for it instead of stacking another prompt.
     var credentialPrompts: [String: Task<HTTPCredentialResponse?, Never>] = [:]
