@@ -1500,7 +1500,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         if navigationAction.targetFrame?.isMainFrame ?? true {
             installCosmeticStyleSheet(for: url)
             engine.installWebStoreScriptsIfNeeded(for: url, on: webView.configuration.userContentController)
-            extras.trustDecisions.removeAll()
+            beginTrustDecisions(for: url)
         }
         // Cmd-click, middle-click and Shift-click arrive as a plain link navigation. Nothing is built yet, so the delegate opens the tab.
         if navigationAction.navigationType == .linkActivated, url.scheme?.lowercased() != "javascript",

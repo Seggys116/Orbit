@@ -3,6 +3,7 @@
 
 import AppKit
 import Foundation
+import WebKit
 import XCTest
 @testable import Orbit
 
@@ -199,6 +200,48 @@ final class CertificateInterstitialLiveTests: LiveEnvironmentTestCase {
         XCTAssertTrue(observed.listed, "the site controls had no exception to remove")
         XCTAssertFalse(observed.stillListed)
         XCTAssertEqual(observed.host, "127.0.0.1")
+    }
+
+    // WebKit can open a reload's connection before it announces the navigation.
+    func testARemovedExceptionIsNotRestoredByTheTabsEarlierAnswer() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (accepted: Bool, asked: Bool, restored: Bool) in
+            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+            defer { server.stop() }
+            let fixture = try await Fixture.make(loading: server.baseURL)
+            defer { fixture.tearDown() }
+            let early = try await Self.earlyChallenge(fixture, server: server)
+
+            let answer = Task { @MainActor in await early.accept() }
+            let asked = try await Self.waitForQuestion(fixture)
+            if asked { fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: false) }
+            return (await answer.value, asked, early.isApproved())
+        }
+
+        XCTAssertTrue(observed.asked, "the removed certificate was not asked about again")
+        XCTAssertFalse(observed.accepted, "the removed certificate was accepted")
+        XCTAssertFalse(observed.restored, "the removed exception was saved again")
+    }
+
+    func testANavigationStartingWhileItsQuestionIsShowingSharesTheAnswer() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (asked: Bool, first: Bool, second: Bool) in
+            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+            defer { server.stop() }
+            let fixture = try await Fixture.make(loading: server.baseURL)
+            defer { fixture.tearDown() }
+            let early = try await Self.earlyChallenge(fixture, server: server)
+
+            let first = Task { @MainActor in await early.accept() }
+            let asked = try await Self.waitForQuestion(fixture)
+            fixture.contents.beginTrustDecisions(for: server.baseURL)
+            let second = Task { @MainActor in await early.accept() }
+            try await Task.sleep(for: .milliseconds(100))
+            fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: true)
+            return (asked, await first.value, await second.value)
+        }
+
+        XCTAssertTrue(observed.asked)
+        XCTAssertTrue(observed.first)
+        XCTAssertTrue(observed.second, "the page's own load was refused while its question was showing")
     }
 
     func testAnApprovedHostAlsoServesSubresourcesToOtherPages() throws {
@@ -564,6 +607,37 @@ final class CertificateInterstitialLiveTests: LiveEnvironmentTestCase {
         fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: true)
         try await waitForTitle("Orbit Cert Secured Page", fixture)
         return problem
+    }
+
+    private struct EarlyChallenge {
+        var accept: @MainActor () async -> Bool
+        var isApproved: @MainActor () -> Bool
+    }
+
+    /// The approved page's certificate, with its exception just removed and no navigation started.
+    private static func earlyChallenge(_ fixture: Fixture, server: LiveHTTPSTestServer) async throws -> EarlyChallenge {
+        let problem = try await proceed(fixture)
+        let contents = fixture.contents
+        let profile = contents.webKitSession.identifier
+        let trust = try XCTUnwrap(contents.webView.serverTrust)
+        let port = try XCTUnwrap(server.baseURL.port)
+        let space = URLProtectionSpace(
+            host: "127.0.0.1", port: port, protocol: "https", realm: nil,
+            authenticationMethod: NSURLAuthenticationMethodServerTrust
+        )
+        contents.certificateExceptions.remove(host: "127.0.0.1", port: port, profile: profile)
+        return EarlyChallenge(
+            accept: { await contents.acceptsCertificate(trust, space: space, problem: problem) },
+            isApproved: { contents.certificateExceptions.isApproved(trust: trust, host: "127.0.0.1", port: port, profile: profile) }
+        )
+    }
+
+    private static func waitForQuestion(_ fixture: Fixture) async throws -> Bool {
+        for _ in 0..<80 {
+            if fixture.env.pendingCertificateDecisions[fixture.tabID] != nil { return true }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return false
     }
 
     private static func waitForNewDocument(_ fixture: Fixture, after navigate: () -> Void) async throws {

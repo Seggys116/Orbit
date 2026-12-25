@@ -123,26 +123,38 @@ extension WebKitWebContents {
         [navigationState.url, inFlightURL(), privateWebViewURL("_provisionalURL"), extras.redirectedLoadURL]
     }
 
+    /// A question still on screen for the same address carries over: WebKit can raise it before it announces the navigation.
+    func beginTrustDecisions(for url: URL) {
+        let site = Self.trustDecisionKey(host: url.host ?? "", port: url.port ?? 443)
+        extras.trustDecisions = extras.trustDecisions.filter { !$0.value.isAnswered && $0.value.site == site }
+    }
+
     /// One answer per host question until the next main-frame navigation, refusals included so a repeat does not re-prompt.
+    /// An acceptance lives only in the exception store, so removing the exception there is enough to be asked again.
     func trustDecision(for space: URLProtectionSpace, question: String, problem: CertificateProblem) async -> Bool {
-        let key = "\(Self.trustDecisionKey(for: space)) \(question)"
-        if let decided = extras.trustDecisions[key] { return await decided.value }
+        let site = Self.trustDecisionKey(host: space.host, port: space.port)
+        let key = "\(site) \(question)"
+        if let decided = extras.trustDecisions[key] { return await decided.task.value }
         let task = Task { @MainActor [weak self] () -> Bool in
             guard let self else { return false }
             return await self.delegate?.webContents(self, allowCertificateProblem: problem) ?? false
         }
         // Stored before the wait, so a repeat that arrives while the interstitial is up shares this answer.
-        extras.trustDecisions[key] = task
-        return await task.value
+        extras.trustDecisions[key] = TrustDecision(site: site, task: task)
+        let isAllowed = await task.value
+        if extras.trustDecisions[key]?.task == task {
+            extras.trustDecisions[key] = isAllowed ? nil : TrustDecision(site: site, task: task, isAnswered: true)
+        }
+        return isAllowed
     }
 
     /// Case and a trailing DNS dot are the same host. The port stays in the key so two ports do not share an answer.
-    private static func trustDecisionKey(for space: URLProtectionSpace) -> String {
-        var host = space.host.lowercased()
+    private static func trustDecisionKey(host: String, port: Int) -> String {
+        var host = host.lowercased()
         while host.last == "." {
             host.removeLast()
         }
-        return "\(host):\(space.port)"
+        return "\(host):\(port)"
     }
 
     /// `mixedContent` is nil until the document commits: before that `serverTrust` still belongs to the previous page.
@@ -162,6 +174,12 @@ extension WebKitWebContents {
         navigationState.security = level
         delegate?.webContentsDidChangeNavigationState(self)
     }
+}
+
+struct TrustDecision {
+    var site: String
+    var task: Task<Bool, Never>
+    var isAnswered = false
 }
 
 extension CertificateProblem {
