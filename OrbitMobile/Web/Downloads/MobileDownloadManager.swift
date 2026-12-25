@@ -217,8 +217,7 @@ final class MobileDownloadManager: NSObject {
         let webView = retryWebView(for: record)
         if record.hasResumeData, let data = try? Data(contentsOf: Self.resumeFile(for: id, in: resumeDirectory)) {
             resumedFromData.insert(id)
-            Task {
-                let download = await webView.resumeDownload(fromResumeData: data)
+            webView.resumeDownload(fromResumeData: data) { download in
                 self.attach(download, as: id, webView: webView)
                 self.beginTransfer(id)
             }
@@ -232,8 +231,8 @@ final class MobileDownloadManager: NSObject {
             removeFile(at: records[index].item.destinationURL)
             discardResumeData(for: id)
         }
-        Task {
-            let download = await webView.startDownload(using: URLRequest(url: url))
+        // attached inside the callback: webkit cancels a download that has no delegate when the response arrives
+        webView.startDownload(using: URLRequest(url: url)) { download in
             self.attach(download, as: id, webView: webView)
         }
     }

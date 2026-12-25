@@ -10,6 +10,7 @@
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_pauseAndResumeRefuseARecordTheEngineNoLongerTracks
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_downloadStartsARealTransferAndReturnsItsRecordID
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_downloadHonoursFilenameAndConflictAction
+//  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_downloadsStartWhileTheMainThreadIsBusy
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_downloadRejectsBadInput
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_pauseResumeAndCancelDriveALiveDownload
 //  ORBIT-HOSTED-RUNNER: CANNOT-RUN test_openRequiresItsOwnPermission
@@ -640,6 +641,36 @@ final class WebKitExtensionDownloadsLiveTests: LiveEnvironmentTestCase {
             let nestedURL = harness.downloadsDirectory.appendingPathComponent("sub/dir/nested.txt")
             XCTAssertEqual(self.record(nested)?.destinationURL.standardizedFileURL, nestedURL.standardizedFileURL)
             XCTAssertTrue(FileManager.default.fileExists(atPath: nestedURL.path))
+        }
+    }
+
+    // the server can answer before a busy main thread gets back to the download that was just started
+    func test_downloadsStartWhileTheMainThreadIsBusy() async throws {
+        let server = try LiveHTTPTestServer(routes: [
+            "/quick.txt": .init(contentType: "application/octet-stream", body: "quick"),
+        ])
+        defer { server.stop() }
+        try await withLoadedFixture { harness in
+            let session = try XCTUnwrap(harness.engine.defaultSession as? WebKitSession)
+            let request = URLRequest(url: server.baseURL.appendingPathComponent("quick.txt"))
+            var failures: [String] = []
+            for index in 0..<8 {
+                for _ in 0..<4 {
+                    Task { @MainActor in
+                        for _ in 0..<25 {
+                            Thread.sleep(forTimeInterval: 0.003)
+                            await Task.yield()
+                        }
+                    }
+                }
+                do {
+                    let id = try await WebKitDownloads.shared.startExtensionDownload(request, session: session, options: .init(filename: "quick-\(index).txt"))
+                    try await Self.pollUntil("the file") { self.env.downloadStore.downloads.first { $0.id == id }?.state == .completed }
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
+            }
+            XCTAssertEqual(failures, [])
         }
     }
 
