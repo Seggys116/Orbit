@@ -56,6 +56,26 @@ jobs:
           path: DerivedData/SourcePackages
           key: swiftpm-${{ runner.os }}-${{ hashFiles('Orbit.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
+      # The store serves only each extension's newest build, so the pinned packages are kept between runs and downloaded
+      # only when a pin changes.
+      - name: Restore the pinned extension packages
+        id: corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ThirdParty/extension-corpus/.crx
+          key: extension-corpus-${{ hashFiles('ExtensionCorpus/extension-corpus.json') }}
+
+      - name: Fetch the pinned extension corpus
+        run: Scripts/extension-corpus fetch
+
+      # Saved at once, not at the end: a failing test must not cost the next run its packages.
+      - name: Save the pinned extension packages
+        if: steps.corpus.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ThirdParty/extension-corpus/.crx
+          key: ${{ steps.corpus.outputs.cache-primary-key }}
+
       # One build, then one test process for every live suite. The step fails on any test failure, any skip, or an
       # executed count that differs from the count declared in the sources. Do not add a --suite filter: it would drop coverage silently.
       - name: Run the live WebKit suites

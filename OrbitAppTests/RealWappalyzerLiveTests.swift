@@ -1,5 +1,5 @@
 //  corpus: gppongmhjkpfnbhagpmjfkannfbllamg
-//  Drives the REAL shipped Wappalyzer 6.12.5, pinned by SHA-256 in ExtensionCorpus/extension-corpus.json,
+//  Drives the REAL shipped Wappalyzer, pinned by SHA-256 in ExtensionCorpus/extension-corpus.json,
 //  not a fixture -- other suites build their own worker and pass while the real extension reports nothing.
 
 import Foundation
@@ -264,6 +264,13 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
         return answer
     }
 
+    private func waitForScan(_ popup: WebKitWebContents) async throws {
+        try await Self.pollUntil("Wappalyzer to finish its first scan") {
+            try await self.callDriver(popup, key: "__orbitScan", method: "getDetections", args: "[true]")
+                .contains("\"scanComplete\":true")
+        }
+    }
+
     private func dumpState(_ popup: WebKitWebContents, _ label: String) async {
         let all = (try? await queryTabs(popup, queryInfo: "{}")) ?? []
         let active = (try? await queryTabs(popup, queryInfo: "{active: true, currentWindow: true}")) ?? []
@@ -305,21 +312,28 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
             defer { harness.server.stop() }
             defer { harness.engine.unloadExtension(id: harness.loaded.id, session: harness.engine.defaultSession) }
 
+            let (model, popup) = try await self.openPopup(for: harness)
+            defer { model.teardown() }
+
+            try await self.waitForScan(popup)
+            var dom = try await self.assertPopupListsTechnologies(popup, "happy path")
+            try await Self.pollUntil("the popup to list Bootstrap") {
+                guard let latest = try await self.readPopupDOM(popup) else { return false }
+                dom = latest
+                return dom.technologies.contains("Bootstrap")
+            }
+            print("ORBIT-WAPP popup technologies = \(dom.technologies)")
+
             let badge = self.badgeText(
                 engine: harness.engine, extensionID: harness.loaded.id, tabID: harness.subjectRegistryID
             )
             let badgeCount = Int(badge) ?? 0
             print("ORBIT-WAPP badge = \(badge)")
 
-            let (model, popup) = try await self.openPopup(for: harness)
-            defer { model.teardown() }
-
-            let dom = try await self.assertPopupListsTechnologies(popup, "happy path")
-            print("ORBIT-WAPP popup technologies = \(dom.technologies)")
-
             XCTAssertGreaterThanOrEqual(badgeCount, 1, "badge should count Wappalyzer's own detections")
+            // The popup repeats a technology under each of its categories.
             XCTAssertLessThanOrEqual(
-                dom.technologies.count, badgeCount,
+                Set(dom.technologies).count, badgeCount,
                 "the popup lists a confidence-filtered subset of what the badge counts, never more"
             )
             // WordPress's meta.generator match needs the content script's html analysis, which this
@@ -578,6 +592,12 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
 
             // getDetections reaches Driver.setIcon only if its own chrome.tabs.query resolved, so
             // clearing the badge first separates "the worker's query failed" from "something after it did".
+            // A scan in progress or the popup's own one-second refresh would restore the badge first.
+            try await self.waitForScan(popup)
+            _ = try await popup.evaluateJavaScript("Popup.detectionsStopped = true; clearTimeout(Popup.detectionsTimer)")
+            try await Self.pollUntil("the popup to stop refreshing") {
+                try await popup.evaluateJavaScript("!Popup.detectionsBusy") as? Bool == true
+            }
             let subjectURL = harness.server.baseURL.absoluteString
             let cleared = try await self.callDriver(
                 popup, key: "__orbitClear", method: "setIcon",
@@ -727,7 +747,7 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
 
     // MARK: - The user's own site, over the real network
 
-    // Wappalyzer has three channels: js/js.js's main-world postMessage (React, Next.js, Framer
+    // Wappalyzer has three channels: js/js.js in the main world (React, Next.js, Framer
     // Motion, Lucide), webRequest (Cloudflare, HTTP/3), and the content script's own DOM analysis.
     private static func mainWorldInjectionProbe(extensionID: String) -> String {
         """
@@ -747,21 +767,18 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
           var s = document.createElement('script');
           s.onload = function () {
             result.scriptLoaded = true;
-            var onMessage = function (e) {
-              if (!e.data || !e.data.wappalyzer || !e.data.wappalyzer.js) { return; }
-              window.removeEventListener('message', onMessage);
-              result.replied = e.data.wappalyzer.js;
-              finish();
-            };
-            window.addEventListener('message', onMessage);
-            // Exactly the handshake content.js's getJs() performs.
-            window.postMessage({ wappalyzer: { technologies: [
-              { name: 'React', chains: ['React.version'] },
-              { name: 'Next.js', chains: ['next.version', '__NEXT_DATA__'] },
-              { name: 'Framer Motion', chains: ['Motion'] }
-            ] } });
-            setTimeout(function () { result.replied = result.replied || 'no-reply'; finish(); }, 4000);
+            result.replied = result.replied || 'no-reply';
+            finish();
           };
+          // Exactly the handshake content.js's inject() performs.
+          s.addEventListener('wappalyzer:response', function () {
+            result.replied = JSON.parse(s.dataset.wappalyzerResult || '{}').js || 'no-reply';
+          });
+          s.dataset.wappalyzer = JSON.stringify({ technologies: [
+            { name: 'React', chains: ['React.version'] },
+            { name: 'Next.js', chains: ['next.version', '__NEXT_DATA__'] },
+            { name: 'Framer Motion', chains: ['Motion'] }
+          ] });
           s.onerror = function () {
             result.scriptLoaded = false;
             result.error = 'script onerror: the resource never executed in the main world';
@@ -933,7 +950,7 @@ final class RealWappalyzerLiveTests: CorpusLiveTestCase {
             )
             XCTAssertFalse(
                 injection.contains("\"replied\":\"no-reply\""),
-                "js/js.js loaded but never answered the postMessage handshake: \(injection)"
+                "js/js.js loaded but never answered the handshake: \(injection)"
             )
             XCTAssertFalse(
                 tabRequest.contains("\"value\":\"null\"") || tabRequest.contains("\"value\":null"),
