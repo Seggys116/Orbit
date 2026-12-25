@@ -113,7 +113,7 @@ for configuration in ${CONFIGURATIONS}; do
   esac
 done
 
-# A live suite is a file with a non-comment reference to WebKitLiveEngineHost.
+# A live suite is a class in a file with a non-comment reference to WebKitLiveEngineHost; every class in such a file runs.
 # Discovery matches any `...TestCase` superclass (the corpus suites subclass CorpusLiveTestCase): a suite that dropped out would leave the run green over tests it never ran.
 
 SUITES=()
@@ -125,32 +125,31 @@ for file in OrbitAppTests/*.swift; do
     /^[[:space:]]*\/\// { next }
     /WebKitLiveEngineHost\./ { guarded = 1 }
     /^(final )?class [A-Za-z0-9_]+[[:space:]]*:[[:space:]]*[A-Za-z0-9_]*TestCase/ {
-      if (name == "") {
-        name = $0
-        sub(/^(final )?class[[:space:]]+/, "", name)
-        sub(/[[:space:]]*:.*$/, "", name)
-      }
+      name = $0
+      sub(/^(final )?class[[:space:]]+/, "", name)
+      sub(/[[:space:]]*:.*$/, "", name)
+      names[++classes] = name
     }
-    /^[[:space:]]*func test/ { tests++ }
-    END { if (guarded && name != "") printf "%s %d\n", name, tests + 0 }
+    /^[[:space:]]*func test/ { if (classes) tests[classes]++ }
+    END { if (guarded) for (i = 1; i <= classes; i++) if (tests[i]) printf "%s %d\n", names[i], tests[i] }
   ' "${file}")"
   [ -n "${found}" ] || continue
-  read -r name count <<< "${found}"
+  while read -r name count; do
+    # `--suite` must narrow the run and the expected count together.
+    if [ ${#REQUESTED_SUITES[@]} -gt 0 ]; then
+      wanted=0
+      for requested in "${REQUESTED_SUITES[@]}"; do
+        if [ "${requested}" = "${name}" ]; then
+          wanted=1
+        fi
+      done
+      [ "${wanted}" -eq 1 ] || continue
+    fi
 
-  # `--suite` must narrow the run and the expected count together.
-  if [ ${#REQUESTED_SUITES[@]} -gt 0 ]; then
-    wanted=0
-    for requested in "${REQUESTED_SUITES[@]}"; do
-      if [ "${requested}" = "${name}" ]; then
-        wanted=1
-      fi
-    done
-    [ "${wanted}" -eq 1 ] || continue
-  fi
-
-  SUITES[${#SUITES[@]}]="${name}"
-  SUITE_TESTS[${#SUITE_TESTS[@]}]="${count}"
-  EXPECTED_TESTS=$((EXPECTED_TESTS + count))
+    SUITES[${#SUITES[@]}]="${name}"
+    SUITE_TESTS[${#SUITE_TESTS[@]}]="${count}"
+    EXPECTED_TESTS=$((EXPECTED_TESTS + count))
+  done <<< "${found}"
 done
 
 if [ ${#SUITES[@]} -eq 0 ]; then

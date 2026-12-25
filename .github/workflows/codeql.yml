@@ -51,14 +51,15 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
 
-      # Caching and the integrated driver are off because CodeQL only sees compilers it can watch being started.
+      # Caching and the integrated driver are off because CodeQL only sees compilers it can watch being started. Release
+      # compiles each module once; Debug starts enough watched compilers to exhaust the runner.
       - name: Build Orbit
         if: matrix.language == 'swift'
         run: |
           xcodebuild build \
             -project Orbit.xcodeproj \
             -scheme Orbit \
-            -configuration Debug \
+            -configuration Release \
             -destination 'generic/platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             ARCHS=arm64 \
