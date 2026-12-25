@@ -130,6 +130,17 @@ final class OrbitWebView: WKWebView {
         super.viewDidMoveToWindow()
     }
 
+    // webkit lays live text over the page when a floating video pauses and leaves it there, taking every click
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        guard NSStringFromClass(type(of: subview)).hasSuffix("ImageAnalysisOverlayView") else { return }
+        // webkit is still setting the view up in this turn
+        DispatchQueue.main.async { [weak self, weak subview] in
+            guard let self, let subview, subview.superview === self, self.fullscreenState == .notInFullscreen else { return }
+            subview.removeFromSuperview()
+        }
+    }
+
     /// Called as the page enters or leaves picture-in-picture. A page with no pane of its own is parked in a
     /// near-invisible window for as long as it floats, so the floating window's Restore button keeps working.
     func setFloatingInPictureInPicture(_ floating: Bool) {
