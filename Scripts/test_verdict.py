@@ -46,6 +46,9 @@ LOG_CASE = re.compile(r"Test Case '-\[([A-Za-z0-9_.]+)\.([A-Za-z0-9_]+)\s+([A-Za
 # blank would risk colliding with a same-named class+method that a *different* target also runs.
 LOG_CASE_PARALLEL = re.compile(r"Test case '([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\(\)' (passed|failed|skipped)\b")
 LOG_CASE_PARALLEL_MODULE = "OrbitTests"
+# a webkit os_log line can also land inside a result and push the rest of it to a later line.
+LOG_SPLIT_CASE = re.compile(r"^(.*Test [Cc]ase '.*?)\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4} ")
+LOG_SPLIT_REACH = 200
 
 
 class VerdictError(Exception):
@@ -225,6 +228,26 @@ def bundle_tests(path: str) -> dict[str, list[dict[str, str]]]:
     return grouped
 
 
+def _is_result(line: str) -> bool:
+    return bool(LOG_CASE.search(line) or LOG_CASE_PARALLEL.search(line))
+
+
+def _whole_results(lines):
+    """The log's lines, with a result that another line was printed into put back together."""
+    head, age = None, 0
+    for line in lines:
+        if head is not None:
+            age += 1
+            if not _is_result(line) and _is_result(head + line):
+                line, head = head + line, None
+            elif age > LOG_SPLIT_REACH:
+                head = None
+        split = LOG_SPLIT_CASE.match(line)
+        if split and not _is_result(line):
+            head, age = split.group(1), 0
+        yield line
+
+
 def log_events(
     path: str,
 ) -> tuple[dict[tuple[str, str, str], str], dict[str, int], dict[tuple[str, str, str], tuple[int, str]]]:
@@ -238,7 +261,7 @@ def log_events(
     """
     reasons: dict[tuple[str, str, str], str] = {}
     attempts: dict[tuple[str, str, str], tuple[int, str]] = {}
-    for line in _lines(path):
+    for line in _whole_results(_lines(path)):
         match = LOG_SKIP.match(line)
         if match:
             module, suite, method, reason = match.groups()
