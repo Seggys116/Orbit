@@ -85,6 +85,10 @@ final class LittleOrbitWindowController: NSWindowController, NSWindowDelegate {
         openWindows.values.first { $0.window === window }?.tabID
     }
 
+    static func controller(forTab id: TabID) -> LittleOrbitWindowController? {
+        openWindows[id]
+    }
+
     static var frontmostController: LittleOrbitWindowController? {
         guard let keyWindow = NSApp.keyWindow else { return nil }
         return openWindows.values.first { $0.window === keyWindow }
@@ -147,6 +151,7 @@ final class LittleOrbitWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         autoCloseTimer?.invalidate()
+        (notification.object as? NSWindow)?.contentView = nil
         LittleOrbitWindowController.openWindows.removeValue(forKey: tabID)
         guard !hasRelinquishedTab else { return }
         AppEnvironment.processRoot.closeDetachedTab(tabID)
@@ -176,6 +181,9 @@ private struct LittleOrbitView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .orbitAnimation(OrbitMotion.standard, value: addressBarModel.isPresented)
+        .onChange(of: addressBarModel.isPresented) { _, presented in
+            if !presented { env.resumePendingDownloadDiscards() }
+        }
         .frame(minWidth: LittleOrbitWindowController.minimumSize.width, minHeight: LittleOrbitWindowController.minimumSize.height)
     }
 

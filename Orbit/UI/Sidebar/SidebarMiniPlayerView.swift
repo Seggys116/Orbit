@@ -110,7 +110,8 @@ struct SidebarMiniPlayerView: View {
         HStack(spacing: 0) {
             if isExpanded {
                 if env.canDrivePictureInPicture(for: tab.id) {
-                    control(
+                    SidebarMediaTransportControls.control(
+                        theme: theme,
                         systemName: mediaState.isPictureInPictureActive ? "pip.exit" : "pip.enter",
                         help: mediaState.isPictureInPictureActive
                             ? "Exit Picture in Picture"
@@ -126,13 +127,27 @@ struct SidebarMiniPlayerView: View {
 
             Spacer(minLength: 0)
 
-            control(systemName: "backward.fill", help: "Previous Track") {
+            SidebarMediaTransportControls(tab: tab, theme: theme)
+        }
+    }
+}
+
+struct SidebarMediaTransportControls: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var theme: SpaceTheme
+
+    var body: some View {
+        let mediaState = env.mediaStates[tab.id] ?? .idle
+        Group {
+            Self.control(theme: theme,systemName: "backward.fill", help: "Previous Track") {
                 Task { await env.mediaTransport(.previousTrack, for: tab.id) }
             }
 
             Spacer(minLength: 0)
 
-            control(
+            Self.control(
+                theme: theme,
                 systemName: mediaState.isPlaying ? "pause.fill" : "play.fill",
                 help: mediaState.isPlaying ? "Pause" : "Play"
             ) {
@@ -141,13 +156,14 @@ struct SidebarMiniPlayerView: View {
 
             Spacer(minLength: 0)
 
-            control(systemName: "forward.fill", help: "Next Track") {
+            Self.control(theme: theme,systemName: "forward.fill", help: "Next Track") {
                 Task { await env.mediaTransport(.nextTrack, for: tab.id) }
             }
 
             Spacer(minLength: 0)
 
-            control(
+            Self.control(
+                theme: theme,
                 systemName: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                 help: tab.isMuted ? "Unmute" : "Mute"
             ) {
@@ -156,7 +172,7 @@ struct SidebarMiniPlayerView: View {
         }
     }
 
-    private func control(systemName: String, help: String, action: @escaping () -> Void) -> some View {
+    static func control(theme: SpaceTheme, systemName: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: OrbitMetrics.miniPlayerControlGlyphSize, weight: .medium))

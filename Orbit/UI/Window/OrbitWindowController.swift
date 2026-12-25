@@ -226,6 +226,7 @@ final class OrbitWindowController: NSWindowController, NSWindowDelegate {
 
         let contentSize = window.contentRect(forFrameRect: window.frame).size
         let container = OrbitWindowContentView(frame: NSRect(origin: .zero, size: contentSize))
+        container.isOverDraggableItem = { [weak environment = session.environment] in environment?.topTabs.hasItem(at: $0) ?? false }
 
         // Installed here in AppKit, not as a SwiftUI NSViewRepresentable: ImageRenderer can't
         // flatten one off-screen and paints an opaque fallback over every render-suite screenshot.
@@ -309,6 +310,31 @@ final class OrbitAcrylicBackdropView: NSVisualEffectView {
 class OrbitPageWindow: NSWindow {
     private(set) var silencedPageKeys = 0
 
+    // in a window that is not key, appkit calls this for a press in the title bar band on a view that refuses first clicks, and no mouseDown is ever sent
+    override func performDrag(with event: NSEvent) {
+        if (contentView as? OrbitWindowContentView)?.isPressOnItem(event) == true { return }
+        beginDrag(with: event)
+    }
+
+    func beginDrag(with event: NSEvent) { super.performDrag(with: event) }
+
+    var afterChromeEditing: (() -> Void)?
+
+    var isEditingChrome: Bool {
+        guard !Self.isPage(firstResponder) else { return false }
+        return firstResponder is NSText || firstResponder is NSTextField
+            || (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    }
+
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let changed = super.makeFirstResponder(responder)
+        if changed, let resume = afterChromeEditing, !isEditingChrome {
+            afterChromeEditing = nil
+            Task { @MainActor in resume() }
+        }
+        return changed
+    }
+
     override func noResponder(for eventSelector: Selector) {
         if eventSelector == #selector(NSResponder.keyDown(with:)), Self.isPage(firstResponder) {
             silencedPageKeys += 1
@@ -336,6 +362,24 @@ final class OrbitBorderlessWindow: OrbitPageWindow {
 // growth loop that returns the moment NSHostingView becomes the contentView itself.
 final class OrbitWindowContentView: NSView {
 
+    // MARK: - Title bar band
+
+    /// Whether a point, origin top left, is on an item that starts a drag of its own.
+    var isOverDraggableItem: (CGPoint) -> Bool = { _ in false }
+
+    func isPressOnItem(_ event: NSEvent) -> Bool { isOverDraggableItem(topLeftPoint(event)) }
+
+    private func topLeftPoint(_ event: NSEvent) -> CGPoint {
+        let point = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: point.x, y: bounds.height - point.y)
+    }
+
+    // A press SwiftUI does not consume ends up here, and passing it on lets the title bar drag the window along with the item.
+    override func mouseDown(with event: NSEvent) {
+        guard !isPressOnItem(event) else { return }
+        super.mouseDown(with: event)
+    }
+
     // MARK: - Click recovery
 
     // NSHostingView.hitTest swallows NSViewRepresentable mouseDown when AppKit's walk resolves
@@ -344,6 +388,12 @@ final class OrbitWindowContentView: NSView {
         let resolved = super.hitTest(point)
         guard OrbitWindowContentView.isSwiftUIContainer(resolved) else { return resolved }
         return OrbitWindowContentView.topmostClickCatcher(in: self, atPointInWindow: convert(point, to: nil)) ?? resolved
+    }
+
+    private enum CatcherSearch {
+        case none
+        case shielded
+        case found(NSView)
     }
 
     // Any view SwiftUI itself owns can be what AppKit's walk lands on: NSHostingView<...>, _NSGraphicsView, and the
@@ -357,21 +407,30 @@ final class OrbitWindowContentView: NSView {
     }
 
     static func topmostClickCatcher(in root: NSView, atPointInWindow pointInWindow: NSPoint) -> NSView? {
+        if case .found(let catcher) = searchForCatcher(in: root, atPointInWindow: pointInWindow) { return catcher }
+        return nil
+    }
+
+    private static func searchForCatcher(in root: NSView, atPointInWindow pointInWindow: NSPoint) -> CatcherSearch {
         // this walk calls hitTest on the catcher itself, so a scroll view's own refusal of points outside it is never asked; a row scrolled out of view would otherwise answer for a click on whatever is drawn over that spot
         if root.clipsToBounds || root.layer?.masksToBounds == true,
            !root.bounds.contains(root.convert(pointInWindow, from: nil)) {
-            return nil
+            return .none
         }
         for subview in root.subviews.reversed() {
-            if let found = topmostClickCatcher(in: subview, atPointInWindow: pointInWindow) { return found }
+            let result = searchForCatcher(in: subview, atPointInWindow: pointInWindow)
+            if case .none = result { continue }
+            return result
         }
         // isHidden/alphaValue guard needed: this walk calls hitTest directly on the catcher,
         // bypassing AppKit's own skip of hidden/transparent subviews during a normal walk.
-        guard isClickCatcher(root), !root.isHidden, root.alphaValue > 0 else { return nil }
+        guard !root.isHidden, root.alphaValue > 0 else { return .none }
         // hitTest takes a point in the catcher's own superview's space; see
         // ClickCatcherHitTesting.swift for why comparing it to bounds directly is wrong.
-        guard let superview = root.superview else { return nil }
-        return root.hitTest(superview.convert(pointInWindow, from: nil))
+        if isClickCatcher(root), let superview = root.superview, let hit = root.hitTest(superview.convert(pointInWindow, from: nil)) {
+            return .found(hit)
+        }
+        return (root as? OrbitClickShielding)?.shields(pointInWindow) == true ? .shielded : .none
     }
 
     // Conformance, not a name-suffix test: a suffix check missed two of the five real

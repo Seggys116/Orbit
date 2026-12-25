@@ -47,15 +47,17 @@ enum CommandBarActivation {
     // spaceID is always the caller's current Space: a URL that happens to be open elsewhere is opened here, never jumped to.
     static func navigate(to url: URL, in env: AppEnvironment, spaceID: SpaceID, mode: CommandBarMode? = nil) {
         switch mode ?? env.commandBarMode {
-        case .newTab, .chatGPT:
-            env.openTab(url: url, in: spaceID)
+        case .newTab, .chatGPT, .findingTab(_, nil):
+            env.openTab(url: url, in: spaceID, onInitialDownload: .restoreNewTab)
+        case .findingTab(_, let blankPane?):
+            navigate(to: url, in: env, spaceID: spaceID, mode: .blankPane(blankPane))
         case .blankPane(let tabID):
             // Falls back to a new tab only if the pane went away underneath the bar while it was open.
             if env.tab(tabID) != nil {
                 env.loadInTab(tabID, url: url)
                 env.activateTab(tabID)
             } else {
-                env.openTab(url: url, in: spaceID)
+                env.openTab(url: url, in: spaceID, onInitialDownload: .restoreNewTab)
             }
         case .editURL:
             if let tabID = env.activeTabID {
@@ -63,7 +65,7 @@ enum CommandBarActivation {
                 env.loadInTab(tabID, url: url)
                 env.activateTab(tabID)
             } else {
-                env.openTab(url: url, in: spaceID)
+                env.openTab(url: url, in: spaceID, onInitialDownload: .restoreNewTab)
             }
         }
     }

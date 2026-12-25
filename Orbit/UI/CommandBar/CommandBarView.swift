@@ -66,7 +66,9 @@ struct CommandBarView: View {
             selectedIndex = index
         } else {
             chosenRowID = nil
-            selectedIndex = CommandBarEngine.defaultRowIndex(in: results, query: text)
+            selectedIndex = CommandBarEngine.leadingTabRowID(in: results, query: text, mode: mode) == nil
+                ? CommandBarEngine.defaultRowIndex(in: results, query: text)
+                : 0
         }
     }
 
@@ -432,7 +434,7 @@ struct CommandBarView: View {
             activeSiteEngine = initialSiteSearchScope?.engine
                 ?? (mode == .chatGPT && isChatGPTCommandBarAvailable ? ChatGPTCommandBar.virtualEngine() : nil)
             query = initialSiteSearchScope?.query ?? embedding?.seedQuery ?? mode.initialQuery
-            refreshResults(for: query, fetchSuggestions: false, synchronously: true)
+            refreshResults(for: query, fetchSuggestions: mode.ranksOpenTabsFirst && !query.isEmpty, synchronously: true)
         }
 
         #if DEBUG
@@ -598,13 +600,20 @@ struct CommandBarView: View {
     private func claimFocus() {
         focusClaim?.cancel()
         focusClaim = Task { @MainActor in
-            await CommandBarFieldFocus.claim(
+            let window = await CommandBarFieldFocus.claim(
                 identifier: fieldIdentifier,
+                selectingText: !mode.ranksOpenTabsFirst,
                 yielding: { embeddedBarIsInactive },
                 showing: { query },
                 isFocused: { isFocused },
                 requestFocus: { isFocused = true }
             )
+            guard embedding == nil, !Task.isCancelled, let typeahead = env.topTabs.typeahead else { return }
+            // the claim also waits for the window to be key, and gives up on one that never is even though its field has the keyboard
+            if let window = window ?? (isFocused ? CommandBarFieldFocus.focusedFieldEditor?.window : nil) {
+                await typeahead.deliver(to: window)
+            }
+            if env.topTabs.typeahead === typeahead { env.endTypeahead() }
         }
     }
 
@@ -648,7 +657,8 @@ struct CommandBarView: View {
             return
         }
         if embedding != nil, !hasInput { return }
-        switch CommandBarEngine.returnAction(results: results, chosenRowID: chosenRowID, query: query, instant: instant) {
+        let rowID = chosenRowID ?? (instant ? nil : CommandBarEngine.leadingTabRowID(in: results, query: query, mode: mode))
+        switch CommandBarEngine.returnAction(results: results, chosenRowID: rowID, query: query, instant: instant) {
         case .activate(let row, let instant):
             activate(row, instant: instant)
         case .submitTypedText:

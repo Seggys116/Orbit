@@ -123,6 +123,16 @@ final class CommandBarOpeningFocusTests: XCTestCase {
         )
     }
 
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_textTypedInTheTabSwitcherIsContinuedNotReplaced
+
+    func test_textTypedInTheTabSwitcherIsContinuedNotReplaced() {
+        let window = mountCommandBar(mode: .findingTab(typing: "a", blankPane: nil))
+        guard let editor = assertFocused(window, "The bar never took the keyboard.") else { return }
+        XCTAssertEqual(editor.string, "a")
+        type("r", keyCode: 15, in: window)
+        XCTAssertEqual(focusedFieldEditor(in: window)?.string, "ar", "the second letter replaced the first")
+    }
+
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_theFirstKeystrokeReplacesTheWholeURL
 
     func test_theFirstKeystrokeReplacesTheWholeURL() {

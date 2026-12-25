@@ -217,18 +217,7 @@ struct FavoritesGridView: View {
     private func handleFavoriteDrop(_ items: [SidebarDragPayload], _ location: CGPoint) -> Bool {
         endDragging()
         guard let item = items.first, item.kind != .favorite else { return false }
-        guard let outcome = env.promoteTabToFavorite(item.nodeID) else { return false }
-        switch outcome {
-        case .added:
-            return true
-        case .alreadyExists(let id):
-            beginFlashing(id)
-            favoritesToastPresenter.announceAlreadyFavorite()
-            return true
-        case .atCapacity:
-            favoritesToastPresenter.announceAtCapacity()
-            return false
-        }
+        return SidebarFavoriteActions.promote(item.nodeID, env: env, flash: beginFlashing) != nil
     }
 
     private func favoriteIcon(_ favorite: Favorite, metrics: FavoritesGridMetrics) -> some View {
@@ -248,7 +237,7 @@ struct FavoritesGridView: View {
             onActivate: { env.activateFavorite(favorite, in: spaceID) },
             onDragPreviewShown: { beginDragging(favorite.id) },
             onDropPayloads: { handleTileDrop($0, favorite: favorite) },
-            menuEntries: { favoriteMenuEntries(for: favorite) }
+            menuEntries: { SidebarFavoriteActions.entries(for: favorite, in: spaceID, env: env) }
         )
         .equatable()
         .zIndex(expandedID == favorite.id ? 1 : 0)
@@ -287,51 +276,6 @@ struct FavoritesGridView: View {
         }
     }
 
-    private func favoriteMenuEntries(for favorite: Favorite) -> [OrbitContextMenuEntry] {
-        var entries: [OrbitContextMenuEntry] = [
-            .item(OrbitContextMenuItem(title: "Open", systemImage: "arrow.up.forward.square") {
-                env.activateFavorite(favorite, in: spaceID)
-            }),
-        ]
-        if CalendarSiteMatcher.isCalendar(favorite.url) {
-            entries.append(.divider())
-            entries.append(contentsOf: liveCalendarMenuEntries)
-            entries.append(.divider())
-        }
-        entries.append(.item(OrbitContextMenuItem(title: "Remove from Favorites", systemImage: "star.slash", isDestructive: true) {
-            env.removeFavorite(favorite.id, from: spaceID)
-        }))
-        return entries
-    }
-
-    private var liveCalendarMenuEntries: [OrbitContextMenuEntry] {
-        guard LiveCalendarSettings.isEnabled else {
-            return [
-                .item(OrbitContextMenuItem(title: "Enable Live Calendar", systemImage: "calendar.badge.plus") {
-                    LiveCalendarSettings.isEnabled = true
-                    Task { await LiveCalendarStore.shared.connect() }
-                }),
-            ]
-        }
-        return [
-            .item(OrbitContextMenuItem(title: "Show Time to Next Meeting", isChecked: LiveCalendarSettings.showsCountdown) {
-                LiveCalendarSettings.showsCountdown.toggle()
-            }),
-            .item(OrbitContextMenuItem(title: "Show Next Meeting Link", isChecked: LiveCalendarSettings.showsJoinRow) {
-                LiveCalendarSettings.showsJoinRow.toggle()
-            }),
-            .item(OrbitContextMenuItem(title: "Notify Me", submenu: LiveCalendarLeadTime.allCases.map { option -> OrbitContextMenuEntry in
-                .item(OrbitContextMenuItem(title: option.title, isChecked: LiveCalendarSettings.leadTime == option) {
-                    LiveCalendarSettings.leadTime = option
-                })
-            })),
-            .item(OrbitContextMenuItem(title: "Disable Live Calendar", systemImage: "calendar.badge.minus") {
-                LiveCalendarSettings.isEnabled = false
-                LiveCalendarStore.shared.stopRefreshing()
-            }),
-        ]
-    }
-
     private func calendarCountdown(for favorite: Favorite) -> String? {
         guard LiveCalendarSettings.isEnabled, LiveCalendarSettings.showsCountdown else { return nil }
         guard CalendarSiteMatcher.isCalendar(favorite.url) else { return nil }
@@ -352,24 +296,9 @@ struct FavoritesGridView: View {
     }
 
     private func promote(_ tabID: TabID, insertingAt targetID: UUID) -> Bool {
-        guard let outcome = env.promoteTabToFavorite(tabID) else {
-            return false
-        }
-        switch outcome {
-        case .added(let newID):
-            reorder(dragged: newID, onto: targetID)
-            return true
-        case .alreadyExists(let existingID):
-            beginFlashing(existingID)
-            favoritesToastPresenter.announceAlreadyFavorite()
-            if existingID != targetID {
-                reorder(dragged: existingID, onto: targetID)
-            }
-            return true
-        case .atCapacity:
-            favoritesToastPresenter.announceAtCapacity()
-            return false
-        }
+        guard let id = SidebarFavoriteActions.promote(tabID, env: env, flash: beginFlashing) else { return false }
+        if id != targetID { reorder(dragged: id, onto: targetID) }
+        return true
     }
 
     private func faviconURL(for favorite: Favorite) -> URL? {
@@ -549,5 +478,68 @@ private struct FavoriteTile: View, Equatable {
             FaviconView(url: faviconURL, host: favorite.url.host() ?? favorite.url.absoluteString)
                 .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarFaviconCornerRadius))
         }
+    }
+}
+
+@MainActor
+enum SidebarFavoriteActions {
+    static func promote(_ id: TabID, env: AppEnvironment, flash: ((UUID) -> Void)? = nil) -> UUID? {
+        guard let outcome = env.promoteTabToFavorite(id) else { return nil }
+        switch outcome {
+        case .added(let newID):
+            return newID
+        case .alreadyExists(let existingID):
+            flash?(existingID)
+            FavoritesToastPresenter.shared.announceAlreadyFavorite()
+            return existingID
+        case .atCapacity:
+            FavoritesToastPresenter.shared.announceAtCapacity()
+            return nil
+        }
+    }
+
+    static func entries(for favorite: Favorite, in spaceID: SpaceID, env: AppEnvironment, onOpen: (() -> Void)? = nil) -> [OrbitContextMenuEntry] {
+        var entries: [OrbitContextMenuEntry] = [
+            .item(OrbitContextMenuItem(title: "Open", systemImage: "arrow.up.forward.square") {
+                if let onOpen { onOpen() } else { env.activateFavorite(favorite, in: spaceID) }
+            }),
+        ]
+        if CalendarSiteMatcher.isCalendar(favorite.url) {
+            entries.append(.divider())
+            entries.append(contentsOf: liveCalendarMenuEntries)
+            entries.append(.divider())
+        }
+        entries.append(.item(OrbitContextMenuItem(title: "Remove from Favorites", systemImage: "star.slash", isDestructive: true) {
+            env.removeFavorite(favorite.id, from: spaceID)
+        }))
+        return entries
+    }
+
+    private static var liveCalendarMenuEntries: [OrbitContextMenuEntry] {
+        guard LiveCalendarSettings.isEnabled else {
+            return [
+                .item(OrbitContextMenuItem(title: "Enable Live Calendar", systemImage: "calendar.badge.plus") {
+                    LiveCalendarSettings.isEnabled = true
+                    Task { await LiveCalendarStore.shared.connect() }
+                }),
+            ]
+        }
+        return [
+            .item(OrbitContextMenuItem(title: "Show Time to Next Meeting", isChecked: LiveCalendarSettings.showsCountdown) {
+                LiveCalendarSettings.showsCountdown.toggle()
+            }),
+            .item(OrbitContextMenuItem(title: "Show Next Meeting Link", isChecked: LiveCalendarSettings.showsJoinRow) {
+                LiveCalendarSettings.showsJoinRow.toggle()
+            }),
+            .item(OrbitContextMenuItem(title: "Notify Me", submenu: LiveCalendarLeadTime.allCases.map { option -> OrbitContextMenuEntry in
+                .item(OrbitContextMenuItem(title: option.title, isChecked: LiveCalendarSettings.leadTime == option) {
+                    LiveCalendarSettings.leadTime = option
+                })
+            })),
+            .item(OrbitContextMenuItem(title: "Disable Live Calendar", systemImage: "calendar.badge.minus") {
+                LiveCalendarSettings.isEnabled = false
+                LiveCalendarStore.shared.stopRefreshing()
+            }),
+        ]
     }
 }

@@ -12,7 +12,7 @@ final class PictureInPicturePanel: NSPanel {
     private static let cornerRadius: CGFloat = 14
     private static let minimumWidth: CGFloat = 260
     private static let widthKey = "pictureInPicture.width"
-    private static let cornerKey = "pictureInPicture.corner"
+    private static let spotKey = "pictureInPicture.spot"
 
     init(videoSize: NSSize, stackIndex: Int) {
         aspect = Self.aspect(of: videoSize)
@@ -59,12 +59,12 @@ final class PictureInPicturePanel: NSPanel {
     func present() {
         let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
         let saved = OrbitDefaults.standard.double(forKey: Self.widthKey)
-        let corner = Corner(rawValue: OrbitDefaults.standard.string(forKey: Self.cornerKey) ?? "") ?? .bottomRight
         guard let visible = screen?.visibleFrame else { return orderFrontRegardless() }
         let size = Self.size(width: saved > 0 ? saved : 480, aspect: aspect, within: visible.size)
-        var origin = corner.origin(for: size, in: visible, margin: Self.margin)
-        origin.y += CGFloat(stackIndex) * 32 * (corner.isTop ? -1 : 1)
-        setFrame(NSRect(origin: origin, size: size), display: true)
+        var origin = Self.savedSpot.map { Self.origin(at: $0, for: size, in: visible) }
+            ?? NSPoint(x: visible.maxX - Self.margin - size.width, y: visible.minY + Self.margin)
+        origin.y += CGFloat(stackIndex) * 32 * (origin.y + size.height / 2 > visible.midY ? -1 : 1)
+        setFrame(NSRect(origin: Self.inside(NSRect(origin: origin, size: size), visible), size: size), display: true)
         alphaValue = 0
         orderFrontRegardless()
         animate(0.18) { $0.alphaValue = 1 }
@@ -114,13 +114,6 @@ final class PictureInPicturePanel: NSPanel {
         var isTop: Bool { self == .topLeft || self == .topRight }
         var isLeft: Bool { self == .topLeft || self == .bottomLeft }
 
-        func origin(for size: NSSize, in area: NSRect, margin: CGFloat) -> NSPoint {
-            NSPoint(
-                x: isLeft ? area.minX + margin : area.maxX - margin - size.width,
-                y: isTop ? area.maxY - margin - size.height : area.minY + margin
-            )
-        }
-
         /// Where a new size sits so that this corner of the old frame stays put.
         func anchored(_ size: NSSize, to old: NSRect) -> NSPoint {
             NSPoint(x: isLeft ? old.minX : old.maxX - size.width, y: isTop ? old.maxY - size.height : old.minY)
@@ -140,27 +133,47 @@ final class PictureInPicturePanel: NSPanel {
         return NSSize(width: fitted.rounded(), height: (fitted / aspect).rounded())
     }
 
-    /// Let go near the edge of the screen, or thrown at one, the window settles into that corner.
-    func settle(velocity: CGVector) {
-        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
-        let projected = frame.offsetBy(dx: velocity.dx * 0.18, dy: velocity.dy * 0.18)
-        let corner = Corner.nearest(to: projected, in: visible)
-        let target = corner.origin(for: frame.size, in: visible, margin: Self.margin)
-        let thrown = hypot(velocity.dx, velocity.dy) > 900
-        let isNear = abs(projected.minX - target.x) < 90 && abs(projected.minY - target.y) < 90
-        let isOutside = !visible.contains(frame)
-        remember()
-        guard thrown || isNear || isOutside else { return }
-        OrbitDefaults.standard.set(corner.rawValue, forKey: Self.cornerKey)
-        animate(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.3) { [size = frame.size] in
-            $0.setFrame(NSRect(origin: target, size: size), display: true)
-        }
+    static func inside(_ frame: NSRect, _ area: NSRect) -> NSPoint {
+        NSPoint(x: max(area.minX, min(frame.minX, area.maxX - frame.width)), y: max(area.minY, min(frame.minY, area.maxY - frame.height)))
     }
 
-    func remember() {
+    /// Across two screens that meet, all of it can be on show with neither holding it whole.
+    static func isCovered(_ frame: NSRect, by areas: [NSRect]) -> Bool {
+        let shown = areas.map { $0.intersection(frame) }.reduce(0) { $0 + $1.width * $1.height }
+        return shown >= frame.width * frame.height - 1
+    }
+
+    /// Where a frame is between the edges of the screen, from 0 to 1 both ways, so it means the same on another screen or at another size.
+    static func spot(of frame: NSRect, in area: NSRect) -> CGPoint {
+        func part(_ value: CGFloat, _ room: CGFloat) -> CGFloat { room > 0 ? min(max(value / room, 0), 1) : 0 }
+        return CGPoint(x: part(frame.minX - area.minX, area.width - frame.width), y: part(frame.minY - area.minY, area.height - frame.height))
+    }
+
+    static func origin(at spot: CGPoint, for size: NSSize, in area: NSRect) -> NSPoint {
+        NSPoint(x: (area.minX + spot.x * max(area.width - size.width, 0)).rounded(), y: (area.minY + spot.y * max(area.height - size.height, 0)).rounded())
+    }
+
+    private static var savedSpot: CGPoint? {
+        guard let saved = OrbitDefaults.standard.array(forKey: spotKey) as? [Double], saved.count == 2 else { return nil }
+        return CGPoint(x: saved[0], y: saved[1])
+    }
+
+    func settle() {
+        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
+        let isAllShown = Self.isCovered(frame, by: NSScreen.screens.map(\.visibleFrame))
+        let target = isAllShown ? frame : NSRect(origin: Self.inside(frame, visible), size: frame.size)
+        remember(target)
+        guard target != frame else { return }
+        animate(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2) { $0.setFrame(target, display: true) }
+    }
+
+    func remember() { remember(frame) }
+
+    private func remember(_ frame: NSRect) {
         OrbitDefaults.standard.set(Double(frame.width), forKey: Self.widthKey)
-        guard let visible = screen?.visibleFrame else { return }
-        OrbitDefaults.standard.set(Corner.nearest(to: frame, in: visible).rawValue, forKey: Self.cornerKey)
+        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
+        let spot = Self.spot(of: frame, in: visible)
+        OrbitDefaults.standard.set([Double(spot.x), Double(spot.y)], forKey: Self.spotKey)
     }
 
     func resize(toWidth width: CGFloat, keeping corner: Corner) {

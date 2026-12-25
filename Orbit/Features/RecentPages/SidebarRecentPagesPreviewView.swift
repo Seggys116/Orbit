@@ -104,14 +104,20 @@ struct SidebarRecentPagesPreviewRow: View {
 // MARK: - Attaching it to a row
 
 extension View {
-    func sidebarRecentPagesPreview(tab: Tab) -> some View {
-        modifier(SidebarRecentPagesPreviewModifier(tab: tab))
+    func sidebarRecentPagesPreview(
+        tab: Tab, edge: NSRectEdge = .maxX,
+        onPresentation: ((Bool) -> Void)? = nil, onOpen: (() -> Void)? = nil
+    ) -> some View {
+        modifier(SidebarRecentPagesPreviewModifier(tab: tab, edge: edge, onPresentation: onPresentation, onOpen: onOpen))
     }
 }
 
 struct SidebarRecentPagesPreviewModifier: ViewModifier {
     @Environment(AppEnvironment.self) private var env
     var tab: Tab
+    var edge: NSRectEdge = .maxX
+    var onPresentation: ((Bool) -> Void)?
+    var onOpen: (() -> Void)?
 
     @State private var controller = SidebarRecentPagesPreviewController()
     @State private var isRowHovered = false
@@ -131,7 +137,7 @@ struct SidebarRecentPagesPreviewModifier: ViewModifier {
                     get: { controller.data != nil },
                     set: { if !$0 { dismiss() } }
                 ),
-                preferredEdge: .maxX
+                preferredEdge: edge
             ) {
                 if let data = controller.data {
                     SidebarRecentPagesPreviewView(
@@ -144,7 +150,11 @@ struct SidebarRecentPagesPreviewModifier: ViewModifier {
                     )
                 }
             }
-            .onDisappear { dismiss() }
+            .onChange(of: controller.data != nil) { _, shown in onPresentation?(shown) }
+            .onDisappear {
+                onPresentation?(false)
+                dismiss()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .orbitSidebarDragBegan)) { _ in dismiss() }
     }
 
@@ -170,6 +180,7 @@ struct SidebarRecentPagesPreviewModifier: ViewModifier {
     // A new tab, not a replace: these rows are history, and navigating the hovered Pinned tab
     // away from its own URL is the accident "Resetting a Pinned Tab" exists to undo.
     private func open(_ url: URL) {
+        onOpen?()
         env.openTab(url: url, in: tab.spaceID)
         dismiss()
     }

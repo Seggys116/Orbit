@@ -8,6 +8,7 @@ class SidebarToastPresenter {
 
     struct Message: Identifiable, Equatable {
         let id = UUID()
+        let created = Date()
         var title: String
         var body: String
     }
@@ -27,6 +28,10 @@ class SidebarToastPresenter {
     private let schedule: ((TimeInterval, Dismissal) -> Void)?
 
     private var generation = 0
+    private var remaining: TimeInterval = 0
+    private var started = Date()
+    private var paused = false
+    private var dismissalTask: Task<Void, Never>?
 
     init(
         duration: TimeInterval = SidebarToastPresenter.defaultDuration,
@@ -38,20 +43,41 @@ class SidebarToastPresenter {
 
     private func scheduleDismissal(_ work: @MainActor @escaping () -> Void) {
         if let schedule {
-            schedule(duration, Dismissal(run: work))
+            schedule(remaining, Dismissal(run: work))
             return
         }
-        let delay = duration
-        Task { @MainActor in
+        let delay = remaining
+        dismissalTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             work()
         }
     }
 
     func present(title: String, body: String) {
+        message = Message(title: title, body: body)
+        remaining = duration
+        paused = false
+        resumeDismissal()
+    }
+
+    func setPaused(_ pause: Bool) {
+        guard message != nil, paused != pause else { return }
+        paused = pause
+        if pause {
+            generation += 1
+            dismissalTask?.cancel()
+            remaining = max(0, remaining - Date().timeIntervalSince(started))
+        } else {
+            resumeDismissal()
+        }
+    }
+
+    private func resumeDismissal() {
+        dismissalTask?.cancel()
         generation += 1
         let token = generation
-        message = Message(title: title, body: body)
+        started = Date()
         scheduleDismissal { [weak self] in
             guard let self, self.generation == token else { return }
             self.message = nil
@@ -59,6 +85,7 @@ class SidebarToastPresenter {
     }
 
     func dismiss() {
+        dismissalTask?.cancel()
         generation += 1
         message = nil
     }
@@ -70,9 +97,11 @@ class SidebarToastPresenter {
 struct SidebarToastView: View {
     var theme: SpaceTheme
     var presenter: SidebarToastPresenter
+    var inset = true
+    @Environment(\.showsSidebarToasts) private var showsSidebarToasts
 
     var body: some View {
-        if let message = presenter.message {
+        if showsSidebarToasts, let message = presenter.message {
             VStack(alignment: .leading, spacing: OrbitMetrics.sidebarPinnedSlashSpacing) {
                 Text(message.title)
                     .font(OrbitFont.sidebarRowActive)
@@ -100,8 +129,8 @@ struct SidebarToastView: View {
                             )
                     )
             )
-            .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding)
-            .padding(.bottom, OrbitMetrics.sidebarInterSectionGap)
+            .padding(.horizontal, inset ? OrbitMetrics.sidebarHorizontalPadding : 0)
+            .padding(.bottom, inset ? OrbitMetrics.sidebarInterSectionGap : 0)
             .contentShape(Rectangle())
             .onTapGesture { presenter.dismiss() }
             .accessibilityElement(children: .combine)
@@ -158,5 +187,16 @@ extension View {
         overlay(alignment: .bottom) {
             SidebarToastView(theme: theme, presenter: PersistenceToastPresenter.shared)
         }
+    }
+}
+
+private struct SidebarToastVisibility: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var showsSidebarToasts: Bool {
+        get { self[SidebarToastVisibility.self] }
+        set { self[SidebarToastVisibility.self] = newValue }
     }
 }

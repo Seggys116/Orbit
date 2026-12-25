@@ -32,6 +32,8 @@ extension AppEnvironment {
         // whichever environment holds it is where the decision resolves.
         moveMirrorEntry(id, from: source, keyPath: \.pendingCertificateDecisions)
         moveMirrorEntry(id, from: source, keyPath: \.downloadIDByTab)
+        moveMirrorEntry(id, from: source, keyPath: \.initialDownloadActions)
+        moveMirrorEntry(id, from: source, keyPath: \.pendingDownloadDiscards)
         moveMirrorMembership(id, from: source, keyPath: \.refusedCertificateTabIDs)
         moveMirrorMembership(id, from: source, keyPath: \.crashedTabs)
         moveMirrorMembership(id, from: source, keyPath: \.unresponsiveTabs)
@@ -39,6 +41,9 @@ extension AppEnvironment {
         moveMirrorMembership(id, from: source, keyPath: \.orbitPausedMediaTabIDs)
 
         registerExtensionTab(id)
+        if pendingDownloadDiscards[id] != nil {
+            Task { @MainActor [weak self] in self?.resumePendingDownloadDiscards() }
+        }
     }
 
     // Bumps rather than deletes: deleting would fall back to the

@@ -248,7 +248,7 @@ final class PictureInPictureControls: NSView {
     }
 
     private var drag: Drag?
-    private var samples: [(time: TimeInterval, point: NSPoint)] = []
+    private var hasMoved = false
     private static let edge: CGFloat = 7
     private static let cornerReach: CGFloat = 18
 
@@ -299,7 +299,7 @@ final class PictureInPictureControls: NSView {
             return
         }
         let edges = edges(at: convert(event.locationInWindow, from: nil))
-        samples = []
+        hasMoved = false
         if edges.isEmpty {
             drag = .move(offset: event.locationInWindow)
         } else {
@@ -315,7 +315,7 @@ final class PictureInPictureControls: NSView {
         let mouse = NSEvent.mouseLocation
         switch drag {
         case .move(let offset):
-            samples = samples.filter { event.timestamp - $0.time < 0.1 } + [(event.timestamp, mouse)]
+            hasMoved = true
             panel.setFrameOrigin(NSPoint(x: mouse.x - offset.x, y: mouse.y - offset.y))
         case .resize(let corner, let horizontal):
             let width = horizontal
@@ -328,12 +328,9 @@ final class PictureInPictureControls: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let panel = window as? PictureInPicturePanel, let ended = drag else { return }
         drag = nil
-        if case .move = ended, let first = samples.first, let last = samples.last {
-            let elapsed = max(last.time - first.time, 0.001)
-            let isStill = event.timestamp - last.time > 0.08 || samples.count < 2
-            panel.settle(velocity: isStill ? .zero : CGVector(dx: (last.point.x - first.point.x) / elapsed, dy: (last.point.y - first.point.y) / elapsed))
-        } else if case .resize = ended {
-            panel.remember()
+        switch ended {
+        case .move: if hasMoved { panel.settle() }
+        case .resize: panel.remember()
         }
         if !bounds.contains(convert(event.locationInWindow, from: nil)) { setShown(false) }
     }

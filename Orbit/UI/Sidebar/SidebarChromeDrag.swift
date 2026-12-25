@@ -9,15 +9,18 @@ import SwiftUI
 
 struct SidebarChromeDragSurface: NSViewRepresentable {
     var onDoubleClick: (() -> Void)? = nil
+    var excludes: ((NSEvent) -> Bool)? = nil
 
     func makeNSView(context: Context) -> SidebarChromeDragView {
         let view = SidebarChromeDragView()
         view.doubleClickAction = onDoubleClick
+        view.excludes = excludes
         return view
     }
 
     func updateNSView(_ nsView: SidebarChromeDragView, context: Context) {
         nsView.doubleClickAction = onDoubleClick
+        nsView.excludes = excludes
     }
 
     static func dismantleNSView(_ nsView: SidebarChromeDragView, coordinator: ()) {
@@ -73,13 +76,16 @@ final class SidebarChromeDragView: NSView {
         case doubleClickAction
         case titleBarDoubleClick
         case windowDrag
+        case excluded
     }
 
     var doubleClickAction: (() -> Void)?
+    var excludes: ((NSEvent) -> Bool)?
 
     func mouseDownAction(for event: NSEvent) -> MouseDownAction {
         if event.modifierFlags.contains(.control) { return .forwardContextClick }
         if let control = controlUnderneath(event) { return .control(control) }
+        if excludes?(event) == true { return .excluded }
         if event.clickCount >= 2 {
             return doubleClickAction == nil ? .titleBarDoubleClick : .doubleClickAction
         }
@@ -96,6 +102,8 @@ final class SidebarChromeDragView: NSView {
             doubleClickAction?()
         case .titleBarDoubleClick, .windowDrag:
             beginWindowDrag(with: event)
+        case .excluded:
+            break
         }
     }
 
@@ -122,7 +130,7 @@ final class SidebarChromeDragView: NSView {
         guard !isDraggingWindow, let window, event.window === window else { return event }
         guard alphaValue > 0.01, !isHidden else { return event }
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return event }
-        guard !event.modifierFlags.contains(.control) else { return event }
+        guard !event.modifierFlags.contains(.control), excludes?(event) != true else { return event }
         guard isEmptyScrollViewport(event) else { return event }
         beginWindowDrag(with: event)
         return nil

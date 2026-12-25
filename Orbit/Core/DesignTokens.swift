@@ -285,9 +285,10 @@ final class BorderlessSettings {
     var cardCornerRadius: CGFloat { OrbitMetrics.cardCornerRadius }
 
     // Card edges that run flush against the window edge; the window's own mask rounds those corners.
-    func flushEdges(isSidebarVisible: Bool) -> Edge.Set {
+    func flushEdges(isSidebarVisible: Bool, reservesTop: Bool = false) -> Edge.Set {
         guard isEnabled else { return [] }
-        return isSidebarVisible ? [.top, .bottom, .trailing] : .all
+        let edges: Edge.Set = isSidebarVisible ? [.top, .bottom, .trailing] : .all
+        return reservesTop ? edges.subtracting(.top) : edges
     }
 
     static func cardCornerRadii(flushEdges: Edge.Set) -> RectangleCornerRadii {

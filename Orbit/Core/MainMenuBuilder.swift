@@ -239,7 +239,7 @@ enum MainMenuBuilder {
         menu.addItem(command("Next Tab", .nextTab))
         menu.addItem(command("Previous Tab", .previousTab))
         menu.addItem(command("Cycle Recent Tabs", .cycleRecentTabs))
-        menu.addItem(command("Reveal Tab in Sidebar", .revealTabInSidebar) { hasRenderedActiveTab })
+        menu.addItem(command("Reveal Tab in Sidebar", .revealTabInSidebar) { hasRenderedActiveTab || env.topTabStyle != nil })
         menu.addItem(.separator())
         menu.addItem(command("Clear All Today Tabs", .clearTodayTabs))
         menu.addItem(command("Reset Tab to Original URL", .resetTabToOriginalURL) { activeTabHasSomethingToResetTo })

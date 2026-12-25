@@ -9,15 +9,32 @@ struct BackgroundTabNoticeView: View {
     static let title = "New Tab"
     static let width: CGFloat = 260
 
+    // The one row shows the new tab itself, unless it is behind the overflow list. That is only known once the row has laid out.
+    @State private var needsAnnouncing: UUID?
+
+    private var notice: BackgroundTabNotice? {
+        guard let notice = env.visibleBackgroundTabNotice else { return nil }
+        guard env.topTabStyle == .oneRow else { return notice }
+        return needsAnnouncing == notice.id ? notice : nil
+    }
+
     var body: some View {
-        Group {
-            if let notice = env.visibleBackgroundTabNotice, let tab = env.tab(notice.tabID) {
+        ZStack(alignment: .topTrailing) {
+            if env.topTabStyle == .oneRow, let pending = env.visibleBackgroundTabNotice {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .task(id: pending.id) {
+                        await Task.yield()
+                        needsAnnouncing = env.topTabs.frame(ofItem: pending.tabID) == nil ? pending.id : nil
+                    }
+            }
+            if let notice, let tab = env.tab(notice.tabID) {
                 card(for: tab)
                     .id(notice.id)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .orbitAnimation(OrbitMotion.standard, value: env.visibleBackgroundTabNotice)
+        .orbitAnimation(OrbitMotion.standard, value: notice)
     }
 
     private func card(for tab: Tab) -> some View {

@@ -781,6 +781,18 @@ final class PaneChromeTests: XCTestCase {
         }
     }
 
+    func test_borderlessPageMeetsOnlyTheOtherThreeEdgesUnderAReservedRow() throws {
+        let suiteName = "OrbitTests-PaneChrome-row-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = BorderlessSettings(defaults: defaults)
+
+        XCTAssertEqual(settings.flushEdges(isSidebarVisible: false, reservesTop: true), [])
+        settings.isEnabled = true
+        XCTAssertEqual(settings.flushEdges(isSidebarVisible: false, reservesTop: true), [.leading, .bottom, .trailing])
+        XCTAssertEqual(settings.flushEdges(isSidebarVisible: false), .all, "without a row the page still meets every edge")
+    }
+
     func test_borderlessCornerRadii_squareOnlyWhereBothEdgesAreFlush() {
         let r = OrbitMetrics.cardCornerRadius
         let docked = BorderlessSettings.cardCornerRadii(flushEdges: [.top, .bottom, .trailing])

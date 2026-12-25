@@ -120,8 +120,11 @@ struct ContentCardView: View {
                 // One layout for a lone page and a split alike, so starting or ending a split never rebuilds the page's own view.
                 SplitViewContainer(rootTabID: activeTabID)
             } else {
-                NewTabPlaceholder()
-                    .paneCardChrome(isFocused: false)
+                VStack(spacing: 0) {
+                    if env.topTabStyle == .tabIndex { ToolbarTabIndexBar() }
+                    NewTabPlaceholder()
+                }
+                .paneCardChrome(isFocused: false)
             }
 
             SplitDropZoneOverlay()
@@ -186,20 +189,26 @@ struct SingleTabContentView: View {
 
     private var isInSplit: Bool { env.splitGroup(for: tab.id) != nil }
 
+    // The row above the page holds a lone page's toolbar; in a split every pane needs its own.
+    private var topRowReplacesToolbar: Bool { !isInSplit && env.topTabStyle == .oneRow }
+
     private var isPeeking: Bool { PeekState.shared.activePreview?.sourceTabID == tab.id }
 
     @State private var toolbarSettings = ToolbarSettings.shared
 
     var body: some View {
         VStack(spacing: 0) {
-            if toolbarSettings.isVisible {
+            if toolbarSettings.isVisible, !topRowReplacesToolbar {
                 ToolbarView(tab: tab, paneCapabilities: .full)
+            } else if env.topTabStyle == .tabIndex, tab.splitIndex == 0 {
+                ToolbarTabIndexBar()
             }
             paneContent
                 .accessibilityHidden(ReaderCoordinator.shared.session(for: tab.id)?.isPresented == true)
                 .overlay { DarkModeRevealHost(tab: tab) }
                 .overlay { ReaderPaneOverlay(tab: tab) }
         }
+        .modifier(ToolbarPageColorSampling(tab: tab, isEnabled: topRowReplacesToolbar))
         .paneCardChrome(isFocused: isInSplit && isFocusedPane)
         .overlay {
             if let zone = env.activeSplitDropZone, zone.targetTabID == tab.id {

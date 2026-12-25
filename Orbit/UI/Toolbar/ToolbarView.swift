@@ -163,40 +163,26 @@ struct ToolbarPaneCapabilities: Equatable {
     )
 }
 
-struct ToolbarView: View {
-    @Environment(AppEnvironment.self) private var env
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+struct ToolbarPalette: Equatable {
+    var foreground: Color
+    var dimmedForeground: Color
+    var hoverFill: Color
+}
 
-    @State private var toolbarSettings = ToolbarSettings.shared
+@MainActor
+struct ToolbarPageColors {
+    let background: ThemeColor
 
-    @State private var developerModeSettings = DeveloperModeSettings.shared
-
-    var tab: Tab
-
-    var paneCapabilities: ToolbarPaneCapabilities = .full
-
-    private var contents: (any WebContents)? {
-        env.webContents[tab.id]
+    init(tab: Tab, in env: AppEnvironment, colorScheme: ColorScheme) {
+        // Must never fall back to the Space's own theme: this bar's colour says something about the page, and a Space theme is the same colour on every tab in it, so it would dress a page-derived signal in a colour that isn't one.
+        let neutral = colorScheme == .dark
+            ? ThemeColor(red: 0.16, green: 0.155, blue: 0.18)
+            : ThemeColor(red: 0.945, green: 0.945, blue: 0.955)
+        background = Self.rawPageColor(tab: tab, in: env, colorScheme: colorScheme)?.composited(over: neutral) ?? neutral
     }
 
-    // Reads tab.id's mirror, never env.activeTabID's, so a two-pane split can show back enabled in one pane and disabled in the other. Field by field rather than a whole NavigationState, so a progress tick or title change does not re-run this body.
-    private var navigation: NavigationBox? {
-        env.navigationBox(for: tab.id)
-    }
-
-    private var isLoading: Bool { navigation?.isLoading ?? false }
-    private var canGoBack: Bool { navigation?.canGoBack ?? false }
-    private var canGoForward: Bool { navigation?.canGoForward ?? false }
-    private var security: SecurityLevel { navigation?.security ?? NavigationState.empty.security }
-
-
-    // Resolution order: document surface colour, env.themeColors, PaneHeaderColorResolver's pulled colour, env.documentColors, neutralBackground; the document colour is first because env.themeColors is never cleared on navigation and would leave a stale pushed colour.
-    private var headerBackground: ThemeColor {
-        rawPageColor?.composited(over: neutralBackground) ?? neutralBackground
-    }
-
-    private var rawPageColor: ThemeColor? {
+    // Resolution order: document surface colour, env.themeColors, PaneHeaderColorResolver's pulled colour, env.documentColors, the neutral; the document colour is first because env.themeColors is never cleared on navigation and would leave a stale pushed colour.
+    private static func rawPageColor(tab: Tab, in env: AppEnvironment, colorScheme: ColorScheme) -> ThemeColor? {
         if OrbitInternalPageChrome.isDocumentPage(tab.url) {
             return OrbitInternalPageChrome.surfaceColor(
                 for: OrbitInternalPageChrome.documentColorScheme(system: colorScheme)
@@ -210,65 +196,117 @@ struct ToolbarView: View {
         return PaneHeaderColorResolver.shared.documentColor(forTab: tab.id)
     }
 
-    // Must never fall back to the Space's own theme: this bar's colour says something about the page, and a Space theme is the same colour on every tab in it, so it would dress a page-derived signal in a colour that isn't one.
-    private var neutralBackground: ThemeColor {
-        colorScheme == .dark
-            ? ThemeColor(red: 0.16, green: 0.155, blue: 0.18)
-            : ThemeColor(red: 0.945, green: 0.945, blue: 0.955)
-    }
-
-    // Derived from headerBackground itself, never system appearance: a dark page under a light appearance still needs light glyphs, and a mismatch is the near-black-on-near-black case PaneHeaderColorResolver guards against.
-    private var headerForeground: Color {
-        Self.color(PaneHeaderColorResolver.foregroundColor(for: headerBackground))
-    }
-
-    private var headerForegroundDimmed: Color {
-        Self.color(PaneHeaderColorResolver.dimmedForegroundColor(for: headerBackground))
-    }
-
-    private var headerHoverFill: Color {
-        headerForeground.opacity(
-            OrbitToolbarMetrics.hoverFillOpacity(
-                glyphsAreDark: PaneHeaderColorResolver.hasDarkForeground(on: headerBackground)
+    // Derived from the background itself, never system appearance: a dark page under a light appearance still needs light glyphs, and a mismatch is the near-black-on-near-black case PaneHeaderColorResolver guards against.
+    var palette: ToolbarPalette {
+        let foreground = Self.color(PaneHeaderColorResolver.foregroundColor(for: background))
+        return ToolbarPalette(
+            foreground: foreground,
+            dimmedForeground: Self.color(PaneHeaderColorResolver.dimmedForegroundColor(for: background)),
+            hoverFill: foreground.opacity(
+                OrbitToolbarMetrics.hoverFillOpacity(
+                    glyphsAreDark: PaneHeaderColorResolver.hasDarkForeground(on: background)
+                )
             )
         )
     }
 
-    private var spaceTheme: SpaceTheme? {
-        env.space(tab.spaceID)?.theme ?? env.activeSpace?.theme
-    }
-
-    private func adoptMenuTheme() {
-        OrbitMenuThemeSource.shared.adopt(environment: env, spaceID: tab.spaceID)
-    }
-
-    private static func color(_ theme: ThemeColor) -> Color {
+    static func color(_ theme: ThemeColor) -> Color {
         Color(.sRGB, red: theme.red, green: theme.green, blue: theme.blue, opacity: theme.alpha)
     }
+}
+
+struct ToolbarPageColorSampling: ViewModifier {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var isEnabled = true
+
+    private var contents: (any WebContents)? { env.webContents[tab.id] }
+
+    // isLoading matters because a reload keeps the same URL and engine; attached/detached matters because a pane can lay out before materializeWebContents registers its WebContents, so a .task that saw nil would never re-run.
+    private var sampleTaskID: String {
+        guard isEnabled else { return "off" }
+        let isLoading = env.navigationBox(for: tab.id)?.isLoading ?? false
+        return "\(tab.id.uuidString)#\(tab.url.absoluteString)#\(contents == nil ? "detached" : "attached")#\(isLoading)"
+    }
+
+    func body(content: Content) -> some View {
+        content.task(id: sampleTaskID) { await sampleHeaderColorIfNeeded() }
+    }
+
+    private func sampleHeaderColorIfNeeded() async {
+        guard isEnabled, env.themeColors[tab.id] == nil else { return }
+        // Document pages resolve at rawPageColor's step 1 and never reach step 2; sampling their blank stray WebContents would cache a garbage colour that leaks into PageScrollerColorScheme via the shared resolver.
+        guard !OrbitInternalPageChrome.isDocumentPage(tab.url) else { return }
+        guard let contents else { return }
+        await PaneHeaderColorResolver.shared.sample(tab: tab.id, url: tab.url, contents: contents)
+    }
+}
+
+@MainActor
+private struct ToolbarPane {
+    let env: AppEnvironment
+    let tab: Tab
+
+    // Focuses this pane's split first: a Button captures its tap before it bubbles to SplitViewContainer's pane-level gesture, and several toolbar actions key off activeTabID rather than a tab id directly.
+    func focusIfNeeded() {
+        guard env.splitGroup(for: tab.id) != nil, env.activeTabID != tab.id else { return }
+        env.focusSplitPane(index: tab.splitIndex)
+    }
+
+    func adoptMenuTheme() {
+        OrbitMenuThemeSource.shared.adopt(environment: env, spaceID: tab.spaceID)
+    }
+}
+
+struct ToolbarView: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var tab: Tab
+
+    var paneCapabilities: ToolbarPaneCapabilities = .full
+
+    private var contents: (any WebContents)? {
+        env.webContents[tab.id]
+    }
+
+    private var pageColors: ToolbarPageColors {
+        ToolbarPageColors(tab: tab, in: env, colorScheme: colorScheme)
+    }
+
+    private var headerBackground: ThemeColor { pageColors.background }
 
     var body: some View {
+        let colors = pageColors
+        let headerBackground = colors.background
+        let palette = colors.palette
         VStack(spacing: 0) {
             Spacer(minLength: 0).frame(height: OrbitToolbarMetrics.topPadding)
 
             ZStack {
-                // Full row first; when it cannot fit the pane the secondary trailing buttons fold into an overflow menu.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 0) {
-                        navigationCluster
-                        // minLength: 0, not positive: a nonzero minimum inflates the header's minimum width and overflows narrow split panes, sliding the cluster row past the rounded edges.
-                        Spacer(minLength: 0)
-                        trailingCluster
+                if showsTabCount {
+                    tabIndexRow(palette)
+                } else {
+                    // Full row first; when it cannot fit the pane the secondary trailing buttons fold into an overflow menu.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) {
+                            navigationCluster(palette)
+                            // minLength: 0, not positive: a nonzero minimum inflates the header's minimum width and overflows narrow split panes, sliding the cluster row past the rounded edges.
+                            Spacer(minLength: 0)
+                            trailingCluster(palette)
+                        }
+                        HStack(spacing: 0) {
+                            navigationCluster(palette)
+                            Spacer(minLength: 0)
+                            compactTrailingCluster(palette)
+                        }
                     }
-                    HStack(spacing: 0) {
-                        navigationCluster
-                        Spacer(minLength: 0)
-                        compactTrailingCluster
-                    }
-                }
 
-                centredAddressRegion
+                    centredAddressRegion(palette)
+                }
             }
-            .padding(.leading, OrbitToolbarMetrics.leadingPadding + paneCapabilities.leadingInset)
+            .padding(.leading, (showsTabCount ? OrbitToolbarMetrics.tabIndexLeadingPadding : OrbitToolbarMetrics.leadingPadding) + paneCapabilities.leadingInset)
             .padding(.trailing, OrbitToolbarMetrics.trailingPadding)
             .frame(height: OrbitToolbarMetrics.height)
 
@@ -276,25 +314,20 @@ struct ToolbarView: View {
         }
         .frame(height: OrbitToolbarMetrics.totalHeight)
         .frame(maxWidth: .infinity)
-        .background(
-            Color(.sRGB, red: headerBackground.red, green: headerBackground.green, blue: headerBackground.blue, opacity: headerBackground.alpha)
-        )
+        .background(ToolbarPageColors.color(headerBackground))
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(headerForeground.opacity(OrbitToolbarMetrics.contentDividerOpacity))
+                .fill(palette.foreground.opacity(OrbitToolbarMetrics.contentDividerOpacity))
                 .frame(height: OrbitToolbarMetrics.contentDividerThickness)
                 .allowsHitTesting(false)
         }
-        .orbitRightClickMenu { () -> [OrbitContextMenuEntry] in
-            adoptMenuTheme()
-            return ToolbarContextMenu(tab: tab, settings: toolbarSettings, developerModeSettings: developerModeSettings).entries(in: env)
-        }
+        .toolbarPageContextMenu(tab: tab)
         .background(headerDoubleClickObserver)
         .animation(
             OrbitThemeMotion.animation(reduceMotion: reduceMotion, token: OrbitMotion.fade),
             value: headerBackground
         )
-        .task(id: sampleTaskID) { await sampleHeaderColorIfNeeded() }
+        .modifier(ToolbarPageColorSampling(tab: tab))
         #if DEBUG
         .background(frameProbe)
         .background(colourProbe)
@@ -302,120 +335,68 @@ struct ToolbarView: View {
         #endif
     }
 
-
-    // isLoading matters because a reload keeps the same URL and engine; attached/detached matters because a pane can lay out before materializeWebContents registers its WebContents, so a .task that saw nil would never re-run.
-    private var sampleTaskID: String {
-        "\(tab.id.uuidString)#\(tab.url.absoluteString)#\(contents == nil ? "detached" : "attached")#\(isLoading)"
-    }
-
-    private func sampleHeaderColorIfNeeded() async {
-        guard env.themeColors[tab.id] == nil else { return }
-        // Document pages resolve at rawPageColor's step 1 and never reach step 2; sampling their blank stray WebContents would cache a garbage colour that leaks into PageScrollerColorScheme via the shared resolver.
-        guard !OrbitInternalPageChrome.isDocumentPage(tab.url) else { return }
-        guard let contents else { return }
-        await PaneHeaderColorResolver.shared.sample(tab: tab.id, url: tab.url, contents: contents)
-    }
-
-    // Focuses this pane's split first: a Button captures its tap before it bubbles to SplitViewContainer's pane-level gesture, and several actions below key off activeTabID rather than a tab id directly.
-    private func focusPaneIfNeeded() {
-        guard env.splitGroup(for: tab.id) != nil, env.activeTabID != tab.id else { return }
-        env.focusSplitPane(index: tab.splitIndex)
-    }
-
-
     private var showsSidebarToggle: Bool {
-        paneCapabilities.allowsSidebarToggle && !env.isSidebarVisible && tab.splitIndex == 0
+        // the one row has this button itself, right above the panes
+        paneCapabilities.allowsSidebarToggle && !env.isSidebarVisible && tab.splitIndex == 0 && env.topTabStyle != .oneRow
     }
 
-    private var navigationCluster: some View {
+    private var showsTabCount: Bool { showsSidebarToggle && env.topTabStyle == .tabIndex }
+
+    private var showsSplitClose: Bool {
+        paneCapabilities.allowsSplit && SplitPaneCloseControl.isApplicable(to: tab, in: env)
+    }
+
+    private func navigationCluster(_ palette: ToolbarPalette) -> some View {
         HStack(spacing: OrbitToolbarMetrics.navIconSpacing) {
             if showsSidebarToggle {
-                sidebarToggleButton
+                ToolbarSidebarButton(palette: palette)
             }
-            navButton("chevron.left", direction: .back, enabled: canGoBack)
-            navButton("chevron.right", direction: .forward, enabled: canGoForward)
-            ToolbarReloadButton(isLoading: isLoading, foreground: headerForeground, hoverFill: headerHoverFill) {
-                focusPaneIfNeeded()
-                if isLoading { contents?.stopLoading() } else { env.reloadTab(tab.id, ignoringCache: false) }
+            pageNavigation(palette)
+        }
+    }
+
+    @ViewBuilder
+    private func pageNavigation(_ palette: ToolbarPalette) -> some View {
+        ToolbarHistoryButton(tab: tab, direction: .back, palette: palette)
+        ToolbarHistoryButton(tab: tab, direction: .forward, palette: palette)
+        ToolbarPageReloadButton(tab: tab, palette: palette)
+    }
+
+    private func tabIndexRow(_ palette: ToolbarPalette) -> some View {
+        GeometryReader { proxy in
+            let count = env.topTabCount
+            let content = ToolbarTabIndexFit.Content(count: count, showsSplitClose: showsSplitClose, in: env)
+            let fit = ToolbarTabIndexFit(width: proxy.size.width, content: content)
+            ToolbarTabIndexRow {
+                ToolbarTabIndexControls(fit: fit, content: content, count: count, palette: palette) { pageNavigation(palette) }
+                if fit.showsAddress {
+                    ToolbarAddress(
+                        tab: tab,
+                        palette: palette,
+                        showsSiteProfile: fit.addressWidth >= OrbitToolbarMetrics.siteProfileDropdownMinimumAddressWidth
+                    )
+                }
+                if fit.showsAllTrailing {
+                    trailingCluster(palette)
+                } else {
+                    compactTrailingCluster(palette, holdsNavigation: !fit.showsNavigation)
+                }
             }
         }
     }
 
-    // No focusPaneIfNeeded(): this acts on window-wide sidebar state, not this pane's tab.
-    private var sidebarToggleButton: some View {
-        iconButton("sidebar.left") {
-            env.perform(.toggleSidebar)
-        }
-        .orbitTooltip("Show/Hide Sidebar (\u{2318}S)")
-    }
-
-    private func navButton(_ symbol: String, direction: ToolbarNavDirection, enabled: Bool) -> some View {
-        ToolbarNavButton(
-            symbol: symbol,
-            direction: direction,
-            isEnabled: enabled,
-            foreground: headerForeground,
-            dimmedForeground: headerForegroundDimmed,
-            history: { contents?.sessionHistory() ?? [] },
-            onNavigate: {
-                focusPaneIfNeeded()
-                if direction == .back { contents?.goBack() } else { contents?.goForward() }
-            },
-            onNavigateInNewTab: { url in
-                guard let spaceID = env.tab(tab.id)?.spaceID ?? env.activeSpace?.id else { return }
-                _ = env.openTab(url: url, in: spaceID)
-            },
-            onSelectHistory: { offset in
-                focusPaneIfNeeded()
-                contents?.go(offset: offset)
-            }
-        )
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius,
-            isActive: enabled
-        )
-    }
-
-    // enabled is honoured inside the action closure, not via .disabled(_:): that only gates a SwiftUI Button's own gesture recognition and has no effect on an NSViewRepresentable overlay's raw mouseDown.
-    private func iconButton(_ symbol: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        OrbitNSActionButton(action: { if enabled { action() } }) {
-            Image(systemName: symbol)
-                .font(.system(size: OrbitToolbarMetrics.navGlyphSize, weight: .medium))
-                .frame(width: OrbitToolbarMetrics.navIconSize, height: OrbitToolbarMetrics.navIconSize)
-        }
-        .foregroundStyle(enabled ? headerForeground : headerForegroundDimmed)
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius,
-            isActive: enabled
-        )
-    }
-
-
-    // OR'd with developerModeSettings.isEnabled: Arc also forces the full URL on in Developer Mode, a second and independent reason from toolbarSettings.showsFullURL, and neither flag may be folded into the other.
-    private var addressText: String? {
-        ToolbarAddressText.text(
-            for: tab.url,
-            showsFullURL: toolbarSettings.showsFullURL || developerModeSettings.isEnabled
-        )
-    }
-
-    private var hasLoadedPage: Bool { addressText != nil }
-
-    // Explicit exclusion here, not left to fall out of SecurityLevel's .local/.unknown-to-no-glyph rule: a future change to that rule must not silently make the copy control reachable on an orbit://note/<uuid> URL.
-    private var showsAddressLeadingControl: Bool {
-        hasLoadedPage && !OrbitInternalPageChrome.isDocumentPage(tab.url)
-    }
-
-    private var domainText: String { addressText ?? ToolbarAddressText.placeholder }
-
-    private var centredAddressRegion: some View {
+    private func centredAddressRegion(_ palette: ToolbarPalette) -> some View {
         GeometryReader { proxy in
             let reserve = clampedAddressSideReserve(in: proxy.size.width)
-            centredAddressRow(
-                showsSiteProfileDropdown: OrbitToolbarMetrics.fitsSiteProfileDropdown(regionWidth: proxy.size.width, sideReserve: reserve)
-            )
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                ToolbarAddress(
+                    tab: tab,
+                    palette: palette,
+                    showsSiteProfile: OrbitToolbarMetrics.fitsSiteProfileDropdown(regionWidth: proxy.size.width, sideReserve: reserve)
+                )
+                Spacer(minLength: 0)
+            }
             .padding(.horizontal, reserve)
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
@@ -431,217 +412,30 @@ struct ToolbarView: View {
         return min(desired, max(0, (width - OrbitToolbarMetrics.minimumAddressWidth) / 2))
     }
 
-    private func centredAddressRow(showsSiteProfileDropdown: Bool) -> some View {
-        HStack(spacing: 0) {
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                if showsAddressLeadingControl {
-                    addressLeadingControl
-                }
-                addressField
-                if showsSiteProfileDropdown, hasLoadedPage, !OrbitInternalPageChrome.isDocumentPage(tab.url),
-                   env.store.siteProfileDropdownSiteKey(forTab: tab.id) != nil {
-                    siteProfileDropdown
-                }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var siteProfileDropdown: some View {
-        let name = env.store.boundSiteProfile(forTab: tab.id)?.name
-            ?? env.store.siteProfileDropdownSiteKey(forTab: tab.id).map { env.store.defaultSiteProfileName(forSiteKey: $0) }
-            ?? SiteProfile.defaultName
-        return OrbitMenuButton(entries: {
-            focusPaneIfNeeded()
-            adoptMenuTheme()
-            return ToolbarContextMenu.siteProfileDropdownEntries(forTab: tab.id, in: env)
-        }) {
-            HStack(spacing: 4) {
-                Text(name)
-                    .font(OrbitFont.addressIndicator)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: OrbitToolbarMetrics.siteProfileNameMaxWidth, alignment: .leading)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-            .foregroundStyle(headerForeground.opacity(0.85))
-            .padding(.horizontal, 8)
-            .frame(height: OrbitToolbarMetrics.addressCopyPillSize)
-            .fixedSize(horizontal: true, vertical: false)
-            .contentShape(Rectangle())
-        }
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
-        )
-        .layoutPriority(1)
-        .padding(.leading, OrbitToolbarMetrics.addressPillGap)
-        .orbitTooltip("Site Profile: \(name)")
-        .accessibilityLabel("Site Profile: \(name)")
-    }
-
-    private var addressLeadingControl: some View {
-        ToolbarAddressCopyControl(
-            security: security,
-            url: tab.url,
-            foreground: headerForeground
-        )
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius,
-            isActive: hasSecurityGlyph
-        )
-        .padding(.trailing, hasSecurityGlyph ? OrbitToolbarMetrics.addressPillGap : 0)
-    }
-
-    private var hasSecurityGlyph: Bool {
-        ToolbarSecurityGlyph.symbol(for: security) != nil
-    }
-
-    private var addressField: some View {
-        OrbitNSActionButton {
-            focusPaneIfNeeded()
-            openAddressBar()
-        } label: {
-            Text(domainText)
-                .font(OrbitFont.addressIndicator)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(headerForeground.opacity(hasLoadedPage ? 0.85 : 0.45))
-                .padding(.horizontal, OrbitToolbarMetrics.addressGroupHorizontalInset)
-                .frame(height: OrbitToolbarMetrics.addressCopyPillSize)
-                .contentShape(Rectangle())
-        }
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
-        )
-        .orbitTooltip("Search or Enter URL (\u{2318}L)")
-    }
-
-    // Document pages route to .blankPane(tab.id), not .editURL(tab.url), so orbit://note/<uuid> is never shown for editing; blankPaneMode(for:) is the one decision this click and Cmd+L share.
-    private func openAddressBar() {
-        env.perform(.addressBarCommandBar)
-    }
-
-
-    // Keyed by tab id, not a bare Bool, since a Bool can't say which pane's popover is open; the setter only clears the id when it is still this pane's own, so two panes can't race.
-    private var siteControlPopoverBinding: Binding<Bool> {
-        Binding(
-            get: { env.siteControlPresentedTabID == tab.id },
-            set: { isPresented in
-                if isPresented {
-                    env.siteControlPresentedTabID = tab.id
-                } else if env.siteControlPresentedTabID == tab.id {
-                    env.siteControlPresentedTabID = nil
-                }
-            }
-        )
-    }
-
-    private var siteControlButton: some View {
-        trailingIconButton(.siteControl) {
-            focusPaneIfNeeded()
-            env.siteControlPresentedTabID = tab.id
-        }
-        .popover(isPresented: siteControlPopoverBinding, arrowEdge: .bottom) {
-            SiteControlPopoverView(tab: tab)
-                .environment(\.orbitSpaceTheme, spaceTheme)
-        }
-    }
-
-    private var hasSecondaryTrailingControls: Bool {
-        paneCapabilities.allowsSplit || paneCapabilities.showsOpenInOrbit
-    }
-
-    // Narrow fallback: the split, close-pane and open-in-Orbit buttons fold into one overflow menu so the cluster never collides with the navigation cluster or the address.
-    private func overflowEntries() -> [OrbitContextMenuEntry] {
-        adoptMenuTheme()
-        var entries: [OrbitContextMenuEntry] = []
-        if paneCapabilities.allowsSplit {
-            entries += SplitLayoutOption.menuEntries(forPaneOf: tab, in: env)
-            if showsSplitClose {
-                entries.append(.divider())
-                entries.append(.item(OrbitContextMenuItem(title: "Close This Pane", systemImage: "xmark") {
-                    env.closeSplitPane(tab.id)
-                }))
-            }
-        }
-        if paneCapabilities.showsOpenInOrbit {
-            if !entries.isEmpty { entries.append(.divider()) }
-            entries.append(.item(OrbitContextMenuItem(title: "Open in Orbit", systemImage: "arrow.up.forward.app", shortcut: "\u{2318}O") {
-                env.perform(.openIntoMainWindow)
-            }))
-        }
-        return entries
-    }
-
-    private var compactTrailingCluster: some View {
+    private func compactTrailingCluster(_ palette: ToolbarPalette, holdsNavigation: Bool = false) -> some View {
         HStack(spacing: OrbitToolbarMetrics.trailingIconSpacing) {
-            siteControlButton
-            if hasSecondaryTrailingControls {
-                OrbitMenuButton(entries: overflowEntries) {
-                    ToolbarTrailingGlyph(symbol: "ellipsis", glyphSize: OrbitToolbarMetrics.trailingGlyphSize)
-                        .foregroundStyle(headerForeground)
-                }
-                .frame(width: OrbitToolbarMetrics.trailingIconSize, height: OrbitToolbarMetrics.trailingIconSize)
-                .orbitHoverHighlight(
-                    fill: headerHoverFill,
-                    cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
-                )
-                .orbitTooltip("More")
-                .accessibilityLabel("More")
+            ToolbarSiteControlButton(tab: tab, palette: palette)
+            if paneCapabilities.allowsSplit || paneCapabilities.showsOpenInOrbit {
+                ToolbarOverflowButton(tab: tab, paneCapabilities: paneCapabilities, holdsNavigation: holdsNavigation, palette: palette)
             }
         }
     }
 
-    private var trailingCluster: some View {
+    private func trailingCluster(_ palette: ToolbarPalette) -> some View {
         HStack(spacing: OrbitToolbarMetrics.trailingIconSpacing) {
-            siteControlButton
+            ToolbarSiteControlButton(tab: tab, palette: palette)
             if paneCapabilities.allowsSplit {
-                OrbitMenuButton(entries: {
-                    adoptMenuTheme()
-                    return SplitLayoutOption.menuEntries(forPaneOf: tab, in: env)
-                }) {
-                    trailingIconGlyph(.splitView)
-                }
-                .frame(width: OrbitToolbarMetrics.trailingIconSize, height: OrbitToolbarMetrics.trailingIconSize)
-                .orbitHoverHighlight(
-                    fill: headerHoverFill,
-                    cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
-                )
-                .orbitTooltip("Split View Options")
-                SplitPaneCloseControl(tab: tab, foreground: headerForeground)
+                ToolbarSplitButton(tab: tab, palette: palette)
+                SplitPaneCloseControl(tab: tab, foreground: palette.foreground)
             }
             if paneCapabilities.showsOpenInOrbit {
-                trailingIconButton(.openInOrbit) {
+                ToolbarGlyphButton(glyph: .openInOrbit, palette: palette) {
                     env.perform(.openIntoMainWindow)
                 }
                 .orbitTooltip("Open in Orbit (\u{2318}O)")
             }
         }
     }
-
-    private var showsSplitClose: Bool {
-        paneCapabilities.allowsSplit && SplitPaneCloseControl.isApplicable(to: tab, in: env)
-    }
-
-    private func trailingIconButton(_ glyph: ToolbarTrailingGlyph, action: @escaping () -> Void) -> some View {
-        OrbitNSActionButton(action: action) {
-            trailingIconGlyph(glyph)
-        }
-        .orbitHoverHighlight(
-            fill: headerHoverFill,
-            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
-        )
-    }
-
-    private func trailingIconGlyph(_ glyph: ToolbarTrailingGlyph) -> some View {
-        glyph.foregroundStyle(headerForeground)
-    }
-
 
     #if DEBUG
     private static let selfCheckLogger = Logger(subsystem: "com.orbit.browser", category: "ToolbarSelfCheck")
@@ -686,7 +480,382 @@ struct ToolbarView: View {
 
 
     private var headerDoubleClickObserver: some View {
-        HeaderDoubleClickObserver(onDoubleClick: { OrbitTitleBarDoubleClick.handle(on: NSApp.keyWindow) })
+        HeaderDoubleClickObserver(
+            onDoubleClick: { OrbitTitleBarDoubleClick.handle(on: NSApp.keyWindow) },
+            // a Little Orbit window has no switcher of its own, only the main window's environment
+            ignores: { paneCapabilities.allowsSidebarToggle && env.topTabs.covers($0) }
+        )
+    }
+}
+
+struct ToolbarSidebarButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var palette: ToolbarPalette
+    var glyphSize = OrbitToolbarMetrics.navGlyphSize
+
+    // Never focuses a pane: this acts on window-wide sidebar state, not on one pane's tab.
+    var body: some View {
+        ToolbarSymbolButton(symbol: "sidebar.left", palette: palette, glyphSize: glyphSize) { env.perform(.toggleSidebar) }
+            .orbitTooltip("Show/Hide Sidebar (\u{2318}S)")
+    }
+}
+
+struct ToolbarHistoryButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var direction: ToolbarNavDirection
+    var palette: ToolbarPalette
+
+    private var contents: (any WebContents)? { env.webContents[tab.id] }
+
+    // Reads tab.id's mirror, never env.activeTabID's, so a two-pane split can show back enabled in one pane and disabled in the other. One field rather than a whole NavigationState, so a progress tick or title change does not re-run this body.
+    private var isEnabled: Bool {
+        let navigation = env.navigationBox(for: tab.id)
+        return (direction == .back ? navigation?.canGoBack : navigation?.canGoForward) ?? false
+    }
+
+    var body: some View {
+        ToolbarNavButton(
+            symbol: direction == .back ? "chevron.left" : "chevron.right",
+            direction: direction,
+            isEnabled: isEnabled,
+            foreground: palette.foreground,
+            dimmedForeground: palette.dimmedForeground,
+            history: { contents?.sessionHistory() ?? [] },
+            onNavigate: {
+                ToolbarPane(env: env, tab: tab).focusIfNeeded()
+                if direction == .back { contents?.goBack() } else { contents?.goForward() }
+            },
+            onNavigateInNewTab: { url in
+                guard let spaceID = env.tab(tab.id)?.spaceID ?? env.activeSpace?.id else { return }
+                _ = env.openTab(url: url, in: spaceID)
+            },
+            onSelectHistory: { offset in
+                ToolbarPane(env: env, tab: tab).focusIfNeeded()
+                contents?.go(offset: offset)
+            }
+        )
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius,
+            isActive: isEnabled
+        )
+    }
+}
+
+struct ToolbarPageReloadButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var palette: ToolbarPalette
+
+    private var isLoading: Bool { env.navigationBox(for: tab.id)?.isLoading ?? false }
+
+    var body: some View {
+        ToolbarReloadButton(isLoading: isLoading, foreground: palette.foreground, hoverFill: palette.hoverFill) {
+            ToolbarPane(env: env, tab: tab).focusIfNeeded()
+            if isLoading { env.webContents[tab.id]?.stopLoading() } else { env.reloadTab(tab.id, ignoringCache: false) }
+        }
+    }
+}
+
+struct ToolbarAddress: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var palette: ToolbarPalette
+    var showsSiteProfile = false
+    var font = OrbitFont.addressIndicator
+    var textOpacity = 0.85
+    var textInset = OrbitToolbarMetrics.addressGroupHorizontalInset
+
+    @State private var toolbarSettings = ToolbarSettings.shared
+    @State private var developerModeSettings = DeveloperModeSettings.shared
+
+    private var security: SecurityLevel {
+        env.navigationBox(for: tab.id)?.security ?? NavigationState.empty.security
+    }
+
+    // OR'd with developerModeSettings.isEnabled: Arc also forces the full URL on in Developer Mode, a second and independent reason from toolbarSettings.showsFullURL, and neither flag may be folded into the other.
+    private var addressText: String? {
+        ToolbarAddressText.text(
+            for: tab.url,
+            showsFullURL: toolbarSettings.showsFullURL || developerModeSettings.isEnabled
+        )
+    }
+
+    // Explicit exclusion of document pages here, not left to fall out of SecurityLevel's .local/.unknown-to-no-glyph rule: a future change to that rule must not silently make the copy control reachable on an orbit://note/<uuid> URL.
+    private var isWebAddress: Bool {
+        addressText != nil && !OrbitInternalPageChrome.isDocumentPage(tab.url)
+    }
+
+    private var hasSecurityGlyph: Bool {
+        ToolbarSecurityGlyph.symbol(for: security) != nil
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if isWebAddress {
+                leadingControl
+            }
+            field
+            if showsSiteProfile, isWebAddress, env.store.siteProfileDropdownSiteKey(forTab: tab.id) != nil {
+                ToolbarSiteProfileButton(tab: tab, palette: palette)
+            }
+        }
+    }
+
+    private var leadingControl: some View {
+        ToolbarAddressCopyControl(
+            security: security,
+            url: tab.url,
+            foreground: palette.foreground
+        )
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius,
+            isActive: hasSecurityGlyph
+        )
+        .padding(.trailing, hasSecurityGlyph ? OrbitToolbarMetrics.addressPillGap : 0)
+    }
+
+    private var field: some View {
+        OrbitNSActionButton {
+            ToolbarPane(env: env, tab: tab).focusIfNeeded()
+            // Document pages route to .blankPane(tab.id), not .editURL(tab.url), so orbit://note/<uuid> is never shown for editing; blankPaneMode(for:) is the one decision this click and Cmd+L share.
+            env.perform(.addressBarCommandBar)
+        } label: {
+            Text(addressText ?? ToolbarAddressText.placeholder)
+                .font(font)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(palette.foreground.opacity(addressText == nil ? 0.45 : textOpacity))
+                .padding(.horizontal, textInset)
+                .frame(height: OrbitToolbarMetrics.addressCopyPillSize)
+                .contentShape(Rectangle())
+        }
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+        .orbitTooltip("Search or Enter URL (\u{2318}L)")
+    }
+}
+
+struct ToolbarSiteProfileButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var palette: ToolbarPalette
+
+    var body: some View {
+        let name = env.store.boundSiteProfile(forTab: tab.id)?.name
+            ?? env.store.siteProfileDropdownSiteKey(forTab: tab.id).map { env.store.defaultSiteProfileName(forSiteKey: $0) }
+            ?? SiteProfile.defaultName
+        OrbitMenuButton(entries: {
+            ToolbarPane(env: env, tab: tab).focusIfNeeded()
+            ToolbarPane(env: env, tab: tab).adoptMenuTheme()
+            return ToolbarContextMenu.siteProfileDropdownEntries(forTab: tab.id, in: env)
+        }) {
+            HStack(spacing: 4) {
+                Text(name)
+                    .font(OrbitFont.addressIndicator)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: OrbitToolbarMetrics.siteProfileNameMaxWidth, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(palette.foreground.opacity(0.85))
+            .padding(.horizontal, 8)
+            .frame(height: OrbitToolbarMetrics.addressCopyPillSize)
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Rectangle())
+        }
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+        .layoutPriority(1)
+        .padding(.leading, OrbitToolbarMetrics.addressPillGap)
+        .orbitTooltip("Site Profile: \(name)")
+        .accessibilityLabel("Site Profile: \(name)")
+    }
+}
+
+struct ToolbarSiteControlButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var palette: ToolbarPalette
+    var glyph = ToolbarTrailingGlyph.siteControl
+
+    private var spaceTheme: SpaceTheme? {
+        env.space(tab.spaceID)?.theme ?? env.activeSpace?.theme
+    }
+
+    // Keyed by tab id, not a bare Bool, since a Bool can't say which pane's popover is open; the setter only clears the id when it is still this pane's own, so two panes can't race.
+    private var siteControlPopoverBinding: Binding<Bool> {
+        Binding(
+            get: { env.siteControlPresentedTabID == tab.id },
+            set: { isPresented in
+                if isPresented {
+                    env.siteControlPresentedTabID = tab.id
+                } else if env.siteControlPresentedTabID == tab.id {
+                    env.siteControlPresentedTabID = nil
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        ToolbarGlyphButton(glyph: glyph, palette: palette) {
+            ToolbarPane(env: env, tab: tab).focusIfNeeded()
+            env.siteControlPresentedTabID = tab.id
+        }
+        .popover(isPresented: siteControlPopoverBinding, arrowEdge: .bottom) {
+            SiteControlPopoverView(tab: tab)
+                .environment(\.orbitSpaceTheme, spaceTheme)
+        }
+    }
+}
+
+struct ToolbarSplitButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var palette: ToolbarPalette
+    var glyph = ToolbarTrailingGlyph.splitView
+
+    var body: some View {
+        OrbitMenuButton(entries: {
+            ToolbarPane(env: env, tab: tab).adoptMenuTheme()
+            return SplitLayoutOption.menuEntries(forPaneOf: tab, in: env)
+        }) {
+            glyph.foregroundStyle(palette.foreground)
+        }
+        .frame(width: OrbitToolbarMetrics.trailingIconSize, height: OrbitToolbarMetrics.trailingIconSize)
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+        .orbitTooltip("Split View Options")
+    }
+}
+
+/// Narrow fallback: the split, close-pane and open-in-Orbit buttons, and page navigation where even that has no room, fold into one overflow menu so the cluster never collides with the navigation cluster or the address.
+struct ToolbarOverflowButton: View {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    var paneCapabilities: ToolbarPaneCapabilities = .full
+    var holdsNavigation = false
+    var palette: ToolbarPalette
+
+    var body: some View {
+        OrbitMenuButton(entries: overflowEntries) {
+            ToolbarTrailingGlyph(symbol: "ellipsis", glyphSize: OrbitToolbarMetrics.trailingGlyphSize)
+                .foregroundStyle(palette.foreground)
+        }
+        .frame(width: OrbitToolbarMetrics.trailingIconSize, height: OrbitToolbarMetrics.trailingIconSize)
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+        .orbitTooltip("More")
+        .accessibilityLabel("More")
+    }
+
+    private func overflowEntries() -> [OrbitContextMenuEntry] {
+        ToolbarPane(env: env, tab: tab).adoptMenuTheme()
+        var entries: [OrbitContextMenuEntry] = holdsNavigation ? navigationEntries() + [.divider()] : []
+        if paneCapabilities.allowsSplit {
+            entries += SplitLayoutOption.menuEntries(forPaneOf: tab, in: env)
+            if SplitPaneCloseControl.isApplicable(to: tab, in: env) {
+                entries.append(.divider())
+                entries.append(.item(OrbitContextMenuItem(title: "Close This Pane", systemImage: "xmark") {
+                    env.closeSplitPane(tab.id)
+                }))
+            }
+        }
+        if paneCapabilities.showsOpenInOrbit {
+            if !entries.isEmpty { entries.append(.divider()) }
+            entries.append(.item(OrbitContextMenuItem(title: "Open in Orbit", systemImage: "arrow.up.forward.app", shortcut: "\u{2318}O") {
+                env.perform(.openIntoMainWindow)
+            }))
+        }
+        return entries
+    }
+}
+
+private extension ToolbarOverflowButton {
+    func navigationEntries() -> [OrbitContextMenuEntry] {
+        let navigation = env.navigationBox(for: tab.id)
+        let contents = env.webContents[tab.id]
+        let isLoading = navigation?.isLoading ?? false
+        func item(_ title: String, _ symbol: String, isEnabled: Bool = true, _ action: @escaping () -> Void) -> OrbitContextMenuEntry {
+            .item(OrbitContextMenuItem(title: title, systemImage: symbol, isEnabled: isEnabled) {
+                ToolbarPane(env: env, tab: tab).focusIfNeeded()
+                action()
+            })
+        }
+        return [
+            item("Back", "chevron.left", isEnabled: navigation?.canGoBack ?? false) { contents?.goBack() },
+            item("Forward", "chevron.right", isEnabled: navigation?.canGoForward ?? false) { contents?.goForward() },
+            item(isLoading ? "Stop" : "Reload", isLoading ? "xmark" : "arrow.clockwise") {
+                if isLoading { contents?.stopLoading() } else { env.reloadTab(tab.id, ignoringCache: false) }
+            },
+        ]
+    }
+}
+
+private struct ToolbarSymbolButton: View {
+    var symbol: String
+    var palette: ToolbarPalette
+    var glyphSize = OrbitToolbarMetrics.navGlyphSize
+    var action: () -> Void
+
+    var body: some View {
+        OrbitNSActionButton(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: glyphSize, weight: .medium))
+                .frame(width: OrbitToolbarMetrics.navIconSize, height: OrbitToolbarMetrics.navIconSize)
+        }
+        .foregroundStyle(palette.foreground)
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+    }
+}
+
+private struct ToolbarGlyphButton: View {
+    var glyph: ToolbarTrailingGlyph
+    var palette: ToolbarPalette
+    var action: () -> Void
+
+    var body: some View {
+        OrbitNSActionButton(action: action) {
+            glyph.foregroundStyle(palette.foreground)
+        }
+        .orbitHoverHighlight(
+            fill: palette.hoverFill,
+            cornerRadius: OrbitToolbarMetrics.hoverHighlightCornerRadius
+        )
+    }
+}
+
+private struct ToolbarPageContextMenuModifier: ViewModifier {
+    @Environment(AppEnvironment.self) private var env
+    var tab: Tab
+    @State private var toolbarSettings = ToolbarSettings.shared
+    @State private var developerModeSettings = DeveloperModeSettings.shared
+
+    func body(content: Content) -> some View {
+        content.orbitRightClickMenu { () -> [OrbitContextMenuEntry] in
+            ToolbarPane(env: env, tab: tab).adoptMenuTheme()
+            return ToolbarContextMenu(tab: tab, settings: toolbarSettings, developerModeSettings: developerModeSettings).entries(in: env)
+        }
+    }
+}
+
+extension View {
+    func toolbarPageContextMenu(tab: Tab) -> some View {
+        modifier(ToolbarPageContextMenuModifier(tab: tab))
     }
 }
 
@@ -796,19 +965,23 @@ private struct HeaderHitTestProbe: NSViewRepresentable {
 
 private struct HeaderDoubleClickObserver: NSViewRepresentable {
     var onDoubleClick: () -> Void
+    var ignores: (NSEvent) -> Bool
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
         view.onDoubleClick = onDoubleClick
+        view.ignores = ignores
         return view
     }
 
     func updateNSView(_ nsView: ObserverView, context: Context) {
         nsView.onDoubleClick = onDoubleClick
+        nsView.ignores = ignores
     }
 
     final class ObserverView: NSView {
         var onDoubleClick: (() -> Void)?
+        var ignores: ((NSEvent) -> Bool)?
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -818,7 +991,7 @@ private struct HeaderDoubleClickObserver: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
                 guard let self, event.clickCount == 2, let window = self.window, event.window === window else { return event }
                 let locationInView = self.convert(event.locationInWindow, from: nil)
-                if self.bounds.contains(locationInView) {
+                if self.bounds.contains(locationInView), self.ignores?(event) != true {
                     self.onDoubleClick?()
                 }
                 // Never consumed.

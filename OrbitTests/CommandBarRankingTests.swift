@@ -363,6 +363,56 @@ final class CommandBarRankingTests: XCTestCase {
         }
     }
 
+    // MARK: - Opened from the tab switcher
+
+    func test_openedFromTheTabSwitcher_openTabsLeadEverythingElse() {
+        let (env, profile, home, _) = makeTwoSpaceEnvironment()
+        let tabs = (0..<6).map { index in
+            Tab(spaceID: home.id, section: .today, url: URL(string: "https://github.com/pulls/\(index)")!, title: "GitHub pull \(index)")
+        }
+        for tab in tabs { env.state.tabs[tab.id] = tab }
+        env.historyEntries = [
+            HistoryEntry(url: URL(string: "https://github.com")!, title: "GitHub", visitCount: 40, profileID: profile.id, wasTyped: true),
+        ]
+        func isTab(_ result: CommandResult) -> Bool { if case .openTab = result.kind { return true }; return false }
+
+        let results = CommandBarEngine.results(query: "github", mode: .findingTab(typing: "github", blankPane: nil), env: env, suggestions: ["github desktop"])
+        XCTAssertTrue(results.prefix(6).allSatisfy(isTab), "every matching open tab leads; got \(results.map(\.title))")
+        XCTAssertEqual(results.filter(isTab).count, 6)
+        guard results.count > 6, case .searchSuggestion("github") = results[6].kind else {
+            return XCTFail("the typed text follows the tabs; got \(results.map(\.title))")
+        }
+
+        let switcher = CommandBarMode.findingTab(typing: "github", blankPane: nil)
+        let leading = CommandBarEngine.leadingTabRowID(in: results, query: "github", mode: switcher)
+        XCTAssertEqual(leading, results.first?.id)
+        guard case .activate(let row, _) = CommandBarEngine.returnAction(results: results, chosenRowID: leading, query: "github", instant: false) else {
+            return XCTFail("Return switches to the first matching tab")
+        }
+        XCTAssertEqual(row.id, results.first?.id)
+        XCTAssertNil(CommandBarEngine.leadingTabRowID(in: results, query: "github", mode: .newTab))
+        XCTAssertNil(CommandBarEngine.leadingTabRowID(in: results, query: " ", mode: switcher))
+
+        let ordinary = CommandBarEngine.results(query: "github", mode: .newTab, env: env, suggestions: [])
+        XCTAssertFalse(ordinary.first.map(isTab) ?? true, "an ordinary bar keeps its own order")
+    }
+
+    func test_openedFromTheTabSwitcherWithNothingTyped_listsTheOtherOpenTabsFirst() {
+        let (env, _, home, other) = makeTwoSpaceEnvironment()
+        var recent = Tab(spaceID: home.id, section: .today, url: URL(string: "https://recent.example")!, title: "Recent")
+        recent.lastAccessedAt = Date()
+        var older = Tab(spaceID: home.id, section: .today, url: URL(string: "https://older.example")!, title: "Older")
+        older.lastAccessedAt = Date().addingTimeInterval(-600)
+        let current = Tab(spaceID: home.id, section: .today, url: URL(string: "https://current.example")!, title: "Current")
+        let elsewhere = Tab(spaceID: other.id, section: .today, url: URL(string: "https://elsewhere.example")!, title: "Elsewhere")
+        for tab in [recent, older, current, elsewhere] { env.state.tabs[tab.id] = tab }
+        env.activeTabID = current.id
+
+        let results = CommandBarEngine.results(query: "", mode: .findingTab(typing: "", blankPane: nil), env: env, suggestions: [])
+        XCTAssertEqual(results.prefix(2).map(\.title), ["Recent", "Older"])
+        XCTAssertFalse(results.contains { $0.title == "Current" || $0.title == "Elsewhere" })
+    }
+
     // MARK: - Return submits what was typed
 
     func test_return_typedDomainOpenInAnotherSpace_navigatesToTheTypedDomain() {

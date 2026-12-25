@@ -253,6 +253,7 @@ struct TabRowView: View, Equatable {
             forcesHoveredAppearanceForTesting: forcesHoveredAppearanceForTesting
         )
         .equatable()
+        .onMiddleClick { SidebarMiddleClick.close(tab.id, in: env) }
         .id(tab.id)
     }
 }
@@ -824,17 +825,20 @@ struct PinnedFolderRowView: View {
         .onChange(of: folder.isExpanded) { _, expanded in
             if expanded { showPreview = false }
         }
-        .orbitRightClickMenu { folderMenuEntries }
+        .orbitRightClickMenu {
+            Self.folderMenuEntries(folder, spaceID: spaceID, env: env, onRename: beginRename)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .orbitSidebarDragBegan)) { _ in
             previewTask?.cancel()
             showPreview = false
         }
     }
 
-    private var folderMenuEntries: [OrbitContextMenuEntry] {
+    static func folderMenuEntries(_ folder: Folder, spaceID: SpaceID, env: AppEnvironment, onRename: @escaping () -> Void,
+                                  openList: (() -> Void)? = nil) -> [OrbitContextMenuEntry] {
         var entries: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: "Change Icon…", systemImage: "face.smiling") {
-                Task { @MainActor in promptToChangeIcon() }
+                Task { @MainActor in promptToChangeIcon(folder, spaceID: spaceID, env: env) }
             }),
         ]
         if folder.icon != nil {
@@ -842,7 +846,7 @@ struct PinnedFolderRowView: View {
                 env.setFolderIcon(nil, isEmoji: false, forFolder: folder.id, in: spaceID)
             }))
         }
-        entries.append(.item(OrbitContextMenuItem(title: "Rename Folder", systemImage: "pencil") { beginRename() }))
+        entries.append(.item(OrbitContextMenuItem(title: "Rename Folder", systemImage: "pencil", action: onRename)))
         entries.append(.item(OrbitContextMenuItem(
             title: folder.isExpanded ? "Collapse" : "Expand",
             systemImage: folder.isExpanded ? "chevron.down" : "chevron.right"
@@ -851,7 +855,8 @@ struct PinnedFolderRowView: View {
         }))
         entries.append(.item(OrbitContextMenuItem(title: "New Folder Inside", systemImage: "folder.badge.plus") {
             env.createFolder(name: "New Folder", in: spaceID, parent: folder.id)
-            if !folder.isExpanded { env.toggleFolderExpanded(folder.id, in: spaceID) }
+            if let openList { openList() }
+            else if !folder.isExpanded { env.toggleFolderExpanded(folder.id, in: spaceID) }
         }))
         entries.append(.divider())
         entries.append(.item(OrbitContextMenuItem(title: "Ungroup (Keep Tabs)", systemImage: "rectangle.stack.badge.minus") {
@@ -860,7 +865,7 @@ struct PinnedFolderRowView: View {
         entries.append(.item(OrbitContextMenuItem(title: "Delete Folder and Tabs", systemImage: "trash", isDestructive: true) {
             env.deleteFolder(folder.id, in: spaceID, keepingChildren: false)
         }))
-        return entries
+        return openList == nil ? entries : entries.removingItems(titled: ["Expand", "Collapse"])
     }
 
     @ViewBuilder
@@ -947,7 +952,7 @@ struct PinnedFolderRowView: View {
         isRenaming = false
     }
 
-    private func promptToChangeIcon() {
+    private static func promptToChangeIcon(_ folder: Folder, spaceID: SpaceID, env: AppEnvironment) {
         let alert = NSAlert()
         alert.messageText = "Change Icon…"
         alert.informativeText = "Type an emoji, or the name of an SF Symbol such as \"tray.full\". Leave it empty to go back to the folder glyph."
@@ -1066,5 +1071,19 @@ enum FolderIconInput: Equatable {
         }
         guard NSImage(systemSymbolName: trimmed, accessibilityDescription: nil) != nil else { return .unchanged }
         return .symbol(trimmed)
+    }
+}
+
+@MainActor
+enum SidebarMiddleClick {
+    @discardableResult
+    static func close(_ id: TabID, in env: AppEnvironment) -> Bool {
+        guard let tab = env.tab(id) else { return false }
+        switch tab.section {
+        case .today: env.closeTab(id)
+        case .pinned where env.isTabOpen(id): env.closeTabKeepingBookmark(id)
+        default: return false
+        }
+        return true
     }
 }

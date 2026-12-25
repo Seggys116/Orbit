@@ -208,7 +208,11 @@ struct BrowserWindowView: View {
             }
 
             if !env.isSidebarVisible {
-                HoverRevealSidebarLayer(onHoverChanged: handleHoverEdge, onDismissIntent: handleDismissIntent)
+                if let style = env.topTabStyle {
+                    TopTabSwitcherLayer(style: style)
+                } else {
+                    HoverRevealSidebarLayer(onHoverChanged: handleHoverEdge, onDismissIntent: handleDismissIntent)
+                }
             }
         }
         .environment(spaceSwitch)
@@ -218,7 +222,7 @@ struct BrowserWindowView: View {
                 commandBarOverlay
             }
         }
-        .overlay(alignment: .topTrailing) { BackgroundTabNoticeView() }
+        .overlay { TopTabNoticeArea() }
         .orbitAnimation(OrbitMotion.standard, value: env.isSidebarVisible)
         // No ambient .animation(value: env.isSidebarHoverRevealed): every mutation already runs in an explicit withAnimation in handleHoverEdge, and an ambient one could desynchronize the panel from its content.
         .orbitAnimation(OrbitMotion.standard, value: env.isCommandBarPresented)
@@ -227,10 +231,11 @@ struct BrowserWindowView: View {
                 env.libraryModeSidebarWasHidden()
                 return
             }
-            hoverHideTask?.cancel()
-            hoverHideTask = nil
-            hoverPhase = .hidden
-            env.isSidebarHoverRevealed = false
+            resetSidebarHover()
+        }
+        .onChange(of: env.topTabStyle, initial: true) { _, style in
+            if style != nil { resetSidebarHover() }
+            env.resetTopTabs()
         }
         .onChange(of: env.activeTabID) { _, newID in
             // A click on a real page takes the new-tab spotlight with it; a blank pane keeps the bar because that pane presents it.
@@ -312,12 +317,13 @@ struct BrowserWindowView: View {
 
     private var contentColumn: some View {
         let cardInset = BorderlessSettings.shared.cardInset
+        let reservedTop = env.topTabReservedHeight
         return VStack(spacing: 0) {
             ContentCardView()
                 .commandBarAnchor(.contentRegion)
-                .environment(\.paneCardFlushEdges, BorderlessSettings.shared.flushEdges(isSidebarVisible: env.isSidebarVisible))
+                .environment(\.paneCardFlushEdges, BorderlessSettings.shared.flushEdges(isSidebarVisible: env.isSidebarVisible, reservesTop: reservedTop != nil))
                 .padding(EdgeInsets(
-                    top: cardInset,
+                    top: reservedTop ?? cardInset,
                     leading: contentCardLeadingInset,
                     bottom: cardInset,
                     trailing: cardInset
@@ -349,6 +355,13 @@ struct BrowserWindowView: View {
         """)
     }
     #endif
+
+    private func resetSidebarHover() {
+        hoverHideTask?.cancel()
+        hoverHideTask = nil
+        hoverPhase = .hidden
+        env.isSidebarHoverRevealed = false
+    }
 
     private func handleDismissIntent() {
         guard hoverPhase == .hiding else { return }
@@ -403,7 +416,8 @@ struct BrowserWindowView: View {
     private var commandBarOverlay: some View {
         CommandBarOverlay(
             anchors: commandBarAnchors,
-            passthroughLeadingWidth: commandBarSidebarPassthrough
+            passthroughLeadingWidth: commandBarSidebarPassthrough,
+            passthroughTopHeight: env.topTabStyle == .oneRow ? TopTabMetrics.rowHeight : 0
         )
     }
 

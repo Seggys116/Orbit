@@ -20,6 +20,8 @@ enum SidebarSplitRowGroup<Element>: Identifiable {
     }
 }
 
+extension SidebarSplitRowGroup: Equatable where Element: Equatable {}
+
 func groupedSidebarRows(_ tabs: [Tab], splitGroup: (TabID) -> SplitGroup?) -> [SidebarSplitRowGroup<Tab>] {
     var result: [SidebarSplitRowGroup<Tab>] = []
     var index = 0
@@ -216,6 +218,7 @@ struct SplitGroupRowView: View, Equatable {
                 hoveredPaneID = nil
             }
         }
+        .onMiddleClick { SidebarMiddleClick.close(tab.id, in: env) }
         .sidebarDragSource(dragPayload(for: tab)) {
             SidebarDragLabel(title: tab.displayTitle)
         }

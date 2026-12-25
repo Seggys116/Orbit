@@ -392,7 +392,7 @@ final class ReaderSession {
         }
         guard scheme == "http" || scheme == "https", let env else { return }
         if inBackgroundTab, let tab = env.tab(tabID) {
-            _ = env.openTab(url: url, in: tab.spaceID, activate: false)
+            _ = env.openTab(url: url, in: tab.spaceID, activate: false, onInitialDownload: .discard(returnTo: tabID, space: tab.spaceID))
             return
         }
         ReaderCoordinator.shared.close(tabID: tabID)

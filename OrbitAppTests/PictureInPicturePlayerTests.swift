@@ -189,6 +189,51 @@ final class PictureInPicturePlayerTests: XCTestCase {
         XCTAssertEqual(PictureInPicturePanel.Corner.bottomRight.anchored(size, to: old), NSPoint(x: -60, y: 100))
     }
 
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN testTheWindowStaysWhereItIsLetGoAndOpensThereAgain
+    func testTheWindowStaysWhereItIsLetGoAndOpensThereAgain() throws {
+        let keys = ["pictureInPicture.width", "pictureInPicture.spot"]
+        let saved = keys.map { OrbitDefaults.standard.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, saved) { OrbitDefaults.standard.set(value, forKey: key) } }
+        keys.forEach { OrbitDefaults.standard.removeObject(forKey: $0) }
+        let visible = try XCTUnwrap(NSScreen.main).visibleFrame
+        func wait() { RunLoop.main.run(until: Date().addingTimeInterval(0.4)) }
+
+        for spot in [CGPoint(x: 0.5, y: 0.5), CGPoint(x: 0.4, y: 0), CGPoint(x: 1, y: 1), CGPoint(x: 0.97, y: 0.04)] {
+            let panel = panel(try playback())
+            panel.present()
+            let place = PictureInPicturePanel.origin(at: spot, for: panel.frame.size, in: visible)
+            panel.setFrameOrigin(place)
+            panel.settle()
+            wait()
+            XCTAssertEqual(panel.frame.origin, place, "it moved after it was let go at \(spot)")
+            panel.dismantle()
+
+            let again = self.panel(try playback())
+            again.present()
+            XCTAssertEqual(again.frame.minX, place.x, accuracy: 1)
+            XCTAssertEqual(again.frame.minY, place.y, accuracy: 1)
+            again.dismantle()
+        }
+
+        let panel = panel(try playback())
+        defer { panel.dismantle() }
+        panel.present()
+        // nothing is to the left of the leftmost screen
+        let edge = try XCTUnwrap(NSScreen.screens.min { $0.frame.minX < $1.frame.minX }).visibleFrame
+        let height = edge.midY.rounded()
+        panel.setFrameOrigin(NSPoint(x: edge.minX - 100, y: height))
+        panel.settle()
+        wait()
+        XCTAssertEqual(panel.frame.origin, NSPoint(x: edge.minX, y: height), "only the part off the screen comes back")
+    }
+
+    func testAWindowAcrossTwoScreensIsAllOnShow() {
+        let screens = [NSRect(x: 0, y: 0, width: 1000, height: 800), NSRect(x: 1000, y: 0, width: 1000, height: 600)]
+        XCTAssertTrue(PictureInPicturePanel.isCovered(NSRect(x: 800, y: 100, width: 480, height: 270), by: screens))
+        XCTAssertFalse(PictureInPicturePanel.isCovered(NSRect(x: 800, y: 500, width: 480, height: 270), by: screens))
+        XCTAssertFalse(PictureInPicturePanel.isCovered(NSRect(x: -10, y: 100, width: 480, height: 270), by: screens))
+    }
+
     // read by eye: the controls as drawn, over grey in place of the video, which no capture can see.
     func testControlsDrawAtEverySize() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-pip", isDirectory: true)

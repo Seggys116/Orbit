@@ -25,28 +25,44 @@ enum CommandBarFieldFocus {
         editor.setSelectedRange(NSRange(location: 0, length: (editor.string as NSString).length))
     }
 
+    static func placeCaretAtEnd(in editor: NSTextView) {
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+    }
+
+    private static func isAllSelected(in editor: NSTextView) -> Bool {
+        let length = (editor.string as NSString).length
+        return length > 0 && editor.selectedRange() == NSRange(location: 0, length: length)
+    }
+
     static func selectAll() {
         NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
     }
 
     // Waits for the field editor's text to match text() so a re-present over an already-open bar doesn't select stale text.
+    // Returns the window whose field took the keyboard, or nil if none did.
+    @discardableResult
     static func claim(
         identifier: String = fieldIdentifier,
+        selectingText: Bool = true,
         yielding: @escaping () -> Bool = { false },
         showing text: @escaping () -> String,
         isFocused: @escaping () -> Bool,
         requestFocus: @escaping () -> Void
-    ) async {
+    ) async -> NSWindow? {
         // Re-presenting over an already-open bar starts out focused: the field editor is
         // already attached and interactive, so re-verifying isKeyWindow below would only be
         // re-proving something already true. Acquiring focus for the first time (e.g. right
         // after a non-activating menu panel closes) is the risky case that check exists for.
         let wasAlreadyFocused = isFocused()
         for _ in 0..<maximumAttempts {
-            if Task.isCancelled || yielding() { return }
+            if Task.isCancelled || yielding() { return nil }
             ensureAKeyWindowExists()
             requestFocus()
             focusFieldDirectly(identifier: identifier)
+            // appkit selects a field's text as the field takes the keyboard, and the next key would replace it
+            if !selectingText, isFocused(), let editor = focusedFieldEditor, editor.string == text(), isAllSelected(in: editor) {
+                placeCaretAtEnd(in: editor)
+            }
             // editor.window?.isKeyWindow is load-bearing when focus is being newly acquired,
             // not redundant with the scan order above: AppKit will assign a field editor as
             // firstResponder on a window that isn't key, but a non-key window never receives
@@ -55,11 +71,12 @@ enum CommandBarFieldFocus {
             if isFocused(), let editor = focusedFieldEditor,
                wasAlreadyFocused || editor.window?.isKeyWindow == true,
                editor.string == text() {
-                selectAll(in: editor)
-                return
+                if selectingText { selectAll(in: editor) } else { placeCaretAtEnd(in: editor) }
+                return editor.window
             }
             try? await Task.sleep(for: settleInterval)
         }
+        return nil
     }
 
     // Setting @FocusState with no key window is a no-op AppKit silently drops: a
@@ -106,5 +123,40 @@ enum CommandBarFieldFocus {
             if let found = textField(identifier: identifier, in: subview) { return found }
         }
         return nil
+    }
+}
+
+/// Holds the keys pressed after the tab switcher opened the bar and before the bar's field had the keyboard, then gives them to the field in order.
+@MainActor
+final class CommandBarTypeahead {
+    private var events: [NSEvent] = []
+    private var hasEnded = false
+
+    /// False for a shortcut, which goes where it always does.
+    func hold(_ event: NSEvent) -> Bool {
+        guard !hasEnded, event.modifierFlags.isDisjoint(with: [.command, .control]) else { return false }
+        events.append(event)
+        return true
+    }
+
+    func end() {
+        hasEnded = true
+        events = []
+    }
+
+    /// Keys that arrive meanwhile join the end, so nothing overtakes what was typed first.
+    func deliver(to window: NSWindow) async {
+        while !events.isEmpty {
+            // Return and the arrows act on the list for the text before them
+            if !Self.isText(events[0]) { try? await Task.sleep(for: CommandBarFieldFocus.settleInterval) }
+            guard !hasEnded, !events.isEmpty else { break }
+            window.sendEvent(events.removeFirst())
+        }
+        end()
+    }
+
+    private static func isText(_ event: NSEvent) -> Bool {
+        guard let scalar = event.characters?.unicodeScalars.first else { return true }
+        return !CharacterSet.controlCharacters.contains(scalar) && !(0xF700...0xF8FF).contains(scalar.value)
     }
 }

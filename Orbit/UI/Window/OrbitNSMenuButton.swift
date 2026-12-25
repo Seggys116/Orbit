@@ -159,8 +159,10 @@ final class OrbitRightClickAnchorView: NSView {
 
     static func menuTarget(at locationInWindow: NSPoint, in window: NSWindow) -> OrbitRightClickAnchorView? {
         guard !isClaimedByView(at: locationInWindow, in: window) else { return nil }
+        let shield = window.contentView?.orbitFrontmostShield(at: locationInWindow)
         return anchors.allObjects
             .filter { $0.window === window && $0.entriesProvider != nil && $0.contains(locationInWindow) }
+            .filter { anchor in shield.map(anchor.orbitIsInFront) ?? true }
             .min { $0.takesPriority(over: $1) }
     }
 

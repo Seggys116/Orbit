@@ -212,7 +212,7 @@ struct GitHubLiveFolderRowView: View {
         )
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        .orbitRightClickMenu { folderMenuEntries(config) }
+        .orbitRightClickMenu { actions.entries(config, onRename: beginRename) }
     }
 
     private var rowActivationCatcher: some View {
@@ -274,9 +274,42 @@ struct GitHubLiveFolderRowView: View {
         }
     }
 
+    private var actions: GitHubLiveFolderActions {
+        GitHubLiveFolderActions(env: env, spaceID: spaceID, store: store)
+    }
+
+    private func toggleExpanded() {
+        let expanded = config?.isExpandedOrDefault ?? true
+        withOrbitAnimation(OrbitMotion.standard) {
+            actions.mutateConfig { $0.isExpanded = !expanded }
+        }
+    }
+
+    private func beginRename() {
+        pendingNameToggleTask?.cancel()
+        pendingNameToggleTask = nil
+        draftName = config?.displayName ?? GitHubLiveFolderCopy.defaultFolderName
+        isRenaming = true
+        DispatchQueue.main.async { focused = true }
+    }
+
+    private func commitRename() {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { actions.mutateConfig { $0.name = trimmed } }
+        isRenaming = false
+    }
+
+}
+
+@MainActor
+struct GitHubLiveFolderActions {
+    let env: AppEnvironment
+    let spaceID: SpaceID
+    let store: GitHubLiveFolderStore
+
     // MARK: The folder's context menu
 
-    private func folderMenuEntries(_ config: GitHubLiveFolderConfig) -> [OrbitContextMenuEntry] {
+    func entries(_ config: GitHubLiveFolderConfig, onRename: @escaping () -> Void) -> [OrbitContextMenuEntry] {
         var flyout: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: GitHubLiveFolderCopy.lastFetch(store.lastSuccessfulFetch), isEnabled: false)),
         ]
@@ -298,7 +331,7 @@ struct GitHubLiveFolderRowView: View {
             .item(OrbitContextMenuItem(title: GitHubLiveFolderCopy.changeIcon, systemImage: "face.smiling") {
                 Task { @MainActor in promptToChangeIcon(config) }
             }),
-            .item(OrbitContextMenuItem(title: GitHubLiveFolderCopy.rename, systemImage: "pencil") { beginRename() }),
+            .item(OrbitContextMenuItem(title: GitHubLiveFolderCopy.rename, systemImage: "pencil", action: onRename)),
             .item(OrbitContextMenuItem(title: GitHubLiveFolderCopy.deleteLiveFolder, systemImage: "trash", isDestructive: true) {
                 setEnabled(false)
             }),
@@ -309,7 +342,7 @@ struct GitHubLiveFolderRowView: View {
     // MARK: Mutations
 
     // Writes the Space's persisted config and the store's mirror of it; leaving the mirror stale desyncs the store's gate from this view's row list.
-    private func mutateConfig(_ transform: (inout GitHubLiveFolderConfig) -> Void) {
+    func mutateConfig(_ transform: (inout GitHubLiveFolderConfig) -> Void) {
         var updated: GitHubLiveFolderConfig?
         env.store.mutateSpace(spaceID) { space in
             guard var config = space.githubLiveFolder else { return }
@@ -318,13 +351,6 @@ struct GitHubLiveFolderRowView: View {
             updated = config
         }
         if let updated { store.config = updated }
-    }
-
-    private func toggleExpanded() {
-        let expanded = config?.isExpandedOrDefault ?? true
-        withOrbitAnimation(OrbitMotion.standard) {
-            mutateConfig { $0.isExpanded = !expanded }
-        }
     }
 
     private func setEnabled(_ enabled: Bool) {
@@ -337,20 +363,6 @@ struct GitHubLiveFolderRowView: View {
 
     private func setFilter(reviewRequests: Bool) {
         mutateConfig { $0.showsReviewRequests = reviewRequests }
-    }
-
-    private func beginRename() {
-        pendingNameToggleTask?.cancel()
-        pendingNameToggleTask = nil
-        draftName = config?.displayName ?? GitHubLiveFolderCopy.defaultFolderName
-        isRenaming = true
-        DispatchQueue.main.async { focused = true }
-    }
-
-    private func commitRename() {
-        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { mutateConfig { $0.name = trimmed } }
-        isRenaming = false
     }
 
     // NSAlert with an accessory NSTextField, not a SwiftUI sheet: a context-menu action runs after the menu tears down, and a SwiftUI presentation triggered from there can silently fail to appear.
@@ -406,6 +418,7 @@ struct GitHubPullRequestRowView: View {
     var spaceID: SpaceID
     var theme: SpaceTheme
     var depth: Int
+    var onOpen: (() -> Void)?
 
     @State private var isHovering = false
 
@@ -461,6 +474,7 @@ struct GitHubPullRequestRowView: View {
     }
 
     private func open() {
+        onOpen?()
         _ = env.openTab(url: pullRequest.url, in: spaceID)
     }
 }

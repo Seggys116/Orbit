@@ -80,6 +80,7 @@ struct CommandBarOverlayLayout<Content: View>: View {
     var scrimOpacity: Double = 0.18
     /// Leading width that stays clickable: a scrim over the sidebar turned a tab click into "dismiss the new-tab bar" and left the blank page showing.
     var passthroughLeadingWidth: CGFloat = 0
+    var passthroughTopHeight: CGFloat = 0
     var onScrimTap: (() -> Void)?
     @ViewBuilder var content: (CGFloat) -> Content
 
@@ -89,7 +90,7 @@ struct CommandBarOverlayLayout<Content: View>: View {
             ZStack {
                 if let onScrimTap {
                     Color.clear
-                        .contentShape(CommandBarScrimShape(leadingInset: passthroughLeadingWidth))
+                        .contentShape(CommandBarScrimShape(leadingInset: passthroughLeadingWidth, topInset: passthroughTopHeight))
                         .onTapGesture(perform: onScrimTap)
                 }
 
@@ -110,7 +111,7 @@ struct CommandBarOverlayLayout<Content: View>: View {
             }
             .coordinateSpace(.named(Self.coordinateSpaceName))
         }
-        .contentShape(CommandBarScrimShape(leadingInset: passthroughLeadingWidth))
+        .contentShape(CommandBarScrimShape(leadingInset: passthroughLeadingWidth, topInset: passthroughTopHeight))
     }
 
     private func dimFlushEdges(for region: CGRect, in containerSize: CGSize) -> Edge.Set {
@@ -143,15 +144,17 @@ struct CommandBarOverlayLayout<Content: View>: View {
     }
 }
 
-/// Page clicks dismiss the bar; sidebar clicks fall through to the tab rows, which select the tab and take the bar down.
+/// Page clicks dismiss the bar; sidebar and tab row clicks fall through to the tab rows, which select the tab and take the bar down.
 struct CommandBarScrimClickCatcher: NSViewRepresentable {
     var leadingInset: CGFloat
+    var topInset: CGFloat = 0
     var excludedRect: CGRect?
     var onTap: () -> Void
 
     func makeNSView(context: Context) -> CommandBarScrimClickView {
         let view = CommandBarScrimClickView()
         view.leadingInset = leadingInset
+        view.topInset = topInset
         view.excludedRect = excludedRect
         view.onTap = onTap
         return view
@@ -159,6 +162,7 @@ struct CommandBarScrimClickCatcher: NSViewRepresentable {
 
     func updateNSView(_ nsView: CommandBarScrimClickView, context: Context) {
         nsView.leadingInset = leadingInset
+        nsView.topInset = topInset
         nsView.excludedRect = excludedRect
         nsView.onTap = onTap
     }
@@ -167,6 +171,7 @@ struct CommandBarScrimClickCatcher: NSViewRepresentable {
 // OrbitClickCatching, so OrbitWindowContentView's click recovery can find it: over the page, NSHostingView.hitTest resolves to the hosting view itself rather than to an NSView representable beneath the SwiftUI overlay, and recovery is the only path that then reaches this view.
 final class CommandBarScrimClickView: NSView, OrbitClickCatching {
     var leadingInset: CGFloat = 0
+    var topInset: CGFloat = 0
     var excludedRect: CGRect?
     var onTap: () -> Void = {}
 
@@ -175,12 +180,12 @@ final class CommandBarScrimClickView: NSView, OrbitClickCatching {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let superview else { return nil }
         let local = convert(point, from: superview)
-        guard Self.claims(local, in: bounds, leadingInset: leadingInset, excluding: excludedRect) else { return nil }
+        guard Self.claims(local, in: bounds, leadingInset: leadingInset, topInset: topInset, excluding: excludedRect) else { return nil }
         return self
     }
 
-    static func claims(_ point: CGPoint, in bounds: CGRect, leadingInset: CGFloat, excluding panel: CGRect?) -> Bool {
-        guard bounds.contains(point), point.x >= leadingInset else { return false }
+    static func claims(_ point: CGPoint, in bounds: CGRect, leadingInset: CGFloat, topInset: CGFloat = 0, excluding panel: CGRect?) -> Bool {
+        guard bounds.contains(point), point.x >= leadingInset, point.y >= topInset else { return false }
         // No panel frame yet means the layout has not run; claiming everything then would swallow clicks meant for the bar.
         guard let panel, !panel.isNull, !panel.isEmpty else { return false }
         return !panel.contains(point)
@@ -197,10 +202,12 @@ final class CommandBarScrimClickView: NSView, OrbitClickCatching {
 
 struct CommandBarScrimShape: Shape {
     var leadingInset: CGFloat
+    var topInset: CGFloat = 0
 
     func path(in rect: CGRect) -> Path {
         let inset = min(max(leadingInset, 0), rect.width)
-        return Path(CGRect(x: rect.minX + inset, y: rect.minY, width: rect.width - inset, height: rect.height))
+        let top = min(max(topInset, 0), rect.height)
+        return Path(CGRect(x: rect.minX + inset, y: rect.minY + top, width: rect.width - inset, height: rect.height - top))
     }
 }
 
@@ -211,6 +218,7 @@ struct CommandBarOverlay: View {
 
     var anchors: [CommandBarAnchorID: CGRect] = [:]
     var passthroughLeadingWidth: CGFloat = 0
+    var passthroughTopHeight: CGFloat = 0
 
     #if DEBUG
     @Environment(\.orbitScreenshotModeDragDisabled) private var screenshotModeRepresentableDisabled
@@ -232,8 +240,9 @@ struct CommandBarOverlay: View {
                 anchors: anchors
             ),
             passthroughLeadingWidth: passthroughLeadingWidth,
+            passthroughTopHeight: passthroughTopHeight,
             // Both paths dismiss, because AppKit resolves a click over the page two different ways. When the walk lands on the hosting view itself (the normal case, SwiftUI having claimed the dimmed region) only this tap sees the click; the AppKit catcher below is for the walks that resolve to it directly. dismissCommandBar() is idempotent, so a click that somehow reached both is harmless.
-            onScrimTap: { env.dismissCommandBar() }
+            onScrimTap: dismissFromScrim
         ) { width in
             CommandBarView(width: width, seededFrom: env)
         }
@@ -243,10 +252,16 @@ struct CommandBarOverlay: View {
         // ImageRenderer fills an NSViewRepresentable with an opaque overlay-sized placeholder, so a flattened render must omit the catcher.
         .background {
             if showsScrimClickCatcher {
-                CommandBarScrimClickCatcher(leadingInset: passthroughLeadingWidth, excludedRect: panelFrame, onTap: { env.dismissCommandBar() })
+                CommandBarScrimClickCatcher(leadingInset: passthroughLeadingWidth, topInset: passthroughTopHeight, excludedRect: panelFrame, onTap: dismissFromScrim)
             }
         }
         .transition(.opacity.animation(OrbitMotion.fade))
         .zIndex(10)
+    }
+
+    // the second half of a double-click on the tab index lands here while the index is still closing
+    private func dismissFromScrim() {
+        if env.topTabStyle == .tabIndex, let event = NSApp.currentEvent, env.topTabs.isDrawn(under: event) { return }
+        env.dismissCommandBar()
     }
 }

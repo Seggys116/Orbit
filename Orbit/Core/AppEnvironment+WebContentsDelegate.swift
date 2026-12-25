@@ -160,7 +160,7 @@ extension AppEnvironment: WebContentsDelegate {
             return false
         }
         guard let rule = matchingRoutingRule(for: url) else { return true }
-        let sourceTabID = tabID(for: contents) ?? UUID()
+        let sourceTabID = tabID(for: contents)
         return !applyRoutingRule(rule, url: url, sourceTabID: sourceTabID)
     }
 
@@ -200,6 +200,9 @@ extension AppEnvironment: WebContentsDelegate {
         LaunchGate.shared.pageDidCommit()
 
         guard let tabID = tabID(for: contents) else { return }
+        pendingDownloadDiscards.removeValue(forKey: tabID)
+        if (contents as? WebKitWebContents)?.hasBlankPopupDocument == true, initialDownloadActions[tabID] != nil { return }
+        initialDownloadActions.removeValue(forKey: tabID)
         TidyTabTitlesCoordinator.shared.navigationDidCommit(tabID: tabID, committedURL: url, env: self)
         tabErrors.removeValue(forKey: tabID)
         crashedTabs.remove(tabID)
@@ -227,11 +230,15 @@ extension AppEnvironment: WebContentsDelegate {
 
     func webContents(_ contents: WebContents, didFailLoading error: EngineError) {
         guard let tabID = tabID(for: contents) else { return }
-        // The refused certificate failure is the interstitial's own outcome, not a fresh problem
-        // to show a "Try Again" page for. Consumed once — a later, unrelated failure still surfaces normally.
+        pendingDownloadDiscards.removeValue(forKey: tabID)
+        // a link with no preceding page needs somewhere to show the refusal.
         if error.code == .certificateInvalid || error.code == .cancelled,
            refusedCertificateTabIDs.remove(tabID) != nil {
-            if error.code == .certificateInvalid { unwindRefusedCertificateNavigation(for: tabID) }
+            if initialDownloadActions[tabID] != nil {
+                tabErrors[tabID] = EngineError(code: .certificateInvalid, url: error.url ?? store.tab(tabID)?.url)
+            } else if error.code == .certificateInvalid {
+                unwindRefusedCertificateNavigation(for: tabID)
+            }
             return
         }
         guard error.code != .cancelled else { return }
@@ -316,7 +323,11 @@ extension AppEnvironment: WebContentsDelegate {
         case .currentTab:
             return false
         case .newForegroundTab:
-            openTab(url: request.url, in: tab.spaceID, section: .today, activate: true, siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url))
+            openTab(
+                url: request.url, in: tab.spaceID,
+                siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url),
+                onInitialDownload: .discard(returnTo: tabID, space: tab.spaceID)
+            )
             return true
         case .newBackgroundTab:
             let opened = openTab(url: request.url, in: tab.spaceID, section: .today, activate: false, siteProfileID: siteProfileToInherit(openerTabID: tabID, destination: request.url), openedFrom: tabID)
@@ -505,8 +516,6 @@ extension AppEnvironment: WebContentsDelegate {
         let allow = proceed && (problem?.isOverridable ?? false)
         pendingCertificateDecisions.removeValue(forKey: tabID)?.resume(returning: allow)
         guard !allow else { return }
-        // Nothing committed, so there is no half-loaded page to unwind — the refused navigation's
-        // own failure follows next, not a new problem to show a generic "Try Again" page for.
         refusedCertificateTabIDs.insert(tabID)
     }
 
@@ -734,6 +743,12 @@ extension AppEnvironment: WebContentsDelegate {
 
     // MARK: Downloads
 
+    enum InitialDownloadAction {
+        case discard(returnTo: TabID?, space: SpaceID?, wasNewTab: Bool = false)
+        case detached
+        case restoreNewTab
+    }
+
     func webContents(
         _ contents: WebContents,
         willBeginDownload suggestedName: String,
@@ -743,8 +758,7 @@ extension AppEnvironment: WebContentsDelegate {
         downloadID: UUID
     ) async -> URL? {
         if abandonWarmup(of: contents) { return nil }
-        let downloadsDirectory = (try? FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        let downloadsDirectory = WebKitDownloads.downloadsDirectory
         // DownloadStore.uniqueDestination directly, not a private twin — it
         // carries path-traversal sanitisation on suggestedName; security-relevant, do not reimplement.
         let destination = DownloadStore.uniqueDestination(in: downloadsDirectory, suggestedName: suggestedName)
@@ -760,15 +774,121 @@ extension AppEnvironment: WebContentsDelegate {
     func webContents(_ contents: WebContents, download id: UUID, didUpdate progress: DownloadProgress) {
         updateDownload(id: id, progress: progress)
 
+        if let tabID = tabID(for: contents) {
+            if downloadIDByTab[tabID] == id, [.completed, .cancelled, .interrupted].contains(progress.state) {
+                downloadIDByTab.removeValue(forKey: tabID)
+            }
+            if initialDownloadActions[tabID] != nil, pendingDownloadDiscards[tabID] != id,
+               (contents as? WebKitWebContents)?.navigationDownloadID == id {
+                if progress.state == .completed || (progress.state == .inProgress && progress.receivedBytes > 0) {
+                    pendingDownloadDiscards[tabID] = id
+                    checkDownloadNavigation(in: tabID, downloadID: id)
+                } else if progress.state == .cancelled || progress.state == .interrupted {
+                    if tabErrors[tabID] == nil { initialDownloadActions.removeValue(forKey: tabID) }
+                }
+            }
+        }
         guard progress.state == .completed else { return }
         let pageTitle = tabID(for: contents).flatMap { state.tabs[$0]?.title }
-        TidyDownloadsCoordinator.shared.downloadDidComplete(id: id, pageTitle: pageTitle, env: self)
+        TidyDownloadsCoordinator.shared.downloadDidComplete(id: id, pageTitle: pageTitle, env: rootEnvironment)
+    }
+
+    func resumePendingDownloadDiscards() {
+        for (id, downloadID) in pendingDownloadDiscards {
+            checkDownloadNavigation(in: id, downloadID: downloadID)
+        }
+    }
+
+    private func isEditingChrome(for id: TabID) -> Bool {
+        let popup = LittleOrbitWindowController.controller(forTab: id)
+        if popup?.addressBarModel.isPresented == true { return true }
+        if activeTabID == id, isCommandBarPresented || isFindBarPresented { return true }
+        let window = popup?.window ?? (activeTabID == id ? OrbitWindowController.window(for: self) : nil)
+        guard let pageWindow = window as? OrbitPageWindow, pageWindow.isEditingChrome else { return false }
+        pageWindow.afterChromeEditing = { [weak self] in self?.resumePendingDownloadDiscards() }
+        return true
+    }
+
+    private func checkDownloadNavigation(in id: TabID, downloadID: UUID) {
+        guard let contents = webContents[id] as? WebKitWebContents, contents.navigationDownloadID == downloadID,
+              initialDownloadActions[id] != nil, tabErrors[id] == nil, certificateProblems[id] == nil else {
+            pendingDownloadDiscards.removeValue(forKey: id)
+            return
+        }
+        guard !isEditingChrome(for: id) else { return }
+        guard contents.hasBlankPopupDocument else {
+            finishDownloadNavigation(in: id)
+            return
+        }
+        Task { @MainActor [weak self, weak contents] in
+            guard let contents else { return }
+            let empty = await contents.blankPopupIsEmpty()
+            guard let self, self.pendingDownloadDiscards[id] == downloadID,
+                  self.webContents[id] === contents, contents.navigationDownloadID == downloadID else { return }
+            guard empty else {
+                self.initialDownloadActions.removeValue(forKey: id)
+                self.pendingDownloadDiscards.removeValue(forKey: id)
+                return
+            }
+            if !self.isEditingChrome(for: id) { self.finishDownloadNavigation(in: id) }
+        }
+    }
+
+    private func finishDownloadNavigation(in id: TabID) {
+        pendingDownloadDiscards.removeValue(forKey: id)
+        guard let action = initialDownloadActions.removeValue(forKey: id),
+              let tab = store.tab(id), tab.section == .today, tab.splitGroupID == nil,
+              !favorites(for: tab.spaceID).contains(where: { $0.liveTabID == id })
+        else { return }
+        switch action {
+        case .restoreNewTab:
+            if !NewTabPageModel.isNewTabPage(tab) { loadInTab(id, url: NewTabPageModel.url) }
+            discardNewTabPageIfAbandoned(id)
+        case .detached:
+            if PeekState.shared.previewTabID == id {
+                PeekState.shared.dismiss()
+            } else {
+                LittleOrbitWindowController.closeWindow(forTab: id)
+            }
+        case let .discard(returnTo, previousSpace, wasNewTab):
+            let selected = activeTabID == id
+            for environment in [self, rootEnvironment] + OrbitWindowController.openEnvironments where environment.store === store {
+                for (child, target) in environment.initialDownloadActions {
+                    if case .discard(let parent, _, _) = target, parent == id {
+                        environment.initialDownloadActions[child] = action
+                    }
+                }
+            }
+            replaceIndependentDownloadSelection(id, in: tab.spaceID, returnTo: returnTo)
+            unviewedTabs.closed(id)
+            releaseWebContents(for: id, keepingSessionState: false)
+            removeNavigationState(for: id)
+            PaneHeaderColorResolver.shared.forget(tab: id)
+            store.discardTab(id)
+            guard selected else { return }
+            if let returnTo, let previous = store.tab(returnTo), previous.section != .archived,
+               previous.spaceID == previousSpace, otherEnvironmentDisplaying(returnTo) == nil,
+               !isTornOffWindowSession || previous.spaceID == tab.spaceID {
+                activateTab(returnTo)
+            } else if let previousSpace, previousSpace != tab.spaceID, space(previousSpace) != nil, !isTornOffWindowSession {
+                selectSpace(previousSpace, animated: false)
+            } else if wasNewTab, previousSpace == tab.spaceID {
+                openNewTabPage()
+            } else if let successor = activeTabID {
+                activateTab(successor)
+            } else {
+                syncExtensionActiveTab()
+                if isTornOffWindowSession { OrbitWindowController.controller(for: self)?.window?.close() }
+            }
+        }
     }
 
     // MARK: Process health
 
     func webContentsDidCrash(_ contents: WebContents) {
         guard let tabID = tabID(for: contents) else { return }
+        pendingDownloadDiscards.removeValue(forKey: tabID)
+        initialDownloadActions.removeValue(forKey: tabID)
         crashedTabs.insert(tabID)
     }
 
@@ -789,11 +909,11 @@ extension AppEnvironment: WebContentsDelegate {
         if let window = OrbitWindowController.frontmostStandardEnvironment, window !== self {
             return window.handleExternalOpen(url: url)
         }
-        if let rule = matchingRoutingRule(for: url), applyRoutingRule(rule, url: url, sourceTabID: UUID()) {
+        if let rule = matchingRoutingRule(for: url), applyRoutingRule(rule, url: url, sourceTabID: nil) {
             return revealBrowserWindow(unlessOpenedIn: rule.destination)
         }
         let fallback = RoutingRule(pattern: "", destination: RoutingDefaults.destination)
-        if applyRoutingRule(fallback, url: url, sourceTabID: UUID()) {
+        if applyRoutingRule(fallback, url: url, sourceTabID: nil) {
             return revealBrowserWindow(unlessOpenedIn: fallback.destination)
         }
         LittleOrbitWindowController.open(url: url)
@@ -838,13 +958,19 @@ extension AppEnvironment: WebContentsDelegate {
     }
 
     @discardableResult
-    private func applyRoutingRule(_ rule: RoutingRule, url: URL, sourceTabID: TabID) -> Bool {
+    private func applyRoutingRule(_ rule: RoutingRule, url: URL, sourceTabID: TabID?) -> Bool {
+        let returnTo = sourceTabID ?? activeTabID
+        let previous = returnTo.flatMap { store.tab($0) }
+        let action = InitialDownloadAction.discard(
+            returnTo: returnTo, space: previous?.spaceID ?? activeSpace?.id,
+            wasNewTab: previous.map(NewTabPageModel.isUnlisted) == true
+        )
         switch rule.destination {
         case .space(let spaceID):
             // A Space named by a rule can have been deleted since — report
             // "not applied" so the caller falls back rather than parking the tab against a dead id.
             guard space(spaceID) != nil else { return false }
-            openTab(url: url, in: spaceID, section: .today, activate: true)
+            openTab(url: url, in: spaceID, onInitialDownload: action)
             return true
         case .profile:
             return false // No dedicated window-per-profile model yet; fall through.
@@ -857,7 +983,7 @@ extension AppEnvironment: WebContentsDelegate {
             return true
         case .mostRecentSpace:
             guard let spaceID = activeSpace?.id ?? spaces.first?.id else { return false }
-            openTab(url: url, in: spaceID, section: .today, activate: true)
+            openTab(url: url, in: spaceID, onInitialDownload: action)
             return true
         }
     }

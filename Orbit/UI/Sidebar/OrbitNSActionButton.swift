@@ -111,13 +111,14 @@ struct OrbitNSActionButton<Label: View>: View {
     init(
         onClickCount: @escaping (Int) -> Void,
         onPress: (() -> Void)? = nil,
+        hitContains: ((CGRect, CGPoint) -> Bool)? = nil,
         firesOnRelease: Bool = false,
         @ViewBuilder label: @escaping () -> Label
     ) {
         self.action = nil
         self.clickCountAction = onClickCount
         self.pressAction = onPress
-        self.hitContains = nil
+        self.hitContains = hitContains
         self.firesOnRelease = firesOnRelease
         self.label = label
     }
@@ -140,5 +141,73 @@ struct OrbitNSActionButton<Label: View>: View {
         #else
         OrbitNSActionButtonCatcher(action: action, clickCountAction: clickCountAction, pressAction: pressAction, hitContains: hitContains, firesOnRelease: firesOnRelease)
         #endif
+    }
+}
+
+extension View {
+    func onMiddleClick(_ action: @escaping () -> Void) -> some View {
+        overlay { SidebarInteractiveSurface { MiddleClickCatcher(action: action) } }
+    }
+}
+
+struct SidebarInteractiveSurface<Surface: View>: View {
+    @ViewBuilder var surface: () -> Surface
+
+    #if DEBUG
+    @Environment(\.orbitScreenshotModeDragDisabled) private var rendering
+    #endif
+
+    var body: some View {
+        #if DEBUG
+        if !rendering { surface() }
+        #else
+        surface()
+        #endif
+    }
+}
+
+private struct MiddleClickCatcher: NSViewRepresentable {
+    var action: () -> Void
+
+    func makeNSView(context: Context) -> MiddleClickView { MiddleClickView() }
+    func updateNSView(_ view: MiddleClickView, context: Context) { view.action = action }
+}
+
+final class MiddleClickView: NSView, OrbitClickCatching {
+    var action: (() -> Void)?
+    private var pressed = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    static func accepts(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .otherMouseDown || event.type == .otherMouseUp else { return false }
+        return event.buttonNumber == 2
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard Self.accepts(NSApp.currentEvent), !isHiddenOrHasHiddenAncestor,
+              let superview, covers(convert(point, from: superview)) else { return nil }
+        return self
+    }
+
+    // visibleRect alone reaches past the bounds of a view that does not clip
+    private func covers(_ point: NSPoint) -> Bool { bounds.contains(point) && visibleRect.contains(point) }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        pressed = false
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard Self.accepts(event) else { return super.otherMouseDown(with: event) }
+        pressed = true
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard Self.accepts(event) else { return super.otherMouseUp(with: event) }
+        defer { pressed = false }
+        guard pressed, let window, event.window === window, !isHiddenOrHasHiddenAncestor,
+              covers(convert(event.locationInWindow, from: nil)) else { return }
+        action?()
     }
 }

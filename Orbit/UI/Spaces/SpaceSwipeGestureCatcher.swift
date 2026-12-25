@@ -5,6 +5,7 @@ struct SpaceSwipeGestureCatcher: NSViewRepresentable {
     var onBegin: () -> Void
     var onChange: (CGFloat) -> Void
     var onEnd: (CGFloat, CGFloat) -> Void
+    var yields: (CGPoint) -> Bool = { _ in false }
 
     // hitTest returns nil: a bare NSView otherwise swallows every
     // click/drag inside this frame regardless of the .scrollWheel monitor's
@@ -30,6 +31,7 @@ struct SpaceSwipeGestureCatcher: NSViewRepresentable {
         context.coordinator.onBegin = onBegin
         context.coordinator.onChange = onChange
         context.coordinator.onEnd = onEnd
+        context.coordinator.yields = yields
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -45,6 +47,7 @@ struct SpaceSwipeGestureCatcher: NSViewRepresentable {
         var onBegin: () -> Void
         var onChange: (CGFloat) -> Void
         var onEnd: (CGFloat, CGFloat) -> Void
+        var yields: (CGPoint) -> Bool = { _ in false }
 
         private weak var view: NSView?
         private var monitor: Any?
@@ -155,7 +158,8 @@ struct SpaceSwipeGestureCatcher: NSViewRepresentable {
 
         private func isInsideCatcher(_ event: NSEvent) -> Bool {
             guard let view, view.window != nil else { return false }
-            return view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+            let point = view.convert(event.locationInWindow, from: nil)
+            return view.bounds.contains(point) && !yields(point)
         }
 
         private func process(_ event: NSEvent) -> NSEvent? {

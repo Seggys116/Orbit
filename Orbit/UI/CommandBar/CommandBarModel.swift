@@ -8,17 +8,21 @@ enum CommandBarMode: Equatable {
     case chatGPT
     // Carries the target TabID rather than relying on env.activeTabID: a blank pane that is not the focused one still gets its own page.
     case blankPane(TabID)
+    // Opened from the tab switcher: the text is already typed and open tabs lead the list. blankPane is the empty tab to fill, if one is showing.
+    case findingTab(typing: String, blankPane: TabID?)
 
     var initialQuery: String {
         switch self {
         case .newTab, .chatGPT, .blankPane: return ""
         case .editURL(let url): return url?.absoluteString ?? ""
+        case .findingTab(let text, _): return text
         }
     }
 
     var targetTabID: TabID? {
         switch self {
         case .blankPane(let tabID): return tabID
+        case .findingTab(_, let blankPane): return blankPane
         case .newTab, .chatGPT, .editURL: return nil
         }
     }
@@ -26,6 +30,11 @@ enum CommandBarMode: Equatable {
     /// True when the bar was opened by clicking a tab's own address: the user is rewriting that tab's URL, so the row for what they typed leads the list unconditionally.
     var editsCurrentPage: Bool {
         if case .editURL = self { return true }
+        return false
+    }
+
+    var ranksOpenTabsFirst: Bool {
+        if case .findingTab = self { return true }
         return false
     }
 }
@@ -217,9 +226,12 @@ nonisolated enum CommandBarEngine {
         static let siteRootMargin: Double = 0.01
         // Added when the query is exactly the site's name ("x" for x.com), so that site's root also leads other sites that merely contain the text and are more frecent.
         static let exactSiteBonus: Double = 40
+        // Clears every other score, for a bar opened from the tab switcher.
+        static let openTabsFirst: Double = 1000
     }
 
     private static let historyRowBudget = 8
+    private static let emptyStateTabLimit = 6
     // Site root rows share historyRowBudget with ordinary history rows; this caps how many of those slots they can take.
     private static let siteRootRowLimit = 2
 
@@ -300,7 +312,7 @@ nonisolated enum CommandBarEngine {
         }
 
         if trimmed.isEmpty {
-            return emptyStateResults(env: env)
+            return emptyStateResults(env: env, listsOpenTabs: mode.ranksOpenTabsFirst)
         }
 
         // The synchronous entry point: env.historyResults has already blended and capped the candidates, so they go in as the pre-ranked "indexed" list.
@@ -343,6 +355,7 @@ nonisolated enum CommandBarEngine {
         var historyIndexed: [PreparedHistoryEntry]
         var historyCached: [PreparedHistoryEntry]
         var now: Date
+        var ranksOpenTabsFirst = false
     }
 
     /// The tab, favourite and history rows, ranked and capped.
@@ -421,7 +434,8 @@ nonisolated enum CommandBarEngine {
             favorites: favorites,
             historyIndexed: historyIndexed,
             historyCached: historyCached,
-            now: now
+            now: now,
+            ranksOpenTabsFirst: mode.ranksOpenTabsFirst
         )
         return Plan(request: request, head: head, searchEngine: searchEngine, editsCurrentPage: mode.editsCurrentPage)
     }
@@ -438,18 +452,8 @@ nonisolated enum CommandBarEngine {
             let fields = preparedFields(title: title, url: tab.url).search
             guard let score = FuzzyMatcher.matchQuery(query, in: fields, strictness: .substring) else { continue }
             claimedDestinations.insert(dedupeKey(for: tab.url))
-            let host = tab.url.host() ?? tab.url.absoluteString
-            items.append(CommandResult(
-                id: "tab-\(tab.id)",
-                kind: .openTab(tab.id),
-                title: title,
-                subtitle: host,
-                symbolName: "square.on.square",
-                // +30 lets an open tab outrank suggestions and actions; history and favourites still lead it (see the clamp below).
-                score: score + 30,
-                faviconURL: tab.faviconURL ?? faviconGuessURL(for: tab.url),
-                faviconHost: host
-            ))
+            // +30 lets an open tab outrank suggestions and actions; history and favourites still lead it (see the clamp below).
+            items.append(openTabRow(tab, score: score + 30 + (request.ranksOpenTabsFirst ? PriorityScore.openTabsFirst : 0)))
         }
 
         // De-duplicated by destination, not by id: favourites are mirrored across every Space of a Profile, each mirror with its own fresh id, so an id-only check let one favourite appear as several identical rows.
@@ -515,7 +519,7 @@ nonisolated enum CommandBarEngine {
                 continue
             }
         }
-        if let tabCeiling = [bestHistoryScore, bestFavoriteScore].compactMap({ $0 }).min() {
+        if !request.ranksOpenTabsFirst, let tabCeiling = [bestHistoryScore, bestFavoriteScore].compactMap({ $0 }).min() {
             for index in items.indices {
                 switch items[index].kind {
                 case .openTab, .pinnedTab:
@@ -549,6 +553,9 @@ nonisolated enum CommandBarEngine {
             items.append(CommandResult(id: "suggest-\(suggestion)", kind: .searchSuggestion(suggestion), title: suggestion, subtitle: "Search \(plan.searchEngine.displayName)", symbolName: "magnifyingglass", score: PriorityScore.networkSuggestion))
         }
 
+        if plan.request.ranksOpenTabsFirst {
+            return verbatimRowsAfterOpenTabs(in: limitingRepeatedPages(in: items.sorted { $0.score > $1.score }, limitsTabsPerHost: false), query: trimmed)
+        }
         return pinningVerbatimRows(in: limitingRepeatedPages(in: items.sorted { $0.score > $1.score }), query: trimmed, typedURL: plan.request.typedURL, atTop: plan.editsCurrentPage)
     }
 
@@ -598,6 +605,20 @@ nonisolated enum CommandBarEngine {
         return results
     }
 
+    private static func openTabRow(_ tab: Tab, score: Double) -> CommandResult {
+        let host = tab.url.host() ?? tab.url.absoluteString
+        return CommandResult(
+            id: "tab-\(tab.id)",
+            kind: .openTab(tab.id),
+            title: tab.displayTitle,
+            subtitle: host,
+            symbolName: "square.on.square",
+            score: score,
+            faviconURL: tab.faviconURL ?? faviconGuessURL(for: tab.url),
+            faviconHost: host
+        )
+    }
+
     private static func historyRow(_ prepared: PreparedHistoryEntry, score: Double) -> CommandResult {
         let entry = prepared.entry
         return CommandResult(
@@ -618,14 +639,14 @@ nonisolated enum CommandBarEngine {
     private static let openTabRowsPerHostLimit = 4
 
     // Best-first input. Keeps the first row for each (host, title): seventeen pages all called "Settings" on one site are one useful answer, not seventeen. Then caps each host's open-tab rows at openTabRowsPerHostLimit. Site-root rows are never dropped, and rows that are not pages (the typed address, searches, actions) are untouched.
-    static func limitingRepeatedPages(in results: [CommandResult]) -> [CommandResult] {
+    static func limitingRepeatedPages(in results: [CommandResult], limitsTabsPerHost: Bool = true) -> [CommandResult] {
         var seenTitles = Set<String>()
         var tabRowsPerHost: [String: Int] = [:]
         return results.filter { result in
             guard let page = pageIdentity(of: result) else { return true }
             if isSiteRootRow(result) { return true }
             guard seenTitles.insert(page.host + "\u{1}" + page.title).inserted else { return false }
-            guard isOpenTabRow(result) else { return true }
+            guard limitsTabsPerHost, isOpenTabRow(result) else { return true }
             let count = tabRowsPerHost[page.host, default: 0]
             guard count < openTabRowsPerHostLimit else { return false }
             tabRowsPerHost[page.host] = count + 1
@@ -743,6 +764,13 @@ nonisolated enum CommandBarEngine {
         return results.firstIndex { isVerbatimRow($0, query: trimmed) } ?? 0
     }
 
+    /// The open tab Return switches to in a bar opened from the tab switcher, when one matches what was typed.
+    static func leadingTabRowID(in results: [CommandResult], query: String, mode: CommandBarMode) -> String? {
+        guard mode.ranksOpenTabsFirst, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let first = results.first, isOpenTabRow(first) else { return nil }
+        return first.id
+    }
+
     /// Where submitted text goes outside Site Search: the address when the text is one, otherwise a search with the configured engine.
     @MainActor
     static func typedTextDestination(_ text: String, searchEngine: SearchEngine) -> URL? {
@@ -786,6 +814,16 @@ nonisolated enum CommandBarEngine {
         }()
         remaining.insert(contentsOf: block, at: atTop || typedAddressLeads || leadsWithPathOnlyMatch ? 0 : min(verbatimIndex, 1))
         return remaining
+    }
+
+    private static func verbatimRowsAfterOpenTabs(in results: [CommandResult], query: String) -> [CommandResult] {
+        func isTypedText(_ result: CommandResult) -> Bool {
+            if case .chatGPTAsk = result.kind { return true }
+            return isVerbatimRow(result, query: query)
+        }
+        let tabs = results.filter(isOpenTabRow)
+        let typed = results.filter(isTypedText).sorted { isVerbatimRow($0, query: query) && !isVerbatimRow($1, query: query) }
+        return tabs + typed + results.filter { !isOpenTabRow($0) && !isTypedText($0) }
     }
 
     // "www." dropped, port kept: localhost:3000 and localhost:30001 are different hosts, and the second continues the first.
@@ -874,8 +912,14 @@ nonisolated enum CommandBarEngine {
     }
 
     @MainActor
-    private static func emptyStateResults(env: AppEnvironment) -> [CommandResult] {
+    private static func emptyStateResults(env: AppEnvironment, listsOpenTabs: Bool) -> [CommandResult] {
         var items: [CommandResult] = []
+        if listsOpenTabs, let spaceID = env.activeSpace?.id {
+            let others = env.state.tabs.values
+                .filter { $0.spaceID == spaceID && $0.section != .archived && $0.id != env.activeTabID && $0.url.scheme != "orbit" }
+                .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
+            items += others.prefix(emptyStateTabLimit).map { openTabRow($0, score: 0) }
+        }
         for entry in env.historyResults(matching: "", limit: 6) {
             items.append(CommandResult(
                 id: "recent-\(entry.id)",

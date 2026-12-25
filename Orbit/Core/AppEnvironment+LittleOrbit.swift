@@ -7,6 +7,7 @@ extension AppEnvironment {
         let spaceID = activeSpace?.id ?? state.spaces.first?.id ?? UUID()
         let tab = Tab(spaceID: spaceID, section: .today, url: url)
         state.tabs[tab.id] = tab
+        if !NewTabPageModel.isNewTabPage(tab) { initialDownloadActions[tab.id] = .detached }
         materializeWebContents(for: tab.id, url: url)
         return tab.id
     }
@@ -22,6 +23,7 @@ extension AppEnvironment {
 
     func promoteDetachedTabToMainWindow(_ id: TabID, destinationSpaceID: SpaceID? = nil) {
         guard var tab = state.tabs[id] else { return }
+        initialDownloadActions.removeValue(forKey: id)
         let destination = destinationSpaceID ?? activeSpace?.id ?? tab.spaceID
         tab.spaceID = destination
         tab.section = .today

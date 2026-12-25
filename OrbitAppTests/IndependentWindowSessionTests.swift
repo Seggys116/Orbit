@@ -128,6 +128,37 @@ final class IndependentWindowSessionTests: XCTestCase {
         XCTAssertNotEqual(second.activeTabID, pageB)
     }
 
+    func test_sweepingOneWindowKeepsTheNewTabPageAnotherWindowIsShowing() {
+        let second = openSecondWindow()
+        let shown = second.openTab(url: NewTabPageModel.url, in: spaceID)
+        XCTAssertEqual(second.activeTabID, shown)
+        XCTAssertEqual(first.activeTabID, pageA)
+        let stray = first.openTab(url: NewTabPageModel.url, in: spaceID, section: .today, activate: false)
+
+        first.sweepAbandonedNewTabPages(in: spaceID)
+
+        XCTAssertNotNil(first.tab(shown), "the first window deleted the page the second is showing")
+        XCTAssertEqual(second.activeTabID, shown)
+        XCTAssertNil(first.tab(stray), "a page no window shows is still swept")
+    }
+
+    func test_leavingANewTabPageKeepsItForAnotherWindowThatStillHasItSelected() {
+        let second = openSecondWindow()
+        let shared = second.openTab(url: NewTabPageModel.url, in: spaceID)
+        let other = first.store.createSpace(name: "Work", icon: "circle", iconIsEmoji: false, theme: SpaceTheme(), profileID: first.state.profiles[0].id, activate: false)
+        second.selectSpace(other, animated: false)
+        first.activateTab(shared)
+        XCTAssertEqual(first.activeTabID, shared)
+
+        first.activateTab(pageA)
+
+        XCTAssertNotNil(first.tab(shared), "the first window deleted the page the second goes back to")
+        second.selectSpace(spaceID, animated: false)
+        XCTAssertEqual(second.activeTabID, shared)
+        second.activateTab(pageB)
+        XCTAssertNil(first.tab(shared), "a page no window has selected is still discarded")
+    }
+
     func test_eachWindowKeepsItsOwnSpace() {
         let second = openSecondWindow()
         let other = first.store.createSpace(name: "Work", icon: "circle", iconIsEmoji: false, theme: SpaceTheme(), profileID: first.state.profiles[0].id, activate: false)

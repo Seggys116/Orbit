@@ -338,6 +338,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     let session: EngineSession
     weak var delegate: WebContentsDelegate?
     var navigationState = NavigationState()
+    private(set) var navigationDownloadID: UUID?
+    private let wasOpenedByPage: Bool
+    private(set) var hasBlankPopupDocument = false
     var mediaState = MediaState.idle {
         didSet {
             guard oldValue.isPictureInPictureActive != mediaState.isPictureInPictureActive else { return }
@@ -388,6 +391,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     ) {
         self.engine = engine
         self.webKitSession = session
+        self.wasOpenedByPage = supplied != nil
         self.session = session
         let bridge = WebKitScriptBridge()
         self.scriptBridge = bridge
@@ -422,6 +426,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         setPreferredColorScheme(AppearanceSettings.shared.engineColorScheme)
         if let initialURL {
             navigationState.url = initialURL
+            hasBlankPopupDocument = wasOpenedByPage && initialURL.absoluteString == "about:blank"
         }
     }
 
@@ -500,6 +505,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     private func start(_ request: URLRequest, reloadsCommittedPage: Bool) {
         guard !isClosed, let url = request.url else { return }
+        navigationDownloadID = nil
         extras.reloadAfterRestore = false
         awaitingRestoredPage = false
         // Scripts changed earlier in this turn are coalesced; they must be in place before this navigation starts.
@@ -1242,6 +1248,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navigationDownloadID = nil
         extras.redirectedLoadURL = nil
         LoadRecovery.shared.forget(id)
         passwordNavigationStarted()
@@ -1260,6 +1267,8 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        navigationDownloadID = nil
+        hasBlankPopupDocument = wasOpenedByPage && webView.url?.absoluteString == "about:blank"
         passwordNavigationCommitted()
         navigationState.canGoBack = webView.canGoBack
         navigationState.canGoForward = webView.canGoForward
@@ -1424,13 +1433,28 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         }
     }
 
+    func blankPopupIsEmpty() async -> Bool {
+        let script = """
+            location.href === 'about:blank' && !document.title.trim() && !!document.body &&
+            !document.body.textContent.trim() && !document.body.childElementCount
+            """
+        do {
+            return try await evaluateJavaScript(script, inIsolatedWorld: true) as? Bool == true
+        } catch {
+            Self.logger.debug("could not check blank popup contents: \(error.localizedDescription, privacy: .private)")
+            return false
+        }
+    }
+
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        WebKitDownloads.shared.adopt(download, owner: self, sourceURL: navigationResponse.response.url)
+        let id = WebKitDownloads.shared.adopt(download, owner: self, sourceURL: navigationResponse.response.url)
+        if navigationResponse.isForMainFrame { navigationDownloadID = id }
         settleAfterDownloadHandoff()
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        WebKitDownloads.shared.adopt(download, owner: self, sourceURL: navigationAction.request.url)
+        let id = WebKitDownloads.shared.adopt(download, owner: self, sourceURL: navigationAction.request.url)
+        if navigationAction.targetFrame?.isMainFrame != false { navigationDownloadID = id }
         settleAfterDownloadHandoff()
     }
 

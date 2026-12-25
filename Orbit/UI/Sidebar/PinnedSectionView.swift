@@ -60,59 +60,8 @@ struct PinnedSectionView: View {
         }
     }
 
-    // OrbitMotion.reorder, not .interactive: interactiveSpring is tuned for tracking a pointer that is still moving, and a drop is a settle. It left rows lagging behind the release.
     private func handleInsertion(_ payload: SidebarDragPayload, _ insertion: DropInsertion) {
-        withOrbitAnimation(OrbitMotion.reorder) {
-            // A .favorite payload's nodeID is a Favorite.id, never a TabID; resolvedTab(forFavorite:in:) resolves it.
-            let resolvedNodeID: UUID
-            var needsPin = false
-            switch payload.kind {
-            case .todayTab:
-                resolvedNodeID = payload.nodeID
-                needsPin = true
-            case .favorite:
-                guard let tabID = env.resolvedTab(forFavorite: payload.nodeID, in: spaceID) else { return }
-                resolvedNodeID = tabID
-                needsPin = true
-            case .pinnedNode:
-                resolvedNodeID = payload.nodeID
-                // moveNode is scoped to this spaceID's own tree; a payload.spaceID from a different Space silently no-ops unless routed through pinTab instead.
-                needsPin = payload.spaceID != spaceID
-            }
-
-            // a tab in a split carries the whole split, so the row moves as one instead of leaving its other panes behind
-            let block = payload.kind == .favorite ? [resolvedNodeID] : env.splitBlock(of: resolvedNodeID)
-
-            switch insertion {
-            case .before(let targetID):
-                env.placePinnedBlock(block, at: .before(targetID), pinning: needsPin, in: spaceID)
-            case .after(let targetID):
-                env.placePinnedBlock(block, at: .after(targetID), pinning: needsPin, in: spaceID)
-            case .insideFolder(let folderID):
-                env.placePinnedBlock(block, at: .insideFolder(folderID), pinning: needsPin, in: spaceID)
-            case .groupingWithSibling(let targetID, _):
-                // groupIntoNewFolder's moveNode no-ops on a node not yet in the tree, so an unpinned node must be pinned first.
-                if needsPin {
-                    env.pinTab(resolvedNodeID, toParent: nil, atIndex: .max, in: spaceID)
-                }
-                groupIntoNewFolder(dragging: resolvedNodeID, onto: targetID)
-            }
-        }
-    }
-
-    private func groupIntoNewFolder(dragging draggedID: UUID, onto targetID: UUID) {
-        guard draggedID != targetID else { return }
-        guard !PinnedNodeTree.isDescendant(targetID, ofOrEqualTo: draggedID, in: nodes) else { return }
-        guard let location = PinnedTreeLocation.locate(targetID, in: nodes) else { return }
-
-        env.groupIntoNewFolder(
-            name: "New Folder",
-            firstID: targetID,
-            secondID: draggedID,
-            parent: location.parent,
-            atIndex: location.index,
-            in: spaceID
-        )
+        SidebarInsertion.applyPinned(payload, insertion, in: spaceID, env: env)
     }
 }
 

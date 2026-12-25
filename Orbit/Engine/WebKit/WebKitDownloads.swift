@@ -80,6 +80,7 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
     private final class Entry {
         let id: UUID
         weak var owner: WebKitWebContents?
+        weak var reportingEnvironment: AppEnvironment?
         let dataStore: WKWebsiteDataStore
         let userAgent: String?
         let options: ExtensionOptions?
@@ -136,13 +137,15 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
 
     // MARK: - Adoption
 
-    func adopt(_ download: WKDownload, owner: WebKitWebContents, sourceURL: URL?) {
+    @discardableResult
+    func adopt(_ download: WKDownload, owner: WebKitWebContents, sourceURL: URL?, id: UUID = UUID()) -> UUID {
         let entry = Entry(
-            id: UUID(), owner: owner, dataStore: owner.webView.configuration.websiteDataStore,
+            id: id, owner: owner, dataStore: owner.webView.configuration.websiteDataStore,
             userAgent: owner.webView.customUserAgent, options: nil
         )
         entry.sourceURL = sourceURL ?? download.originalRequest?.url
         attach(download, to: entry)
+        return entry.id
     }
 
     private func attach(_ download: WKDownload, to entry: Entry) {
@@ -369,6 +372,13 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
                 continuation.resume(throwing: WebKitDownloadError("Download failed: \(error.localizedDescription)"))
                 return
             }
+            if entry.receivedBytes == 0, entries[entry.id] === entry,
+               let owner = entry.owner, !owner.isClosed, owner.navigationDownloadID == entry.id,
+               owner.webView.backForwardList.currentItem == nil {
+                owner.delegate?.webContents(owner, didFailLoading: EngineError(
+                    code: .unknown, url: entry.sourceURL, underlyingDescription: error.localizedDescription
+                ))
+            }
             guard entry.destination != nil else {
                 entries.removeValue(forKey: entry.id)
                 return
@@ -400,10 +410,12 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
         let destination = await delegate.webContents(
             owner, willBeginDownload: suggestedFilename, mimeType: mime, totalBytes: total, sourceURL: sourceURL, downloadID: entry.id
         )
+        guard entries[entry.id] === entry, entry.intent == .none else { return nil }
         guard let destination else {
             entries.removeValue(forKey: entry.id)
             return nil
         }
+        entry.reportingEnvironment = (owner.delegate as? AppEnvironment)?.rootEnvironment
         return commit(entry, destination: destination)
     }
 
@@ -595,7 +607,7 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
             delegate.webContents(owner, download: entry.id, didUpdate: progress)
             return
         }
-        let env = AppEnvironment.processRoot
+        let env = entry.reportingEnvironment ?? AppEnvironment.processRoot
         env.updateDownload(id: entry.id, progress: progress)
         if state == .completed {
             TidyDownloadsCoordinator.shared.downloadDidComplete(id: entry.id, pageTitle: nil, env: env)

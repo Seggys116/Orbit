@@ -54,6 +54,29 @@ final class SpaceSwipeScrollPathTests: XCTestCase {
         return window
     }
 
+    func test_aSwipeOverSomethingThatScrollsSidewaysIsLeftToIt() {
+        let view = SpaceSwipeGestureCatcher.PassThroughHitTestView(frame: .zero)
+        let window = makeWindow(hosting: view)
+        defer { window.close() }
+        let coordinator = makeCoordinator()
+        coordinator.attach(to: view)
+        defer { coordinator.detach() }
+        final class Scroll: NSEvent {
+            var number = 0
+            override var type: NSEvent.EventType { .scrollWheel }
+            override var windowNumber: Int { number }
+            override var phase: NSEvent.Phase { .began }
+            override var hasPreciseScrollingDeltas: Bool { true }
+            override var locationInWindow: NSPoint { NSPoint(x: 50, y: 50) }
+            override var timestamp: TimeInterval { 1 }
+        }
+        let event = Scroll()
+        event.number = coordinator.monitoredWindowNumber
+        XCTAssertNil(coordinator.handle(event), "a swipe anywhere else is taken")
+        coordinator.yields = { $0 == CGPoint(x: 50, y: 50) }
+        XCTAssertTrue(coordinator.handle(event) === event)
+    }
+
     // MARK: - The monitor is app-wide, so its reject path must be free
 
     func test_scrollEventNotFromTheCatchersWindowDoesNoViewGeometryWork() {

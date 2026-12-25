@@ -183,4 +183,18 @@ final class CommandBarScrimClickTests: XCTestCase {
         XCTAssertFalse(claims(900, 600, panel: nil), "Before the panel has laid out, claiming everything would swallow clicks meant for it.")
         XCTAssertFalse(claims(900, 600, panel: .null))
     }
+
+    func test_catcherLeavesTheRowAboveThePageClickable() {
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let panel = CGRect(x: 300, y: 200, width: 400, height: 300)
+        func claims(_ y: CGFloat) -> Bool {
+            CommandBarScrimClickView.claims(CGPoint(x: 500, y: y), in: bounds, leadingInset: 0, topInset: TopTabMetrics.rowHeight, excluding: panel)
+        }
+        XCTAssertFalse(claims(TopTabMetrics.rowHeight - 1), "a press on the row must reach its tab")
+        XCTAssertTrue(claims(TopTabMetrics.rowHeight), "the page starts right below the row")
+
+        let shape = CommandBarScrimShape(leadingInset: 0, topInset: TopTabMetrics.rowHeight).path(in: bounds)
+        XCTAssertFalse(shape.contains(CGPoint(x: 500, y: 10)))
+        XCTAssertTrue(shape.contains(CGPoint(x: 500, y: 60)))
+    }
 }

@@ -91,7 +91,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     private var tabsClosingWithWindow: Set<UUID> = []
     var pendingTabMoves: [UUID: PendingTabMove] = [:]
     private var contentBlocker: ContentBlocker?
-    let contentBlocking = WebKitContentBlocking()
+    let contentBlocking: WebKitContentBlocking
     private var downloadObservers: [NSObjectProtocol] = []
     private var extensionPages: [WebKitWebContents] = []
     /// Web views the extensions own, with the owning extension's name: its pages, background page and offscreen document.
@@ -117,7 +117,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }()
     private let navigationEventBridge = WebKitNavigationEventBridge()
     private let webRequestSocketProbe = WebKitWebRequestSocketProbe()
-    let extensionController = WKWebExtensionController()
+    let extensionController: WKWebExtensionController
     /// The window the most recent tab was registered in, else the first window.
     var extensionWindow: WebKitExtensionWindow {
         if let lastTabWindow, extensionWindows.contains(where: { $0 === lastTabWindow }) { return lastTabWindow }
@@ -129,6 +129,8 @@ final class WebKitEngine: NSObject, BrowserEngine {
 
     init(storage: EngineStorage) {
         self.storage = storage
+        contentBlocking = WebKitContentBlocking(store: WebKitEngineStores.ruleLists(for: storage))
+        extensionController = WKWebExtensionController(configuration: WebKitEngineStores.extensionConfiguration(for: storage))
         super.init()
         chromeExtensionResources.engine = self
         pageResourceBridge.engine = self

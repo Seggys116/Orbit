@@ -5,11 +5,23 @@ import SwiftUI
 extension AppEnvironment {
 
     func presentCommandBar(mode: CommandBarMode) {
+        endTypeahead()
         commandBarMode = mode
         // Set before the bar exists: WebKit otherwise retakes first responder a turn after Cmd-T.
         setWebContentsFocusSuppressed(true)
         commandBarPresentationSerial &+= 1
         isCommandBarPresented = true
+        closeTopTabs()
+    }
+
+    func presentCommandBar(typing text: String) {
+        presentCommandBar(mode: .findingTab(typing: text, blankPane: newTabCommandBarMode().targetTabID))
+        topTabs.typeahead = CommandBarTypeahead()
+    }
+
+    func endTypeahead() {
+        topTabs.typeahead?.end()
+        topTabs.typeahead = nil
     }
 
     // Returning false tells GlobalKeyEventMonitor to pass the key event on rather than consume it.
@@ -277,9 +289,11 @@ extension AppEnvironment {
 
     // Must clear isCommandBarPresented before handing focus back here, since CommandBarView.activate(_:) navigates before dismissing and activateTab(_:) refuses to focus the page while the flag is still set.
     func dismissCommandBar() {
+        endTypeahead()
         withOrbitAnimation(OrbitMotion.standard) { isCommandBarPresented = false }
         setWebContentsFocusSuppressed(false)
         focusActivePage()
+        resumePendingDownloadDiscards()
     }
 
     func blankPaneMode(for tabID: TabID) -> CommandBarMode? {
@@ -336,6 +350,10 @@ extension AppEnvironment {
     func discardNewTabPageIfAbandoned(_ id: TabID) {
         guard let page = store.tab(id), NewTabPageModel.isUnlisted(page),
               activeTab(in: page.spaceID)?.id != id else { return }
+        // Windows share the document but not their selection, so another window's page is not abandoned.
+        guard !OrbitWindowController.openEnvironments.contains(where: {
+            $0 !== self && $0.store === store && $0.activeTab(in: page.spaceID)?.id == id
+        }) else { return }
         discardNewTabPage(id)
     }
 
@@ -348,9 +366,7 @@ extension AppEnvironment {
     }
 
     func sweepAbandonedNewTabPages(in spaceID: SpaceID) {
-        for page in todayTabs(in: spaceID) {
-            discardNewTabPageIfAbandoned(page.id)
-        }
+        for page in todayTabs(in: spaceID) { discardNewTabPageIfAbandoned(page.id) }
     }
 
     // Refuses while a bar is up: a split made from the Command Bar mounts its pane mid-dismissal, and re-presenting would reset the query.
@@ -365,6 +381,7 @@ extension AppEnvironment {
         findQuery = ""
         withOrbitAnimation(OrbitMotion.standard) { isFindBarPresented = false }
         focusActivePage()
+        resumePendingDownloadDiscards()
     }
 
     static func librarySection(for command: ShortcutCommandID) -> LibrarySection? {

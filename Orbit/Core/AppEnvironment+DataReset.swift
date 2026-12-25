@@ -314,6 +314,7 @@ extension AppEnvironment {
         expandedFolderOverride.removeAll()
 
         store.resetToFirstRun()
+        unviewedTabs.prune()
         dataResetTargets.spaceIconImages.pruneOrphaned(keeping: [])
 
         if let activeSpaceID = state.activeSpaceID {

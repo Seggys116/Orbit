@@ -50,6 +50,10 @@ extension AppEnvironment {
 
     // Does not scroll (no scroll-to machinery); expanding collapsed ancestors is what makes the row exist.
     func revealActiveTabInSidebar() -> Bool {
+        if topTabStyle != nil {
+            if topTabs.holds.contains(.keyboard) { closeTopTabs() } else { openTopTabs(focusingKeyboard: true) }
+            return true
+        }
         guard let spaceID = activeSpace?.id, let tabID = activeTab(in: spaceID)?.id else { return false }
 
         withOrbitAnimation(OrbitMotion.standard) {

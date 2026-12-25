@@ -8,10 +8,21 @@ import XCTest
 final class CollapsedSidebarChromeTests: XCTestCase {
 
     private lazy var env: AppEnvironment = AppEnvironment.demo
+    private var originalSettings: CollapsedSidebarSettings!
+    private var suiteName = ""
 
     override func setUp() {
         super.setUp()
         PaneHeaderColorResolver.shared._test_reset()
+        originalSettings = CollapsedSidebarSettings.shared
+        suiteName = "OrbitTests-CollapsedChrome-\(UUID().uuidString)"
+        CollapsedSidebarSettings.shared = CollapsedSidebarSettings(defaults: UserDefaults(suiteName: suiteName)!)
+    }
+
+    override func tearDown() {
+        CollapsedSidebarSettings.shared = originalSettings
+        UserDefaults().removePersistentDomain(forName: suiteName)
+        super.tearDown()
     }
 
     private func makeTab(splitIndex: Int = 0) -> Orbit.Tab {
@@ -95,6 +106,18 @@ final class CollapsedSidebarChromeTests: XCTestCase {
             trailingPane.containsNonBackgroundPixels(in: fourthNavBox, background: trailingPane.color(atX: 2, y: 2)),
             "A right-hand split pane must not draw a second toggle for the same window-wide state."
         )
+    }
+
+    func test_theOneRowHasTheToggleSoThePanesDoNot() throws {
+        let tab = makeTab()
+        defer { env.state.tabs.removeValue(forKey: tab.id) }
+        env.isSidebarVisible = false
+        let cases: [(CollapsedSidebarStyle, CGFloat, Bool)] = [(.sidebarOverlay, 644, true), (.tabIndex, 645, true), (.oneRow, 646, false)]
+        for (style, width, expected) in cases {
+            CollapsedSidebarSettings.shared.style = style
+            let header = renderHeader(tab: tab, width: width)
+            XCTAssertEqual(header.containsNonBackgroundPixels(in: fourthNavBox, background: header.color(atX: 2, y: 2)), expected, "\(style)")
+        }
     }
 
     // MARK: - 2. The resize handle's grabber

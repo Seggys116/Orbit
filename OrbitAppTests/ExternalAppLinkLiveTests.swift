@@ -71,7 +71,7 @@ final class ExternalAppLinkLiveTests: XCTestCase {
             contents.load(server.baseURL)
             try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
             _ = try await contents.evaluateJavaScript("window.location.href = '\(Self.link)'; 1")
-            try await Task.sleep(for: .milliseconds(600))
+            for _ in 0..<100 where recorder.failures.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
 
             let failure = try XCTUnwrap(recorder.failures.first, "an unloadable link ended with no error")
             XCTAssertEqual(failure.code, .unsupportedScheme)

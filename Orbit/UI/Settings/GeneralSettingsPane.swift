@@ -33,6 +33,7 @@ struct GeneralSettingsPane: View {
             }
 
             OrbitSettingsSection(title: "Appearance") {
+                CollapsedSidebarStylePicker()
                 OrbitSettingsRow(title: "Borderless", description: "Pages fill the window edge to edge.") {
                     OrbitToggle(accessibilityLabel: "Borderless window", isOn: $borderless.isEnabled, accentColor: SettingsPalette.accent)
                 }

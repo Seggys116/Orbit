@@ -238,6 +238,7 @@ extension AppEnvironment {
         if activeSplitGroup?.id == groupID, let index = state.splitGroups[groupID]?.tabIDs.firstIndex(of: tabID) {
             focusedSplitPaneIndex = index
         }
+        markVisibleTabsViewed()
         return groupID
     }
 

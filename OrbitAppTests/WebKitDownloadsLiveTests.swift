@@ -432,3 +432,591 @@ final class WebKitDownloadsLiveTests: LiveEnvironmentTestCase {
         }
     }
 }
+
+extension WebKitDownloadsLiveTests {
+    private func withLinkPage(
+        _ body: (LiveHTTPTestServer, SpaceID, TabID, WebKitWebContents) async throws -> Void
+    ) async throws {
+        env._test_engineOverride = await WebKitLiveEngineHost.sharedEngine()
+        WebKitDownloads.downloadsDirectoryOverride = try makeDirectory("Links")
+        let server = try LiveHTTPTestServer(routes: [
+            "/links": .init(contentType: "text/html", body: """
+                <!doctype html><title>Links</title>
+                <a id="file" target="_blank" href="/redirect">Download</a>
+                """),
+            "/redirected": slowRoute(Self.payload(Self.slowChunk * 24)),
+            "/attachment": .init(contentType: "text/plain", body: "file contents", extraHeaders: [
+                "Content-Disposition": "attachment; filename=\"report.txt\""
+            ]),
+            "/interstitial": .init(contentType: "text/html", body: """
+                <!doctype html><title>Preparing</title><p>Your file is ready</p>
+                <script>window.onload = () => location.assign('/attachment')</script>
+                """)
+        ], redirectRoutes: ["/redirect": URL(string: "/next")!, "/next": URL(string: "/redirected")!])
+        defer { server.stop() }
+        let space = env.store.createSpace(name: "Downloads")
+        let source = env.openTab(url: server.baseURL.appendingPathComponent("links"), in: space)
+        let page = try XCTUnwrap(env.webContents[source] as? WebKitWebContents)
+        try await Self.poll("the links page") { page.navigationState.title == "Links" && !page.navigationState.isLoading }
+        try await body(server, space, source, page)
+    }
+
+    private func waitForDownloads(_ count: Int) async throws {
+        try await Self.poll("\(count) completed downloads") {
+            self.env.downloads.filter { $0.state == .completed }.count == count
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_blankTargetDisappearsWhileItsRedirectedDownloadContinues
+    func test_blankTargetDisappearsWhileItsRedirectedDownloadContinues() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, page in
+                _ = try await page.evaluateJavaScript("document.querySelector('#file').click()", userGesture: true)
+                try await Self.poll("the attachment to start") { (self.env.downloads.first?.receivedBytes ?? 0) > 0 }
+                let transfer = try XCTUnwrap(self.env.downloads.first)
+                XCTAssertEqual(transfer.state, .inProgress)
+                XCTAssertTrue(WebKitDownloads.shared.isTracking(transfer.id))
+                XCTAssertEqual(self.env.activeTabID, source)
+                XCTAssertEqual(self.env.todayTabs(in: space).map(\.id), [source])
+                XCTAssertEqual(Array(self.env.state.tabs.keys), [source])
+                XCTAssertEqual(Array(self.env.webContents.keys), [source])
+                XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+                XCTAssertTrue(self.env.downloadIDByTab.isEmpty)
+                try await self.waitForDownloads(1)
+                XCTAssertEqual(try Data(contentsOf: transfer.destinationURL), Self.payload(Self.slowChunk * 24))
+                XCTAssertEqual(self.env.libraryDownloads.first?.id, transfer.id)
+                XCTAssertEqual(self.env.recentDownloads.first?.state, .completed)
+                XCTAssertFalse(WebKitDownloads.shared.isTracking(transfer.id))
+                XCTAssertEqual(server.requestLog.all.filter { $0.path == "/redirected" }.count, 1)
+                XCTAssertFalse(self.env.localHistoryCache.contains { ["/redirect", "/next", "/redirected"].contains($0.url.path) })
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_backgroundDownloadDoesNotStealSelection
+    func test_backgroundDownloadDoesNotStealSelection() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, page in
+                let other = self.env.openTab(url: server.baseURL.appendingPathComponent("links"), in: space)
+                let request = NewContentRequest(url: server.baseURL.appendingPathComponent("attachment"),
+                                                disposition: .newBackgroundTab, isUserGesture: true)
+                XCTAssertTrue(self.env.webContents(page, requestsNewContent: request))
+                XCTAssertEqual(self.env.todayTabs(in: space).count, 3)
+                try await self.waitForDownloads(1)
+                XCTAssertEqual(self.env.activeTabID, other)
+                XCTAssertEqual(Set(self.env.state.tabs.keys), [source, other])
+                XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_externalDownloadRestoresThePreviousSpaceAndCancelsWithoutAView
+    func test_externalDownloadRestoresThePreviousSpaceAndCancelsWithoutAView() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let destination = self.env.store.ensureTemporarySpace()
+                let url = server.baseURL.appendingPathComponent("redirected")
+                self.env.state.routingRules = [RoutingRule(pattern: "=" + url.absoluteString, destination: .space(destination))]
+                self.env.handleExternalOpen(url: url)
+                XCTAssertEqual(self.env.activeSpace?.id, destination)
+                let link = try XCTUnwrap(self.env.activeTabID)
+                try await Self.poll("transfer progress") { (self.env.downloads.first?.receivedBytes ?? 0) > 0 }
+                XCTAssertNil(self.env.tab(link))
+                XCTAssertEqual(self.env.activeSpace?.id, space)
+                XCTAssertEqual(self.env.activeTabID, source)
+                self.env.releaseWebContents(for: source)
+                XCTAssertTrue(self.env.webContents.isEmpty)
+                let item = try XCTUnwrap(self.env.downloads.first)
+                XCTAssertEqual(item.state, .inProgress)
+                self.env.cancelDownload(item.id)
+                try await Self.poll("WebKit cancellation") { !WebKitDownloads.shared.isTracking(item.id) }
+                XCTAssertEqual(self.env.downloads.first?.state, .cancelled)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: item.destinationURL.path))
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_committedPagesAndTypedNewTabsSurviveDownloads
+    func test_committedPagesAndTypedNewTabsSurviveDownloads() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, page in
+                let file = server.baseURL.appendingPathComponent("attachment")
+                page.load(file)
+                try await self.waitForDownloads(1)
+                XCTAssertTrue(self.env.webContents[source] === page)
+                let interstitial = self.env.openTab(url: server.baseURL.appendingPathComponent("interstitial"),
+                                                    in: space, openedFrom: source)
+                try await self.waitForDownloads(2)
+                XCTAssertEqual(self.env.activeTabID, interstitial)
+                XCTAssertNotNil(self.env.webContents[interstitial])
+                self.env.openNewTabPage()
+                let typed = try XCTUnwrap(self.env.activeTabID)
+                let blank = try XCTUnwrap(self.env.webContents[typed] as? WebKitWebContents)
+                try await WebKitLiveEngineHost.waitUntilStoppedLoading(blank)
+                CommandBarActivation.navigate(to: file, in: self.env, spaceID: space, mode: .blankPane(typed))
+                try await self.waitForDownloads(3)
+                XCTAssertEqual(self.env.activeTabID, typed)
+                XCTAssertTrue(self.env.isNewTabPageActive(in: space))
+                XCTAssertTrue(self.env.webContents[typed] === blank)
+                CommandBarActivation.navigate(to: file, in: self.env, spaceID: space, mode: .newTab)
+                let direct = try XCTUnwrap(self.env.activeTabID)
+                XCTAssertNotEqual(direct, typed)
+                try await self.waitForDownloads(4)
+                XCTAssertEqual(self.env.activeTabID, direct)
+                XCTAssertTrue(self.env.isNewTabPageActive(in: space))
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_blobAndDataDownloadsLeaveOnlyTheSourcePage
+    func test_blobAndDataDownloadsLeaveOnlyTheSourcePage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { _, space, source, page in
+                _ = try await page.evaluateJavaScript("""
+                    window.fileURL = URL.createObjectURL(new Blob(['from blob'], {type: 'application/octet-stream'}));
+                    void window.open(window.fileURL, '_blank');
+                    """, userGesture: true)
+                try await self.waitForDownloads(1)
+                let blob = try XCTUnwrap(self.env.downloads.first)
+                XCTAssertEqual(try Data(contentsOf: blob.destinationURL), Data("from blob".utf8))
+                XCTAssertEqual(Array(self.env.state.tabs.keys), [source])
+                let url = try XCTUnwrap(URL(string: "data:application/octet-stream,from%20data"))
+                let link = self.env.openTab(url: url, in: space, openedFrom: source)
+                try await self.waitForDownloads(2)
+                let data = try XCTUnwrap(self.env.downloads.first)
+                XCTAssertEqual(try Data(contentsOf: data.destinationURL), Data("from data".utf8))
+                XCTAssertNil(self.env.tab(link))
+                XCTAssertEqual(self.env.activeTabID, source)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_pinnedFavouriteAndSplitTabsSurviveFirstNavigationDownloads
+    func test_pinnedFavouriteAndSplitTabsSurviveFirstNavigationDownloads() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, _ in
+                let file = server.baseURL.appendingPathComponent("attachment")
+                let pinned = self.env.openTab(url: file, in: space, openedFrom: source)
+                self.env.pinTab(pinned)
+                try await self.waitForDownloads(1)
+                XCTAssertEqual(self.env.tab(pinned)?.section, .pinned)
+                XCTAssertNotNil(self.env.webContents[pinned])
+                let favourite = self.env.openTab(url: file, in: space, openedFrom: source)
+                let bookmark = try XCTUnwrap(self.env.store.promoteTabToFavorite(favourite)?.favoriteID)
+                try await self.waitForDownloads(2)
+                XCTAssertEqual(self.env.store.favorite(bookmark, in: space)?.liveTabID, favourite)
+                XCTAssertNotNil(self.env.webContents[favourite])
+                let pane = self.env.openTab(url: file, in: space, activate: false, openedFrom: source)
+                let group = try XCTUnwrap(self.env.createSplit(existingTabID: source, newTabID: pane, edge: .right))
+                try await self.waitForDownloads(3)
+                XCTAssertEqual(self.env.splitGroup(for: source)?.id, group)
+                XCTAssertEqual(self.env.splitGroup(for: pane)?.id, group)
+                XCTAssertNotNil(self.env.webContents[source])
+                XCTAssertNotNil(self.env.webContents[pane])
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_failedDestinationKeepsTheLinkTab
+    func test_failedDestinationKeepsTheLinkTab() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let file = try XCTUnwrap(WebKitDownloads.downloadsDirectoryOverride).appendingPathComponent("not-a-folder")
+                try Data("occupied".utf8).write(to: file)
+                WebKitDownloads.downloadsDirectoryOverride = file
+                let link = self.env.openTab(url: server.baseURL.appendingPathComponent("attachment"), in: space, openedFrom: source)
+                try await Self.poll("the destination error") { self.env.downloads.first?.state == .interrupted }
+                XCTAssertEqual(self.env.activeTabID, link)
+                XCTAssertNotNil(self.env.webContents[link])
+                XCTAssertEqual(self.env.downloads.first?.receivedBytes, 0)
+            }
+        }
+    }
+}
+
+extension WebKitDownloadsLiveTests {
+    private final class SaveDecision: WebContentsDelegate {
+        let env: AppEnvironment
+        var pending: CheckedContinuation<Bool, Never>?
+        var id: UUID?
+
+        init(env: AppEnvironment) { self.env = env }
+
+        func answer(_ save: Bool) {
+            pending?.resume(returning: save)
+            pending = nil
+        }
+
+        func webContents(
+            _ contents: WebContents, willBeginDownload name: String, mimeType: String,
+            totalBytes: Int64, sourceURL: URL, downloadID: UUID
+        ) async -> URL? {
+            id = downloadID
+            let accepted = await withCheckedContinuation { pending = $0 }
+            contents.delegate = env
+            guard accepted else { return nil }
+            return await env.webContents(contents, willBeginDownload: name, mimeType: mimeType,
+                                         totalBytes: totalBytes, sourceURL: sourceURL, downloadID: downloadID)
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_saveDecisionKeepsTheTabUntilAcceptedAndHonoursRefusal
+    func test_saveDecisionKeepsTheTabUntilAcceptedAndHonoursRefusal() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, _ in
+                for accept in [false, true] {
+                    let link = self.env.openTab(url: server.baseURL.appendingPathComponent("attachment"),
+                                                in: space, openedFrom: source)
+                    let contents = try XCTUnwrap(self.env.webContents[link])
+                    let decision = SaveDecision(env: self.env)
+                    defer { decision.answer(false) }
+                    contents.delegate = decision
+                    try await Self.poll("a destination decision") { decision.pending != nil }
+                    let id = try XCTUnwrap(decision.id)
+                    XCTAssertEqual(self.env.activeTabID, link)
+                    XCTAssertFalse(contents.isClosed)
+                    XCTAssertTrue(self.env.downloads.isEmpty)
+                    decision.answer(accept)
+                    try await Self.poll("the decision to settle") { !WebKitDownloads.shared.isTracking(id) }
+                    if accept {
+                        XCTAssertTrue(contents.isClosed)
+                        XCTAssertNil(self.env.tab(link))
+                        XCTAssertEqual(self.env.activeTabID, source)
+                        XCTAssertEqual(self.env.downloads.first?.state, .completed)
+                    } else {
+                        XCTAssertFalse(contents.isClosed)
+                        XCTAssertEqual(self.env.activeTabID, link)
+                        XCTAssertTrue(self.env.downloads.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_scriptDownloadClosesItsLittleOrbitWindow
+    func test_scriptDownloadClosesItsLittleOrbitWindow() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { _, _, source, page in
+                let previous = AppEnvironment.processRoot
+                AppEnvironment.processRoot = self.env
+                defer { AppEnvironment.processRoot = previous }
+                _ = try await page.evaluateJavaScript(
+                    "void window.open('/redirected', '_blank', 'width=440,height=300')", userGesture: true
+                )
+                try await Self.poll("the popup window") {
+                    NSApp.windows.contains { LittleOrbitWindowController.tabID(forWindow: $0).map { self.env.tab($0) != nil } == true }
+                }
+                let window = try XCTUnwrap(NSApp.windows.first {
+                    LittleOrbitWindowController.tabID(forWindow: $0).map { self.env.tab($0) != nil } == true
+                })
+                defer { if window.isVisible { window.close() } }
+                let popup = try XCTUnwrap(LittleOrbitWindowController.tabID(forWindow: window))
+                try await self.waitForDownloads(1)
+                try await Self.poll("the popup to close") { !window.isVisible && self.env.tab(popup) == nil }
+                XCTAssertEqual(self.env.activeTabID, source)
+                XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_incognitoAndTornOffDownloadsLeaveTheOriginalWindowAlone
+    func test_incognitoAndTornOffDownloadsLeaveTheOriginalWindowAlone() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, _ in
+                let file = server.baseURL.appendingPathComponent("attachment")
+                let session = WindowSession.incognito(on: self.env)
+                defer { session.dispose() }
+                let privateEnv = session.environment
+                let privateSpace = try XCTUnwrap(privateEnv.activeSpace?.id)
+                let opener = privateEnv.openTab(url: server.baseURL.appendingPathComponent("links"), in: privateSpace)
+                let link = privateEnv.openTab(url: file, in: privateSpace, openedFrom: opener)
+                try await self.waitForDownloads(1)
+                XCTAssertNil(privateEnv.tab(link))
+                XCTAssertEqual(privateEnv.activeTabID, opener)
+                XCTAssertEqual(self.env.activeTabID, source)
+
+                let moving = self.env.openTab(url: file, in: space, activate: false, openedFrom: source)
+                let tornOff = try XCTUnwrap(WindowSession.tornOff(on: self.env, adopting: moving))
+                defer { tornOff.dispose() }
+                try await self.waitForDownloads(2)
+                XCTAssertNil(tornOff.environment.tab(moving))
+                XCTAssertTrue(tornOff.environment.webContents.isEmpty)
+                XCTAssertEqual(self.env.activeTabID, source)
+                XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+            }
+        }
+    }
+}
+
+extension WebKitDownloadsLiveTests {
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_completedDownloadWaitsForCommandBarAndFindBarDismissal
+    func test_completedDownloadWaitsForCommandBarAndFindBarDismissal() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, _ in
+                let file = server.baseURL.appendingPathComponent("attachment")
+                let first = self.env.openTab(url: file, in: space, openedFrom: source)
+                self.env.presentCommandBar(typing: "keep typing")
+                try await self.waitForDownloads(1)
+                XCTAssertEqual(self.env.activeTabID, first)
+                XCTAssertTrue(self.env.isCommandBarPresented)
+                self.env.dismissCommandBar()
+                XCTAssertNil(self.env.tab(first))
+                XCTAssertEqual(self.env.activeTabID, source)
+
+                let second = self.env.openTab(url: file, in: space, openedFrom: source)
+                XCTAssertTrue(self.env.perform(.findOnPage))
+                self.env.findQuery = "keep searching"
+                try await self.waitForDownloads(2)
+                XCTAssertEqual(self.env.activeTabID, second)
+                XCTAssertEqual(self.env.findQuery, "keep searching")
+                self.env.dismissFindBar()
+                XCTAssertNil(self.env.tab(second))
+                XCTAssertEqual(self.env.activeTabID, source)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_downloadWaitsForChromeTextToResignFirstResponder
+    func test_downloadWaitsForChromeTextToResignFirstResponder() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let window = OrbitWindowController.makeWindow()
+                window.isReleasedWhenClosed = false
+                defer { window.contentView = nil }
+                let controller = OrbitWindowController(window: window)
+                controller.adopt(.standard(on: self.env))
+                window.delegate = controller
+                OrbitWindowController._test_register(controller)
+                defer { window.close() }
+                let field = NSTextView(frame: window.contentRect(forFrameRect: window.frame))
+                window.contentView = field
+                window.makeKeyAndOrderFront(nil)
+                let link = self.env.openTab(url: server.baseURL.appendingPathComponent("attachment"), in: space, openedFrom: source)
+                XCTAssertTrue(window.makeFirstResponder(field))
+                field.string = "draft"
+                try await self.waitForDownloads(1)
+                XCTAssertTrue(window.firstResponder === field)
+                XCTAssertEqual(self.env.activeTabID, link)
+                XCTAssertEqual(field.string, "draft")
+                XCTAssertTrue(window.makeFirstResponder(nil))
+                try await Self.poll("the deferred discard") { self.env.tab(link) == nil }
+                XCTAssertEqual(self.env.activeTabID, source)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_chainedExternalDownloadsInheritTheOriginalSelection
+    func test_chainedExternalDownloadsInheritTheOriginalSelection() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { server, space, source, _ in
+                let file = server.baseURL.appendingPathComponent("attachment")
+                let other = self.env.store.createSpace(name: "Routed", activate: false)
+                for (index, destination) in [other, space].enumerated() {
+                    if destination == space { self.env.openNewTabPage() }
+                    self.env.state.routingRules = [RoutingRule(pattern: "=" + file.absoluteString, destination: .space(destination))]
+                    self.env.handleExternalOpen(url: file)
+                    let first = try XCTUnwrap(self.env.activeTabID)
+                    let one = SaveDecision(env: self.env)
+                    defer { one.answer(false) }
+                    self.env.webContents[first]?.delegate = one
+                    self.env.handleExternalOpen(url: file)
+                    let second = try XCTUnwrap(self.env.activeTabID)
+                    XCTAssertNotEqual(first, second)
+                    let two = SaveDecision(env: self.env)
+                    defer { two.answer(false) }
+                    self.env.webContents[second]?.delegate = two
+                    try await Self.poll("both pending files") { one.pending != nil && two.pending != nil }
+                    one.answer(true)
+                    try await Self.poll("the first discard") { self.env.tab(first) == nil }
+                    XCTAssertEqual(self.env.activeTabID, second)
+                    two.answer(true)
+                    try await self.waitForDownloads(2 * (index + 1))
+                    XCTAssertNil(self.env.tab(second))
+                    XCTAssertEqual(self.env.activeSpace?.id, space)
+                    if destination == space {
+                        XCTAssertTrue(self.env.isNewTabPageActive(in: space))
+                    } else {
+                        XCTAssertEqual(self.env.activeTabID, source)
+                    }
+                }
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_typedDownloadLeftInTheBackgroundLeavesNoUnlistedTab
+    func test_typedDownloadLeftInTheBackgroundLeavesNoUnlistedTab() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                CommandBarActivation.navigate(to: server.baseURL.appendingPathComponent("attachment"),
+                                              in: self.env, spaceID: space, mode: .newTab)
+                let typed = try XCTUnwrap(self.env.activeTabID)
+                self.env.activateTab(source)
+                try await self.waitForDownloads(1)
+                XCTAssertEqual(self.env.activeTabID, source)
+                XCTAssertNil(self.env.tab(typed))
+                XCTAssertEqual(self.env.todayTabs(in: space).map(\.id), [source])
+                XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_independentWindowReturnsToItsOpenerAfterSwitchingSpaces
+    func test_independentWindowReturnsToItsOpenerAfterSwitchingSpaces() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let session = WindowSession.independentStandard(on: self.env)
+                defer { session.dispose() }
+                let second = session.environment
+                let other = self.env.store.createSpace(name: "Elsewhere", activate: false)
+                let opener = second.openTab(url: server.baseURL.appendingPathComponent("links"), in: space)
+                let link = second.openTab(url: server.baseURL.appendingPathComponent("attachment"), in: space, openedFrom: opener)
+                second.selectSpace(other, animated: false)
+                try await self.waitForDownloads(1)
+                XCTAssertNil(second.tab(link))
+                XCTAssertEqual(second.activeSpace?.id, other)
+                second.selectSpace(space, animated: false)
+                XCTAssertEqual(second.activeTabID, opener)
+                XCTAssertEqual(self.env.activeTabID, source)
+
+                let nearby = second.openTab(url: server.baseURL.appendingPathComponent("links"), in: space, openedFrom: opener)
+                let next = second.openTab(url: server.baseURL.appendingPathComponent("attachment"), in: space, openedFrom: nearby)
+                second.selectSpace(other, animated: false)
+                second.releaseWebContents(for: nearby)
+                second.store.discardTab(nearby)
+                try await self.waitForDownloads(2)
+                XCTAssertNil(second.tab(next))
+                XCTAssertEqual(second.activeSpace?.id, other)
+                second.selectSpace(space, animated: false)
+                XCTAssertEqual(second.activeTabID, opener)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_retryOfFailedFirstNavigationCanStillDiscardTheDownloadTab
+    func test_retryOfFailedFirstNavigationCanStillDiscardTheDownloadTab() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                server.dropNext(20, at: "/attachment")
+                let link = self.env.openTab(url: server.baseURL.appendingPathComponent("attachment"), in: space, openedFrom: source)
+                try await Self.poll("the failure card") { self.env.tabErrors[link] != nil }
+                XCTAssertEqual(self.env.activeTabID, link)
+                server.dropNext(0, at: "/attachment")
+                self.env.reloadTab(link, ignoringCache: false)
+                try await self.waitForDownloads(1)
+                XCTAssertNil(self.env.tab(link))
+                XCTAssertEqual(self.env.activeTabID, source)
+            }
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_certificateDecisionOnlyClosesTheLinkAfterProceedingAndDownloading
+    func test_certificateDecisionOnlyClosesTheLinkAfterProceedingAndDownloading() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 90) {
+            try await self.withLinkPage { _, space, source, _ in
+                let secured = try LiveHTTPSTestServer(routes: ["/": .init(contentType: "application/x-orbit-file", body: "secure file")])
+                defer { secured.stop() }
+                let link = self.env.openTab(url: secured.baseURL, in: space, openedFrom: source)
+                let contents = try XCTUnwrap(self.env.webContents[link] as? WebKitWebContents)
+                defer {
+                    contents.certificateExceptions.remove(host: "127.0.0.1", port: Int(secured.port), profile: contents.webKitSession.identifier)
+                }
+                try await Self.poll("the certificate question") { self.env.certificateProblems[link] != nil }
+                self.env.resolveCertificateDecision(for: link, proceed: false)
+                try await Self.poll("the refusal") { self.env.tabErrors[link]?.code == .certificateInvalid }
+                XCTAssertEqual(self.env.activeTabID, link)
+                XCTAssertTrue(self.env.downloads.isEmpty)
+                self.env.reloadTab(link, ignoringCache: false)
+                try await Self.poll("the second certificate question") { self.env.certificateProblems[link] != nil }
+                self.env.resolveCertificateDecision(for: link, proceed: true)
+                try await self.waitForDownloads(1)
+                XCTAssertNil(self.env.tab(link))
+                XCTAssertEqual(self.env.activeTabID, source)
+            }
+        }
+    }
+}
+
+extension WebKitDownloadsLiveTests {
+    private func exerciseBlankPopup(writingText: Bool) async throws {
+        try await withLinkPage { server, _, source, page in
+            let previous = AppEnvironment.processRoot
+            AppEnvironment.processRoot = self.env
+            defer { AppEnvironment.processRoot = previous }
+            _ = try await page.evaluateJavaScript(
+                "window.child = window.open('about:blank', '_blank', 'width=440,height=300'); void 0",
+                userGesture: true
+            )
+            try await Self.poll("the blank popup") {
+                self.env.state.tabs.keys.contains { $0 != source && LittleOrbitWindowController.controller(forTab: $0) != nil }
+            }
+            let id = try XCTUnwrap(self.env.state.tabs.keys.first { $0 != source })
+            let popup = try XCTUnwrap(LittleOrbitWindowController.controller(forTab: id))
+            defer { if popup.window?.isVisible == true { popup.close() } }
+            let contents = try XCTUnwrap(self.env.webContents[id] as? WebKitWebContents)
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            if writingText {
+                _ = try await page.evaluateJavaScript("window.child.document.body.textContent = 'Receipt'")
+            }
+            let url = server.baseURL.appendingPathComponent("attachment")
+            _ = try await page.evaluateJavaScript("window.child.location.href = '\(url.absoluteString)'", userGesture: true)
+            try await self.waitForDownloads(1)
+            let item = try XCTUnwrap(self.env.downloads.first)
+            XCTAssertEqual(try Data(contentsOf: item.destinationURL), Data("file contents".utf8))
+            XCTAssertFalse(self.env.crashedTabs.contains(id))
+            XCTAssertEqual(server.requestLog.all.filter { $0.path == "/attachment" }.count, 1, "a link that works once must not be asked for twice")
+            if writingText {
+                try await Self.poll("the popup content check") { self.env.pendingDownloadDiscards[id] == nil }
+                XCTAssertEqual(popup.window?.isVisible, true)
+                XCTAssertFalse(contents.isClosed)
+                let text = try await contents.evaluateJavaScript("document.body.textContent") as? String
+                XCTAssertEqual(text, "Receipt")
+            } else {
+                try await Self.poll("the blank popup to close") { self.env.tab(id) == nil }
+                XCTAssertTrue(contents.isClosed)
+            }
+            XCTAssertEqual(self.env.activeTabID, source)
+            XCTAssertTrue(self.env.store.recentlyClosedRecords.isEmpty)
+        }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_emptyAboutBlankPopupClosesAfterDownload
+    func test_emptyAboutBlankPopupClosesAfterDownload() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) { try await self.exerciseBlankPopup(writingText: false) }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_writtenAboutBlankPopupSurvivesTheDownload
+    func test_writtenAboutBlankPopupSurvivesTheDownload() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) { try await self.exerciseBlankPopup(writingText: true) }
+    }
+
+    // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_tornOffWindowClosesWhenItsOnlyTabBecomesADownload
+    func test_tornOffWindowClosesWhenItsOnlyTabBecomesADownload() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let moving = self.env.openTab(url: server.baseURL.appendingPathComponent("redirected"),
+                                              in: space, activate: false, openedFrom: source)
+                let session = try XCTUnwrap(WindowSession.tornOff(on: self.env, adopting: moving))
+                let window = OrbitWindowController.makeWindow()
+                window.isReleasedWhenClosed = false
+                defer { window.contentView = nil }
+                let controller = OrbitWindowController(window: window)
+                controller.adopt(session)
+                window.delegate = controller
+                OrbitWindowController._test_register(controller)
+                controller.installContentView(window: window)
+                controller.showWindow(nil)
+                defer { if controller.window?.isVisible == true { controller.close() } }
+                XCTAssertEqual(controller.window?.isVisible, true)
+                XCTAssertEqual(controller.session.environment.activeTabID, moving)
+                try await Self.poll("the torn-off window to close") {
+                    controller.window?.isVisible != true && OrbitWindowController.controller(for: controller.session.environment) == nil
+                }
+                XCTAssertNil(self.env.tab(moving))
+                XCTAssertEqual(self.env.activeTabID, source)
+                try await self.waitForDownloads(1)
+                let item = try XCTUnwrap(self.env.downloads.first)
+                XCTAssertEqual(try Data(contentsOf: item.destinationURL), Self.payload(Self.slowChunk * 24))
+            }
+        }
+    }
+}

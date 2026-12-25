@@ -30,6 +30,9 @@ final class AppEnvironment {
     let dataRoot: OrbitDataRoot
 
     let store: BrowserStore
+    @ObservationIgnored private lazy var ownUnviewedTabs = UnviewedTabs(store: store)
+    var unviewedTabs: UnviewedTabs { rootEnvironment.ownUnviewedTabs }
+    var unviewedTabIDs: Set<TabID> { unviewedTabs.ids }
     let downloadStore: DownloadStore
     let boostStore: BoostStore
     let noteStore: NoteStore
@@ -163,6 +166,8 @@ final class AppEnvironment {
     // generic "Try Again" error page over the top of it.
     var refusedCertificateTabIDs: Set<TabID> = []
     var downloadIDByTab: [TabID: UUID] = [:]
+    @ObservationIgnored var initialDownloadActions: [TabID: InitialDownloadAction] = [:]
+    @ObservationIgnored var pendingDownloadDiscards: [TabID: UUID] = [:]
 
     // chrome.webstorePrivate install consent, requested by WebStorePrivateBridge
     // and answered by SingleTabContentView's consent sheet — same shape as the
@@ -263,6 +268,8 @@ final class AppEnvironment {
     }
     /// `true` while the hover-to-reveal overlay is showing over a hidden sidebar.
     var isSidebarHoverRevealed: Bool = false
+
+    let topTabs = TopTabSwitcherState()
     var hoveredSidebarTabID: TabID?
     var expandedFolderOverride: [FolderID: Bool] = [:]
 
@@ -612,6 +619,8 @@ final class AppEnvironment {
         refusedCertificateTabIDs.removeAll()
         findResultsByTab.removeAll()
         downloadIDByTab.removeAll()
+        initialDownloadActions.removeAll()
+        pendingDownloadDiscards.removeAll()
         dismissedMiniPlayerTabIDs.removeAll()
         orbitPausedMediaTabIDs.removeAll()
         hoveredLinkURL = nil
@@ -709,6 +718,7 @@ final class AppEnvironment {
     func materializeActiveTabIfNeeded() {
         guard let spaceID = activeSpace?.id else { return }
         guard let tab = activeTab(in: spaceID) else { return }
+        markVisibleTabsViewed()
         materializeWebContents(for: tab.id, url: tab.url, isWake: true)
     }
 
@@ -793,10 +803,24 @@ final class AppEnvironment {
     /// For an independent window about to lose its active tab, the tab beside it to move to, never one another window is showing.
     func successorBeforeClosing(_ id: TabID, in spaceID: SpaceID?) -> TabID? {
         guard isIndependentStandardWindow, let spaceID, activeTabID == id else { return nil }
+        return nearestAvailableTab(to: id, in: spaceID)
+    }
+
+    private func nearestAvailableTab(to id: TabID, in spaceID: SpaceID) -> TabID? {
         let order = todayTabs(in: spaceID).map(\.id)
         guard let index = order.firstIndex(of: id) else { return nil }
         let nearest = order.indices.filter { $0 != index }.sorted { abs($0 - index) < abs($1 - index) }
         return nearest.map { order[$0] }.first { otherEnvironmentDisplaying($0) == nil }
+    }
+
+    func replaceIndependentDownloadSelection(_ id: TabID, in spaceID: SpaceID, returnTo: TabID?) {
+        guard isIndependentStandardWindow, windowActiveTabBySpace[spaceID] == id else { return }
+        if let returnTo, let previous = store.tab(returnTo), previous.spaceID == spaceID,
+           previous.section != .archived, otherEnvironmentDisplaying(returnTo) == nil {
+            windowActiveTabBySpace[spaceID] = returnTo
+        } else {
+            windowActiveTabBySpace[spaceID] = nearestAvailableTab(to: id, in: spaceID)
+        }
     }
 
     // Falls back to state.activeSpaceID raw, not activeSpace?.id: store.activeSpace
@@ -988,6 +1012,7 @@ final class AppEnvironment {
     func deleteSpace(_ id: SpaceID) {
         guard let target = space(id), !target.isTemporary, spaces.filter({ !$0.isTemporary }).count > 1 else { return }
         for tabID in state.tabs.values.filter({ $0.spaceID == id }).map(\.id) {
+            unviewedTabs.closed(tabID)
             releaseWebContents(for: tabID)
         }
         store.deleteSpace(id)
@@ -1009,6 +1034,7 @@ final class AppEnvironment {
             releaseWebContents(for: tabID)
         }
         store.removeTemporarySpace()
+        unviewedTabs.prune()
     }
 
     // Sets only the switch — a name or icon the user already chose must not be reset by automatic activation.
@@ -1053,12 +1079,25 @@ final class AppEnvironment {
     func pinnedNodes(in spaceID: SpaceID) -> [SidebarNode] { store.pinnedNodes(in: spaceID) }
 
     @discardableResult
-    func openTab(url: URL, in spaceID: SpaceID, section: TabSection = .today, activate: Bool = true, siteProfileID: SiteProfileID? = nil, openedFrom openerID: TabID? = nil) -> TabID {
+    func openTab(
+        url: URL, in spaceID: SpaceID, section: TabSection = .today, activate: Bool = true,
+        siteProfileID: SiteProfileID? = nil, openedFrom openerID: TabID? = nil,
+        onInitialDownload action: InitialDownloadAction? = nil
+    ) -> TabID {
         let tabID = scopingActiveSpaceToThisWindow {
             store.openTab(url: url, in: spaceID, section: section, activate: activate, openedFrom: openerID)
         }
+        if let action {
+            initialDownloadActions[tabID] = action
+        } else if let openerID {
+            initialDownloadActions[tabID] = .discard(returnTo: openerID, space: store.tab(openerID)?.spaceID)
+        }
         if let siteProfileID { _ = store.setSiteProfile(siteProfileID, forTab: tabID) }
-        if activate { claimSelectionForThisWindow(tabID) }
+        if activate {
+            claimSelectionForThisWindow(tabID)
+        } else {
+            unviewedTabs.openedInBackground(tabID)
+        }
         // No visit is recorded here: the page's own commit records it, with its final address and its own title. A visit
         // recorded before the load kept the address as it was asked for (before any redirect) and an empty title.
         materializeWebContents(for: tabID, url: url)
@@ -1122,6 +1161,7 @@ final class AppEnvironment {
     }
 
     func closeTab(_ id: TabID, destroyRenderer: Bool = true) {
+        unviewedTabs.closed(id)
         let spaceID = store.tab(id)?.spaceID
         let successor = successorBeforeClosing(id, in: spaceID)
         releaseWebContents(for: id, destroyRenderer: destroyRenderer)
@@ -1172,7 +1212,7 @@ final class AppEnvironment {
             tabErrors.removeValue(forKey: tabID)
             crashedTabs.remove(tabID)
             WebContentsPresentation.shared.requestPresentation(of: contents)
-            loadInTab(tabID, url: failedURL)
+            loadInTab(tabID, url: failedURL, retryingFirstLoad: true)
             return
         }
         if let contents = webContents[tabID] {
@@ -1202,6 +1242,7 @@ final class AppEnvironment {
     func closeTabKeepingBookmark(_ id: TabID, destroyRenderer: Bool = true) {
         guard let tab = store.tab(id), tab.section == .pinned else { return }
         if splitGroup(for: id) != nil { closeSplitPane(id) }
+        unviewedTabs.closed(id)
         // "-" puts the pin back as it was saved, so the page it was left on is not kept to be restored when the tab next opens.
         releaseWebContents(for: id, destroyRenderer: destroyRenderer, keepingSessionState: false)
         PaneHeaderColorResolver.shared.forget(tab: id)
@@ -1218,6 +1259,7 @@ final class AppEnvironment {
         guard let tab = store.tab(id), tab.section == .pinned else { return }
         let successor = successorBeforeClosing(id, in: tab.spaceID)
         if splitGroup(for: id) != nil { closeSplitPane(id) }
+        unviewedTabs.closed(id)
         releaseWebContents(for: id)
         PaneHeaderColorResolver.shared.forget(tab: id)
         store.removeBookmark(id)
@@ -1268,6 +1310,7 @@ final class AppEnvironment {
     }
 
     func archiveTab(_ id: TabID) {
+        unviewedTabs.closed(id)
         let spaceID = store.tab(id)?.spaceID
         let successor = successorBeforeClosing(id, in: spaceID)
         store.archiveTab(id)
@@ -1297,6 +1340,7 @@ final class AppEnvironment {
 
     func runArchiveSweep(now: Date = Date()) {
         store.runArchiveSweep(now: now)
+        unviewedTabs.prune()
     }
 
     func profileID(for spaceID: SpaceID) -> ProfileID {
@@ -1360,6 +1404,7 @@ final class AppEnvironment {
             return
         }
         scopingActiveSpaceToThisWindow { store.activateFavorite(localID, in: spaceID) }
+        markVisibleTabsViewed()
         if let tabID = store.favorite(localID, in: spaceID)?.liveTabID {
             materializeWebContents(for: tabID, url: favorite.url)
         }
@@ -1501,6 +1546,14 @@ final class AppEnvironment {
     // Must go through this, not webContents[tabID]?.load(url) directly: bumping navigationGeneration here lets a load that was queued before this one detect it has been superseded.
     // Also handles the no-renderer case, where a bare .load(url) would silently discard the navigation.
     func loadInTab(_ tabID: TabID, url: URL) {
+        loadInTab(tabID, url: url, retryingFirstLoad: false)
+    }
+
+    private func loadInTab(_ tabID: TabID, url: URL, retryingFirstLoad: Bool) {
+        pendingDownloadDiscards.removeValue(forKey: tabID)
+        if !retryingFirstLoad || initialDownloadActions[tabID] == nil {
+            initialDownloadActions[tabID] = store.tab(tabID).map(NewTabPageModel.isNewTabPage) == true ? .restoreNewTab : nil
+        }
         navigationGeneration[tabID, default: 0] += 1
         // A new navigation supersedes the failure card. Left up until the new page commits, a load that ends without committing (a download, a 204, a cancel) would keep showing the old error over a working tab.
         tabErrors.removeValue(forKey: tabID)
@@ -1645,6 +1698,7 @@ final class AppEnvironment {
     // The one place chrome.tabs is told the active tab — every path that changes it must call
     // this, not just openTab/activateTab, or extensions reading it get a wrong answer. Idempotent.
     func syncExtensionActiveTab() {
+        markVisibleTabsViewed()
         discardNewTabPageIfLeft()
         let current = activeTabID
         guard current != lastPushedActiveTabID else { return }
@@ -1697,6 +1751,14 @@ final class AppEnvironment {
         let tabID = scopingActiveSpaceToThisWindow {
             store.openTab(url: url, in: spaceID, section: .today, activate: activate, openedFrom: openerID)
         }
+        if let openerID {
+            initialDownloadActions[tabID] = .discard(returnTo: openerID, space: spaceID)
+        }
+        if activate {
+            claimSelectionForThisWindow(tabID)
+        } else {
+            unviewedTabs.openedInBackground(tabID)
+        }
         adoptWebContents(contents, for: tabID, url: url)
         if activate {
             webContents[tabID]?.focus()
@@ -1712,6 +1774,7 @@ final class AppEnvironment {
         let spaceID = activeSpace?.id ?? state.spaces.first?.id ?? UUID()
         let tab = Tab(spaceID: spaceID, section: .today, url: url)
         state.tabs[tab.id] = tab
+        initialDownloadActions[tab.id] = .detached
         adoptWebContents(contents, for: tab.id, url: url)
         return tab.id
     }
@@ -1752,6 +1815,9 @@ final class AppEnvironment {
     // whole window this tab lives in is going away, not merely this one tab.
     // `keepingSessionState` is false where the page is being thrown away on purpose (the pin reset, clearing data, a changed site profile): the tab must come back as its address says, not as the page it was left on.
     func releaseWebContents(for tabID: TabID, windowClosing: Bool = false, destroyRenderer: Bool = true, keepingSessionState: Bool = true) {
+        initialDownloadActions.removeValue(forKey: tabID)
+        pendingDownloadDiscards.removeValue(forKey: tabID)
+        downloadIDByTab.removeValue(forKey: tabID)
         if !keepingSessionState { forgetSessionState(for: tabID) }
         ReaderCoordinator.shared.tabDidRelease(tabID)
         DarkModeRevealCenter.shared.discard(tabID)
@@ -2097,6 +2163,7 @@ final class AppEnvironment {
 
     /// Called by the pane each time it puts a renderer on screen; a page never shown has no picture worth keeping.
     func noteRendererShown(_ contentsID: UUID) {
+        markVisibleTabsViewed()
         rootEnvironment.shownRendererIDs.insert(contentsID)
         warmedRendererWasShown(contentsID)
     }
@@ -2283,6 +2350,7 @@ final class AppEnvironment {
     @discardableResult
     func restoreData(from backup: StateBackup, scope: RestoreDataScope = .sidebar) throws -> RestoreOutcome {
         let outcome = try store.restore(from: backup, scope: scope)
+        unviewedTabs.prune()
         for tabID in Array(webContents.keys) {
             releaseWebContents(for: tabID)
         }
@@ -2514,9 +2582,12 @@ final class AppEnvironment {
         downloadStore.updateProgress(id: id, progress: progress)
     }
 
-    // Tells the engine, not just the local record, or the transfer keeps running underneath a UI that shows it cancelled; reaches every tab's WebContents rather than downloadIDByTab, which remembers only the most recent download per tab.
     func cancelDownload(_ id: UUID) {
         downloadStore.cancel(id)
+        if WebKitDownloads.shared.isTracking(id) {
+            WebKitDownloads.shared.cancel(id: id)
+            return
+        }
         for contents in webContents.values {
             contents.cancelDownload(id: id)
         }

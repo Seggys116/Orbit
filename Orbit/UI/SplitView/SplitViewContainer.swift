@@ -57,6 +57,7 @@ struct SplitViewContainer: View {
                 if mountsFocusObserver, let group, group.tabIDs.count > 1 {
                     PaneRearrangeObserver(
                         frames: tabIDs.map { geometry.frames[$0] ?? .zero },
+                        ignores: { env.topTabs.covers($0) },
                         onTarget: { target, edge in
                             guard let target, let edge, tabIDs.indices.contains(target) else {
                                 env.activeSplitDropZone = nil
@@ -167,9 +168,9 @@ struct SplitViewContainer: View {
                         if mountsFocusObserver, group != nil {
                             SplitPaneFocusObserver(
                                 onClick: { env.focusSplitPane(index: index) },
-                                ignores: { point, windowWidth in
-                                    Self.floatingSidebarCovers(
-                                        x: point.x, windowWidth: windowWidth,
+                                ignores: { event in
+                                    env.topTabs.covers(event) || Self.floatingSidebarCovers(
+                                        x: event.locationInWindow.x, windowWidth: event.window?.frame.width ?? 0,
                                         sidebarWidth: env.effectiveSidebarWidth, isRevealed: env.isSidebarHoverRevealed
                                     )
                                 }
@@ -288,8 +289,7 @@ struct SplitDividerView: View {
 
 private struct SplitPaneFocusObserver: NSViewRepresentable {
     var onClick: () -> Void
-    /// A press at this point (window coordinates, with the window's width) that something drawn over the page has taken.
-    var ignores: (CGPoint, CGFloat) -> Bool = { _, _ in false }
+    var ignores: (NSEvent) -> Bool = { _ in false }
 
     #if DEBUG
     @Environment(\.orbitScreenshotModeDragDisabled) private var screenshotModeRepresentableDisabled
@@ -312,7 +312,7 @@ private struct SplitPaneFocusObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var onClick: (() -> Void)?
-        var ignores: ((CGPoint, CGFloat) -> Bool)?
+        var ignores: ((NSEvent) -> Bool)?
         #if DEBUG
         var isArmed = true
         #endif
@@ -329,7 +329,7 @@ private struct SplitPaneFocusObserver: NSViewRepresentable {
                 #endif
                 guard let window = self.window, event.window === window else { return event }
                 let locationInView = self.convert(event.locationInWindow, from: nil)
-                if self.ignores?(event.locationInWindow, window.frame.width) == true { return event }
+                if self.ignores?(event) == true { return event }
                 if self.bounds.contains(locationInView) {
                     self.onClick?()
                 }
@@ -362,6 +362,7 @@ private struct SplitPaneFocusObserver: NSViewRepresentable {
 /// Command-drag on a pane of a split moves it. A Command press that never moves is an ordinary click and goes to the page unchanged.
 private struct PaneRearrangeObserver: NSViewRepresentable {
     var frames: [CGRect]
+    var ignores: (NSEvent) -> Bool
     /// The pane under the pointer (never the dragged one) and the side of it the drop would land on.
     var onTarget: (_ target: Int?, _ edge: SplitEdge?) -> Void
     var onDrop: (_ source: Int, _ target: Int, _ edge: SplitEdge) -> Void
@@ -371,6 +372,7 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
 
     func updateNSView(_ view: ObserverView, context: Context) {
         view.frames = frames
+        view.ignores = ignores
         view.onTarget = onTarget
         view.onDrop = onDrop
         view.onEnd = onEnd
@@ -378,6 +380,7 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var frames: [CGRect] = []
+        var ignores: ((NSEvent) -> Bool)?
         var onTarget: ((Int?, SplitEdge?) -> Void)?
         var onDrop: ((Int, Int, SplitEdge) -> Void)?
         var onEnd: (() -> Void)?
@@ -430,7 +433,7 @@ private struct PaneRearrangeObserver: NSViewRepresentable {
             guard !replaying, let window, event.window === window else { return event }
             switch event.type {
             case .leftMouseDown:
-                guard event.modifierFlags.contains(.command), frames.count > 1 else { return event }
+                guard event.modifierFlags.contains(.command), frames.count > 1, ignores?(event) != true else { return event }
                 let point = local(event)
                 guard bounds.contains(convert(event.locationInWindow, from: nil)),
                       let source = frames.firstIndex(where: { $0.contains(point) }) else { return event }

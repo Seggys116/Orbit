@@ -12,6 +12,8 @@ enum TodayListItem: Identifiable {
     }
 }
 
+extension TodayListItem: Equatable {}
+
 // Driven off adjacency, not off a lookup of every tab with this name: a group split in two by a later drag draws two headers with the same name rather than silently reordering the list.
 func tidyGroupedTodayItems(_ tabs: [Tab], splitGroup: (TabID) -> SplitGroup?) -> [TodayListItem] {
     var items: [TodayListItem] = []

@@ -36,7 +36,8 @@ extension View {
     func gitHubLiveFolderToast(
         for space: Space,
         theme: SpaceTheme,
-        presenter: GitHubLiveFolderToastPresenter
+        presenter: GitHubLiveFolderToastPresenter,
+        showOverlay: Bool = true
     ) -> some View {
         let activation = GitHubLiveFolderActivation(
             spaceID: space.id,
@@ -44,7 +45,7 @@ extension View {
         )
         return self
             .overlay(alignment: .bottom) {
-                GitHubLiveFolderToastView(theme: theme, presenter: presenter)
+                if showOverlay { GitHubLiveFolderToastView(theme: theme, presenter: presenter) }
             }
             .onChange(of: activation) { previous, current in
                 guard previous.spaceID == current.spaceID else { return }

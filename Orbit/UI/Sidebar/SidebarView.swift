@@ -39,6 +39,7 @@ struct SidebarView: View {
 
     private func standardContent(for space: Space) -> some View {
         // A subview is omitted from this VStack entirely, not rendered at zero height, whenever it should contribute no space: spacing: is charged between every adjacent subview pair regardless of how small any one of them reports its own height.
+        let showsNotices = env.topTabStyle == nil
         let hasPinnedNodes = !env.pinnedNodes(in: space.id).isEmpty
         let showPinnedSection = hasPinnedNodes && !space.isPinnedSectionCollapsed
         let showsLiveFolderAlone = !space.isTemporary
@@ -70,7 +71,7 @@ struct SidebarView: View {
 
             SidebarMiniPlayerTray(theme: space.theme)
 
-            TidyDownloadCardView(theme: space.theme)
+            if showsNotices { TidyDownloadCardView(theme: space.theme) }
 
             SidebarBottomBar(theme: space.theme)
                 .padding(.bottom, OrbitMetrics.sidebarInterSectionGap)
@@ -86,6 +87,7 @@ struct SidebarView: View {
         }
         .gitHubLiveFolderToast(for: space, theme: space.theme, presenter: .shared)
         .persistenceFailureToast(theme: space.theme)
+        .environment(\.showsSidebarToasts, showsNotices)
         .onHover { isHovered = $0 }
     }
 

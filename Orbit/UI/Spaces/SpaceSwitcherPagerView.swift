@@ -127,7 +127,7 @@ struct SpaceSwitcherPagerView: View {
             }
             .dropDestination(for: SpacePagerDragPayload.self) { items, _ in
                 guard let item = items.first, item.spaceID != space.id else { return false }
-                reorder(dragged: item.spaceID, onto: space.id)
+                Self.reorder(dragged: item.spaceID, onto: space.id, env: env)
                 return true
             } isTargeted: { _ in }
             .sidebarPayloadDropDestination { items, _ in
@@ -149,25 +149,44 @@ struct SpaceSwitcherPagerView: View {
     }
 
     private func dotMenuEntries(space: Space, index: Int) -> [OrbitContextMenuEntry] {
+        Self.menuEntries(space: space, index: index, env: env) { action in
+            switch action {
+            case .rename:
+                editingSpaceID = space.id
+                isEditPresented = true
+            case .icon:
+                iconChooserSpaceID = space.id
+                isIconChooserPresented = true
+            case .theme:
+                themeEditorSpaceID = space.id
+                isThemeEditorPresented = true
+            }
+        }
+    }
+
+    enum Editor: String, Identifiable {
+        case rename, icon, theme
+        var id: String { rawValue }
+    }
+
+    static func menuEntries(space: Space, index: Int, env: AppEnvironment, edit: @escaping (Editor) -> Void) -> [OrbitContextMenuEntry] {
+        let orderedSpaces = env.pagerSpaces
         let entries: [OrbitContextMenuEntry] = [
             .item(OrbitContextMenuItem(title: "New Folder", systemImage: "folder.badge.plus") {
                 env.createFolder(name: "New Folder", in: space.id)
             }),
             .item(OrbitContextMenuItem(title: "Paste as New Tab", systemImage: "doc.on.clipboard") {
-                pasteAsNewTab(into: space.id)
+                pasteAsNewTab(into: space.id, env: env)
             }),
             .divider(),
             .item(OrbitContextMenuItem(title: "Rename Space", systemImage: "pencil") {
-                editingSpaceID = space.id
-                isEditPresented = true
+                edit(.rename)
             }),
             .item(OrbitContextMenuItem(title: "Change Icon…", systemImage: "face.smiling") {
-                iconChooserSpaceID = space.id
-                isIconChooserPresented = true
+                edit(.icon)
             }),
             .item(OrbitContextMenuItem(title: "Theme…", systemImage: "paintpalette") {
-                themeEditorSpaceID = space.id
-                isThemeEditorPresented = true
+                edit(.theme)
             }),
             .divider(),
             .item(OrbitContextMenuItem(title: "Duplicate", systemImage: "plus.square.on.square") {
@@ -194,7 +213,7 @@ struct SpaceSwitcherPagerView: View {
         return entries.removingItems(titled: ["New Folder", "Duplicate", "Delete"])
     }
 
-    private func pasteAsNewTab(into spaceID: SpaceID) {
+    private static func pasteAsNewTab(into spaceID: SpaceID, env: AppEnvironment) {
         guard let string = NSPasteboard.general.string(forType: .string) else { return }
         guard let url = env.resolveTypedInput(string) else { return }
         env.openTab(url: url, in: spaceID)
@@ -209,8 +228,8 @@ struct SpaceSwitcherPagerView: View {
     }
 
 
-    private func reorder(dragged draggedID: SpaceID, onto targetID: SpaceID) {
-        var ids = orderedSpaces.map(\.id)
+    static func reorder(dragged draggedID: SpaceID, onto targetID: SpaceID, env: AppEnvironment) {
+        var ids = env.pagerSpaces.map(\.id)
         guard let from = ids.firstIndex(of: draggedID), let to = ids.firstIndex(of: targetID) else { return }
         ids.remove(at: from)
         ids.insert(draggedID, at: to)

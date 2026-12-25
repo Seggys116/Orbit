@@ -854,4 +854,25 @@ final class SplitLayoutMenuTests: XCTestCase {
         XCTAssertFalse(SplitViewContainer.floatingSidebarCovers(x: 700, windowWidth: 1400, sidebarWidth: 280, isRevealed: true), "a press well inside the page is still the page's")
         XCTAssertFalse(SplitViewContainer.floatingSidebarCovers(x: 40, windowWidth: 1400, sidebarWidth: 280, isRevealed: false), "with the sidebar away, the whole width is the page")
     }
+
+    func test_aPressOnTheTabSwitcher_isNotAPressOnThePaneBeneathIt() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        func press(fromTop y: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: 300, y: 600 - y), modifierFlags: .command, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 2, pressure: 1
+            ))
+        }
+        env.topTabs.coveredFrame = CGRect(x: 0, y: 0, width: 900, height: 240)
+        XCTAssertTrue(env.topTabs.covers(try press(fromTop: 20)))
+        XCTAssertFalse(env.topTabs.covers(try press(fromTop: 300)), "a press below the switcher is still the page's")
+
+        env.topTabs.coveredFrame = .null
+        XCTAssertFalse(env.topTabs.covers(try press(fromTop: 20)), "with the switcher gone, the whole window is the page")
+
+        env.topTabs.countFrame = CGRect(x: 280, y: 10, width: 62, height: 23)
+        XCTAssertTrue(env.topTabs.covers(try press(fromTop: 20)), "a press on the tab count is not a press on the pane whose toolbar has it")
+        XCTAssertFalse(env.topTabs.covers(try press(fromTop: 40)))
+    }
 }
