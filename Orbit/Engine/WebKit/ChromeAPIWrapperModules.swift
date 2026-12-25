@@ -311,7 +311,8 @@ enum ChromeAPIWrapperModules {
               try {
                 native.addListener(function (details) {
                   if (details && typeof details.frameId === "number" && details.frameId !== 0) {
-                    ours.__orbitDispatch(subframeDetails(name, details));
+                    var shown = [subframeDetails(name, details)];
+                    withShownTabIDs(detailsTabSlots(shown), function () { ours.__orbitDispatch(shown[0]); });
                   }
                 });
               } catch (e) {}
