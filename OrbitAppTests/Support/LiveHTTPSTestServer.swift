@@ -60,7 +60,8 @@ final class LiveHTTPSTestServer {
         subjectCommonName: String = "127.0.0.1",
         notBefore: Date = Date(timeIntervalSince1970: 1_262_304_000),  // 2010-01-01
         notAfter: Date = Date(timeIntervalSince1970: 1_293_840_000),   // 2011-01-01
-        port requestedPort: UInt16? = nil
+        port requestedPort: UInt16? = nil,
+        keepsConnectionsOpen: Bool = false
     ) throws {
         certificate = CertificateFacts(
             issuerCommonName: issuerCommonName,
@@ -96,7 +97,7 @@ final class LiveHTTPSTestServer {
             throw ServerError.listener(String(describing: error))
         }
         let queue = DispatchQueue(label: "OrbitAppTests.LiveHTTPSTestServer")
-        let connections = LiveHTTPSConnections(routes: routes, queue: queue)
+        let connections = LiveHTTPSConnections(routes: routes, queue: queue, keepsOpen: keepsConnectionsOpen)
         listener.newConnectionHandler = { connection in connections.serve(connection) }
         self.listener = listener
         self.connections = connections
@@ -161,16 +162,18 @@ nonisolated private final class ListenerOutcome: @unchecked Sendable {
     }
 }
 
-/// answers one HTTP/1.1 request per connection, then closes it, as `Connection: close` promises.
+/// answers one HTTP/1.1 request per connection, then closes it, as `Connection: close` promises, unless told to keep it open.
 nonisolated private final class LiveHTTPSConnections: @unchecked Sendable {
     private let routes: [String: LiveHTTPSTestServer.Route]
     private let queue: DispatchQueue
+    private let keepsOpen: Bool
     private let lock = NSLock()
     private var open: [ObjectIdentifier: NWConnection] = [:]
     private var isCancelled = false
 
-    init(routes: [String: LiveHTTPSTestServer.Route], queue: DispatchQueue) {
+    init(routes: [String: LiveHTTPSTestServer.Route], queue: DispatchQueue, keepsOpen: Bool) {
         self.routes = routes
+        self.keepsOpen = keepsOpen
         self.queue = queue
     }
 
@@ -215,6 +218,7 @@ nonisolated private final class LiveHTTPSConnections: @unchecked Sendable {
             if let data { buffer.append(data) }
             if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 self.respond(on: connection, head: buffer[..<end.lowerBound])
+                if self.keepsOpen { self.receiveHead(on: connection, buffered: Data(buffer[end.upperBound...])) }
             } else if isComplete || error != nil {
                 connection.cancel()
             } else {
@@ -240,9 +244,13 @@ nonisolated private final class LiveHTTPSConnections: @unchecked Sendable {
             response = "HTTP/1.1 404 Not Found\r\n"
             response += "Content-Length: 0\r\n"
         }
-        response += "Connection: close\r\n\r\n"
+        response += "Connection: \(keepsOpen ? "keep-alive" : "close")\r\n\r\n"
         var payload = Data(response.utf8)
         payload.append(body)
+        if keepsOpen {
+            connection.send(content: payload, completion: .contentProcessed { _ in })
+            return
+        }
         connection.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })

@@ -179,27 +179,76 @@ final class CertificateInterstitialLiveTests: LiveEnvironmentTestCase {
     }
 
     func testRemovingTheExceptionBringsTheQuestionBack() throws {
-        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (listed: Bool, stillListed: Bool, host: String) in
-            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)])
+        try assertRemovingTheExceptionBringsTheQuestionBack(keepsConnectionsOpen: false)
+    }
+
+    // WebKit checks a certificate only as a connection opens, and most sites keep theirs open.
+    func testRemovingTheExceptionBringsTheQuestionBackOverAnOpenConnection() throws {
+        try assertRemovingTheExceptionBringsTheQuestionBack(keepsConnectionsOpen: true)
+    }
+
+    private func assertRemovingTheExceptionBringsTheQuestionBack(keepsConnectionsOpen: Bool) throws {
+        typealias Observed = (listed: Bool, stillListed: Bool, host: String, restored: Bool, refused: Bool)
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> Observed in
+            let server = try LiveHTTPSTestServer(
+                routes: ["/": .init(body: Self.securedPage)], keepsConnectionsOpen: keepsConnectionsOpen
+            )
             defer { server.stop() }
             let fixture = try await Fixture.make(loading: server.baseURL)
             defer { fixture.tearDown() }
             try await Self.proceed(fixture)
 
             let session = fixture.contents.session
-            guard let exception = SiteControlPopoverView.certificateException(for: server.baseURL, session: session) else {
-                return (false, false, "")
+            func exception() -> CertificateException? {
+                SiteControlPopoverView.certificateException(for: server.baseURL, session: session)
             }
-            SiteControlPopoverView.removeCertificateException(exception, contents: fixture.contents)
-            let stillListed = SiteControlPopoverView.certificateException(for: server.baseURL, session: session) != nil
-            let problem = try await Self.waitForInterstitial(fixture)
+            guard let first = exception() else { return (false, false, "", false, false) }
+            SiteControlPopoverView.removeCertificateException(first, contents: fixture.contents)
+            let stillListed = exception() != nil
+            let problem = try await Self.proceed(fixture)
+
+            guard let second = exception() else { return (true, stillListed, problem.host, false, false) }
+            SiteControlPopoverView.removeCertificateException(second, contents: fixture.contents)
+            _ = try await Self.waitForInterstitial(fixture)
             fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: false)
-            return (true, stillListed, problem.host)
+            let left = await Self.waitUntilNotShowing("Orbit Cert Secured Page", fixture)
+            fixture.contents.load(server.baseURL)
+            _ = try await Self.waitForInterstitial(fixture)
+            return (true, stillListed, problem.host, true, left && exception() == nil)
         }
 
         XCTAssertTrue(observed.listed, "the site controls had no exception to remove")
         XCTAssertFalse(observed.stillListed)
         XCTAssertEqual(observed.host, "127.0.0.1")
+        XCTAssertTrue(observed.restored, "proceeding again saved no exception")
+        XCTAssertTrue(observed.refused, "refusing left the rejected page open or its exception saved")
+    }
+
+    func testRefusingAPageOverAnOpenConnectionStaysOnThePageBefore() throws {
+        let observed = try WebKitLiveEngineHost.runLive(timeout: 120) { () -> (title: String, problem: Bool, error: Bool) in
+            let server = try LiveHTTPSTestServer(routes: ["/": .init(body: Self.securedPage)], keepsConnectionsOpen: true)
+            defer { server.stop() }
+            let plain = try LiveHTTPTestServer(routes: [
+                "/": LiveHTTPTestServer.Route(contentType: "text/html", body: Self.plainPage),
+            ])
+            defer { plain.stop() }
+            let fixture = try await Fixture.make(loading: server.baseURL)
+            defer { fixture.tearDown() }
+            _ = try await Self.earlyChallenge(fixture, server: server)
+
+            fixture.contents.load(plain.baseURL)
+            try await Self.waitForTitle("Orbit Cert Plain Page", fixture)
+            fixture.contents.load(server.baseURL)
+            _ = try await Self.waitForInterstitial(fixture)
+            fixture.env.resolveCertificateDecision(for: fixture.tabID, proceed: false)
+            try await Task.sleep(for: .seconds(1))
+            let title = try await fixture.contents.evaluateJavaScript("document.title") as? String ?? ""
+            return (title, fixture.env.certificateProblems[fixture.tabID] != nil, fixture.env.tabErrors[fixture.tabID] != nil)
+        }
+
+        XCTAssertEqual(observed.title, "Orbit Cert Plain Page")
+        XCTAssertFalse(observed.problem)
+        XCTAssertFalse(observed.error)
     }
 
     // WebKit can open a reload's connection before it announces the navigation.
@@ -630,6 +679,14 @@ final class CertificateInterstitialLiveTests: LiveEnvironmentTestCase {
             accept: { await contents.acceptsCertificate(trust, space: space, problem: problem) },
             isApproved: { contents.certificateExceptions.isApproved(trust: trust, host: "127.0.0.1", port: port, profile: profile) }
         )
+    }
+
+    private static func waitUntilNotShowing(_ title: String, _ fixture: Fixture) async -> Bool {
+        for _ in 0..<200 {
+            if ((try? await fixture.contents.evaluateJavaScript("document.title")) as? String) != title { return true }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return false
     }
 
     private static func waitForQuestion(_ fixture: Fixture) async throws -> Bool {

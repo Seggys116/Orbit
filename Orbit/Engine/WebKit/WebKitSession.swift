@@ -11,6 +11,8 @@ final class WebKitSession: EngineSession {
     /// An explicit override; nil means each web view sends its own default identity.
     private(set) var userAgent: String?
     private let attachedViews = NSHashTable<WKWebView>.weakObjects()
+    /// Sites with connections a certificate exception let WebKit open. It may hold one open and never ask about it again.
+    var openedOnException: [String: OpenedOnException] = [:]
 
     // nil for a non-persistent session: its decisions live and die in memory.
     let contentSettingsFileURL: URL?
