@@ -44,6 +44,9 @@ final class WebKitContentsExtras {
     /// One answer per host for a main-frame navigation: WebKit repeats a failed trust challenge, and a refusal must not reopen the interstitial.
     var trustDecisions: [String: TrustDecision] = [:]
 
+    /// This navigation's certificate was refused, which WebKit reports as a cancelled load or one that became a download.
+    var refusedCertificate = false
+
     /// A password prompt that is on screen, keyed by protection space. A second challenge for the same space waits for it instead of stacking another prompt.
     var credentialPrompts: [String: Task<HTTPCredentialResponse?, Never>] = [:]
 

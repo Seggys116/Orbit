@@ -1412,7 +1412,16 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         if !isDownload, let url = navigationResponse.response.url {
             SiteDarkModeRuntime.shared.prepareNavigation(self, to: url, isMainFrame: navigationResponse.isForMainFrame)
         }
-        decisionHandler(isDownload ? .download : .allow)
+        let policy: WKNavigationResponsePolicy = isDownload ? .download : .allow
+        guard navigationResponse.isForMainFrame, let url = navigationResponse.response.url, arrivedOnRemovedException(url) else {
+            decisionHandler(policy)
+            return
+        }
+        Task { @MainActor in
+            let isAccepted = await self.acceptsRemovedException(for: url)
+            if !isAccepted { self.extras.refusedCertificate = true }
+            decisionHandler(isAccepted ? policy : .cancel)
+        }
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
@@ -1632,12 +1641,14 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         let exceptions = certificateExceptions
         let profile = webKitSession.identifier
         Self.trustEvaluationQueue.async {
+            let found = Self.certificateProblem(from: pendingChallenge)
             let problem = Self.unapproved(
-                Self.certificateProblem(from: pendingChallenge), trust: pendingTrust,
+                found, trust: pendingTrust,
                 space: pendingChallenge.protectionSpace, exceptions: exceptions, profile: profile
             )
             Task { @MainActor in
                 guard let problem else {
+                    self.noteConnectionOpened(to: pendingChallenge.protectionSpace, trust: pendingTrust, problem: found)
                     completionHandler(Self.untroubledServerTrustDisposition, URLCredential(trust: pendingTrust))
                     return
                 }
@@ -1648,6 +1659,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
                 }
                 let allow = await self.acceptsCertificate(pendingTrust, space: pendingChallenge.protectionSpace, problem: problem)
                 if allow {
+                    self.noteConnectionOpened(to: pendingChallenge.protectionSpace, trust: pendingTrust, problem: problem)
                     completionHandler(.useCredential, URLCredential(trust: pendingTrust))
                 } else {
                     completionHandler(.cancelAuthenticationChallenge, nil)
@@ -1813,7 +1825,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         return nil
     }
 
-    private func publishNavigation() {
+    func publishNavigation() {
         delegate?.webContentsDidChangeNavigationState(self)
     }
 
@@ -1863,7 +1875,14 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
 
     private func fail(_ error: Error) {
         let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+        let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+        // WebKitErrorFrameLoadInterruptedByPolicyChange.
+        let isInterrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
+        if extras.refusedCertificate, isCancelled || isInterrupted {
+            finishRefusedCertificate(failingURL: nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+            return
+        }
+        if isCancelled {
             // Also what a newer load does to the one it replaced, so the request it set stays.
             settleAfterCancelledNavigation()
             return
@@ -1872,8 +1891,8 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         extras.requestedLoadURL = nil
         extras.reloadAfterRestore = false
         awaitingRestoredPage = false
-        // WebKitErrorFrameLoadInterruptedByPolicyChange: the load became a download.
-        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+        // The load became a download.
+        if isInterrupted {
             navigationState.isLoading = false
             publishNavigation()
             return

@@ -87,11 +87,62 @@ extension WebKitWebContents {
         // Another tab may have approved it since this challenge was evaluated.
         if certificateExceptions.isApproved(trust: trust, host: space.host, port: space.port, profile: webKitSession.identifier) { return true }
         let question = CertificateExceptionStore.fingerprint(of: trust) ?? ""
-        guard await trustDecision(for: space, question: question, problem: problem) else { return false }
+        guard await trustDecision(for: space, question: question, problem: problem) else {
+            extras.refusedCertificate = true
+            return false
+        }
         if !isClosed {
             certificateExceptions.approve(trust: trust, host: space.host, port: space.port, profile: webKitSession.identifier)
         }
         return true
+    }
+
+    /// `problem` is what the exception overlooked, nil when the certificate needed none.
+    func noteConnectionOpened(to space: URLProtectionSpace, trust: SecTrust, problem: CertificateProblem?) {
+        let site = Self.trustDecisionKey(host: space.host, port: space.port)
+        webKitSession.openedOnException[site, default: OpenedOnException()].certificate = problem.map { ($0, trust) }
+    }
+
+    /// Leaves the page before it in place, unless what is still on screen came from the refused site.
+    func finishRefusedCertificate(failingURL: URL?) {
+        extras.refusedCertificate = false
+        extras.requestedLoadURL = nil
+        let refused = failingURL ?? navigationState.url
+        let live = webView.url
+        navigationState.isLoading = false
+        if let live { navigationState.url = live }
+        publishNavigation()
+        let isStillShowing = live?.scheme?.lowercased() == "https" && live?.host == refused?.host && live?.port == refused?.port
+        delegate?.webContents(self, didFailLoading: EngineError(code: isStillShowing ? .certificateInvalid : .cancelled, url: refused))
+    }
+
+    /// WebKit asks about a certificate only as a connection opens, so a page can arrive over one whose exception is gone.
+    func arrivedOnRemovedException(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let space = Self.trustSpace(of: url),
+              let opened = webKitSession.openedOnException[Self.trustDecisionKey(host: space.host, port: space.port)]
+        else { return false }
+        let profile = webKitSession.identifier
+        if opened.usedOutdatedEncryption,
+           !certificateExceptions.isOutdatedEncryptionApproved(host: space.host, port: space.port, profile: profile) { return true }
+        guard let certificate = opened.certificate else { return false }
+        return !certificateExceptions.isApproved(trust: certificate.trust, host: space.host, port: space.port, profile: profile)
+    }
+
+    func acceptsRemovedException(for url: URL) async -> Bool {
+        guard let space = Self.trustSpace(of: url),
+              let opened = webKitSession.openedOnException[Self.trustDecisionKey(host: space.host, port: space.port)]
+        else { return true }
+        if opened.usedOutdatedEncryption, !(await acceptsOutdatedEncryption(space: space, isMainDocument: true)) { return false }
+        guard let certificate = opened.certificate else { return true }
+        return await acceptsCertificate(certificate.trust, space: space, problem: certificate.problem)
+    }
+
+    private static func trustSpace(of url: URL) -> URLProtectionSpace? {
+        guard let host = url.host else { return nil }
+        return URLProtectionSpace(
+            host: host, port: url.port ?? 443, protocol: "https", realm: nil,
+            authenticationMethod: NSURLAuthenticationMethodServerTrust
+        )
     }
 
     @objc(webView:authenticationChallenge:shouldAllowDeprecatedTLS:)
@@ -104,7 +155,12 @@ extension WebKitWebContents {
         // Read now, while the URLs still describe the navigation that raised the challenge.
         let isMainDocument = Self.challengeIsForMainDocument(space, documentURLs: challengeDocumentURLs)
         Task { @MainActor in
-            decisionHandler(await self.acceptsOutdatedEncryption(space: space, isMainDocument: isMainDocument))
+            let isAccepted = await self.acceptsOutdatedEncryption(space: space, isMainDocument: isMainDocument)
+            if isAccepted {
+                let site = Self.trustDecisionKey(host: space.host, port: space.port)
+                self.webKitSession.openedOnException[site, default: OpenedOnException()].usedOutdatedEncryption = true
+            }
+            decisionHandler(isAccepted)
         }
     }
 
@@ -126,6 +182,7 @@ extension WebKitWebContents {
     /// A question still on screen for the same address carries over: WebKit can raise it before it announces the navigation.
     func beginTrustDecisions(for url: URL) {
         let site = Self.trustDecisionKey(host: url.host ?? "", port: url.port ?? 443)
+        extras.refusedCertificate = false
         extras.trustDecisions = extras.trustDecisions.filter { !$0.value.isAnswered && $0.value.site == site }
     }
 
@@ -174,6 +231,11 @@ extension WebKitWebContents {
         navigationState.security = level
         delegate?.webContentsDidChangeNavigationState(self)
     }
+}
+
+struct OpenedOnException {
+    var certificate: (problem: CertificateProblem, trust: SecTrust)?
+    var usedOutdatedEncryption = false
 }
 
 struct TrustDecision {

@@ -231,7 +231,7 @@ extension AppEnvironment: WebContentsDelegate {
         // to show a "Try Again" page for. Consumed once — a later, unrelated failure still surfaces normally.
         if error.code == .certificateInvalid || error.code == .cancelled,
            refusedCertificateTabIDs.remove(tabID) != nil {
-            unwindRefusedCertificateNavigation(for: tabID)
+            if error.code == .certificateInvalid { unwindRefusedCertificateNavigation(for: tabID) }
             return
         }
         guard error.code != .cancelled else { return }
@@ -510,17 +510,13 @@ extension AppEnvironment: WebContentsDelegate {
         refusedCertificateTabIDs.insert(tabID)
     }
 
-    /// Driven from `didFailLoading`, not `resolveCertificateDecision`: at answer time nothing has
-    /// committed yet, so going back immediately would overshoot. Waiting unwinds exactly one entry.
+    /// Leaves a page of the refused site that is still on screen, as after a reload. Any other page stays.
     private func unwindRefusedCertificateNavigation(for tabID: TabID) {
         guard let contents = webContents[tabID] else { return }
         if contents.navigationState.canGoBack {
             contents.goBack()
         } else {
-            // Nowhere to go back to. Closing destroys the WebContents, which
-            // is itself the engine's fail-closed path for anything still
-            // pending on it.
-            closeTab(tabID)
+            closeTabPreservingBookmark(tabID)
         }
     }
 
