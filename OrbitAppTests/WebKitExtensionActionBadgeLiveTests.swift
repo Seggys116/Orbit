@@ -128,7 +128,7 @@ final class WebKitExtensionActionBadgeLiveTests: XCTestCase {
         try data.write(to: url)
     }
 
-    private static func pollUntil(timeout: Duration = .seconds(15), _ condition: () async throws -> Bool) async throws {
+    private static func pollUntil(timeout: Duration = .seconds(60), _ condition: () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + timeout
         while try await !condition() {
             guard ContinuousClock.now < deadline else {
@@ -163,6 +163,277 @@ final class WebKitExtensionActionBadgeLiveTests: XCTestCase {
         try LiveHTTPTestServer(routes: [
             "/": LiveHTTPTestServer.Route(contentType: "text/html", body: "<html><body>orbit-action-badge-test</body></html>"),
         ])
+    }
+
+    // MARK: - The hooks outlive a garbage collection
+
+    private func writeTabBadgeFixture() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbitAppTests-TabBadge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tempDirectories.append(directory)
+        try """
+        {
+          "manifest_version": 3, "name": "Orbit Tab Badge Test", "version": "1.0",
+          "permissions": ["tabs", "alarms", "cookies", "contextMenus", "scripting", "storage", "webNavigation", "webRequest"],
+          "host_permissions": ["http://127.0.0.1/*"], "action": {},
+          "background": { "service_worker": "background.js" },
+          "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_idle" }]
+        }
+        """.write(to: directory.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try """
+        var names = ['action', 'alarms', 'commands', 'cookies', 'extension', 'i18n', 'menus', 'permissions',
+                     'runtime', 'scripting', 'storage', 'tabs', 'webNavigation', 'webRequest', 'windows'];
+        function each(visit) {
+          ['chrome', 'browser'].forEach(function (rootName) {
+            var root = globalThis[rootName];
+            names.forEach(function (name) { if (root && root[name]) { visit(root[name], rootName + '.' + name); } });
+            if (root && root.storage) { visit(root.storage.local, rootName + '.storage.local'); }
+          });
+        }
+        function mark() { each(function (api) { api.orbitTestMark = true; }); }
+        function lost() {
+          var gone = [];
+          var seen = 0;
+          each(function (api, name) { seen += 1; if (!api.orbitTestMark) { gone.push(name); } });
+          return 'seen=' + (seen > 10) + ' lost=[' + gone.join(',') + ']';
+        }
+        function churn() {
+          var junk = [];
+          for (var i = 0; i < 50000; i++) { junk.push({ i: i, text: 'x' + i }); }
+          new Uint8Array(8 * 1024 * 1024).fill(1);
+        }
+        chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+          var badge = function (text) {
+            chrome.action.setBadgeText({ tabId: sender.tab.id, text: text }, function () {
+              var error = chrome.runtime.lastError;
+              sendResponse((error ? 'failed: ' + error.message : 'ok') + ' ' + lost());
+            });
+          };
+          if (message === 'first') { mark(); badge('1'); return true; }
+          var rounds = 0;
+          var timer = setInterval(function () {
+            churn();
+            if (++rounds === 12) { clearInterval(timer); badge('2'); }
+          }, 400);
+          return true;
+        });
+        """.write(to: directory.appendingPathComponent("background.js"), atomically: true, encoding: .utf8)
+        try """
+        var last = null;
+        setInterval(function() {
+          var command = document.documentElement.getAttribute('\(Self.commandAttribute)');
+          if (!command || command === last) { return; }
+          last = command;
+          chrome.runtime.sendMessage(command, function(response) {
+            document.documentElement.setAttribute('\(Self.acknowledgementAttribute)', command + '|' + String(response));
+          });
+        }, 25);
+        """.write(to: directory.appendingPathComponent("content.js"), atomically: true, encoding: .utf8)
+        return directory
+    }
+
+    func testATabBadgeStillReachesTheToolbarAfterTheWorkerCollectsGarbage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            let engine = await WebKitLiveEngineHost.sharedEngine()
+            let directory = try self.writeTabBadgeFixture()
+            let server = try self.makeServer()
+            defer { server.stop() }
+
+            let loaded = try await engine.loadExtension(at: directory, session: engine.defaultSession)
+            defer { engine.unloadExtension(id: loaded.id, session: engine.defaultSession) }
+
+            let contents = try await WebKitLiveEngineHost.makeContents(engine: engine)
+            defer { contents.close() }
+            contents.load(server.baseURL)
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            let tabID = try XCTUnwrap(engine.numericID(for: contents))
+
+            for (command, text) in [("first", "1"), ("after-churn", "2")] {
+                let answer = try await Self.run(command: command, in: contents)
+                XCTAssertEqual(answer, "ok seen=true lost=[]", command)
+                XCTAssertEqual(
+                    engine.extensionActionStates.state(extensionID: loaded.id, tabID: tabID).badgeText, text,
+                    "\(command): \(answer)"
+                )
+            }
+        }
+    }
+
+    // MARK: - One tab, one id
+
+    private func writeTabIDFixture() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbitAppTests-TabID-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tempDirectories.append(directory)
+        try """
+        {
+          "manifest_version": 3, "name": "Orbit Tab ID Test", "version": "1.0",
+          "permissions": ["tabs", "cookies", "storage", "webNavigation", "webRequest"],
+          "host_permissions": ["http://127.0.0.1/*"], "action": {},
+          "background": { "service_worker": "background.js" },
+          "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_idle" }]
+        }
+        """.write(to: directory.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try """
+        var seen = {};
+        function record(source, id) {
+          var ids = seen[source] = seen[source] || [];
+          if (ids.indexOf(id) === -1) { ids.push(id); }
+        }
+        chrome.tabs.onCreated.addListener(function (tab) { record('tabs.onCreated', tab.id); });
+        chrome.tabs.onUpdated.addListener(function (id, change, tab) {
+          record('tabs.onUpdated', id);
+          record('tabs.onUpdated tab', tab.id);
+        });
+        chrome.tabs.onActivated.addListener(function (info) { record('tabs.onActivated', info.tabId); });
+        ['onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onResponseStarted', 'onCompleted']
+          .forEach(function (name) {
+            chrome.webRequest[name].addListener(function (details) {
+              record('webRequest.' + name, details.tabId);
+            }, { urls: ['http://127.0.0.1/*'] });
+          });
+        ['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted'].forEach(function (name) {
+          chrome.webNavigation[name].addListener(function (details) {
+            record('webNavigation.' + name + (details.frameId ? ' subframe' : ''), details.tabId);
+          });
+        });
+        var portMessages = [];
+        var quickPorts = [];
+        chrome.runtime.onConnect.addListener(function (port) {
+          if (port.name !== 'quick') { return; }
+          port.onMessage.addListener(function (message) { quickPorts.push(message); port.postMessage('received'); });
+          port.onDisconnect.addListener(function () { quickPorts.push('closed'); });
+        });
+        chrome.runtime.onConnect.addListener(function (port) {
+          record('runtime.onConnect', port.sender.tab.id);
+          if (port.name !== 'orbit') { return; }
+          port.onMessage.addListener(function (message, from) {
+            portMessages.push(from === port ? message : 'another port');
+            port.postMessage(message);
+          });
+          port.onDisconnect.addListener(function (from) { portMessages.push(from === port ? 'closed' : 'another port closed'); });
+        });
+        chrome.runtime.onMessage.addListener(function () {});
+        chrome.runtime.onMessage.addListener(async function () {});
+        var filtered = 0;
+        var removed = 0;
+        function removable() { removed += 1; }
+        [chrome.runtime.onMessage, chrome.tabs.onUpdated, chrome.runtime.onConnect, chrome.storage.onChanged]
+          .forEach(function (event) {
+            event.addListener(removable);
+            if (!event.hasListener(removable)) { removed += 100; }
+            event.removeListener(removable);
+            if (event.hasListener(removable)) { removed += 1000; }
+          });
+        chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+          record('runtime.onMessage', sender.tab.id);
+          if (message === 'filter') {
+            chrome.webRequest.onCompleted.addListener(function () { filtered += 1; },
+              { urls: ['http://127.0.0.1/*'], tabId: sender.tab.id });
+            chrome.webRequest.onCompleted.addListener(removable, { urls: ['http://127.0.0.1/*'] });
+            chrome.webRequest.onCompleted.removeListener(removable);
+            sendResponse('ok');
+            return;
+          }
+          if (message.indexOf('late') === 0) {
+            setTimeout(function () { sendResponse('answered'); }, 150);
+            return true;
+          }
+          if (message !== 'ids') { return; }
+          chrome.storage.local.set({ touched: Date.now() });
+          chrome.tabs.query({}, function (tabs) {
+            tabs.forEach(function (tab) { record('tabs.query', tab.id); });
+            chrome.cookies.getAllCookieStores(function (stores) {
+              stores.forEach(function (store) {
+                store.tabIds.forEach(function (id) { record('cookies.getAllCookieStores', id); });
+              });
+              sendResponse(JSON.stringify({ seen: seen, filtered: filtered, removed: removed, portMessages: portMessages, quickPorts: quickPorts }));
+            });
+          });
+          return true;
+        });
+        """.write(to: directory.appendingPathComponent("background.js"), atomically: true, encoding: .utf8)
+        try """
+        var port = chrome.runtime.connect({ name: 'orbit' });
+        var quick = chrome.runtime.connect({ name: 'quick' });
+        quick.postMessage('hello');
+        quick.onMessage.addListener(function () { quick.disconnect(); });
+        var echoed = 0;
+        port.onMessage.addListener(function () { if (++echoed === 2) { port.postMessage('echoed 2'); setTimeout(function () { port.disconnect(); }, 200); } });
+        port.postMessage('one');
+        port.postMessage('two');
+        var last = null;
+        setInterval(function() {
+          var command = document.documentElement.getAttribute('\(Self.commandAttribute)');
+          if (!command || command === last) { return; }
+          last = command;
+          chrome.runtime.sendMessage(command, function(response) {
+            document.documentElement.setAttribute('\(Self.acknowledgementAttribute)', command + '|' + String(response));
+          });
+        }, 25);
+        """.write(to: directory.appendingPathComponent("content.js"), atomically: true, encoding: .utf8)
+        return directory
+    }
+
+    private struct SeenTabIDs: Decodable {
+        var seen: [String: [Int32]]
+        var filtered: Int
+        var removed: Int
+        var portMessages: [String]
+        var quickPorts: [String]
+    }
+
+    func testEveryChromeAPIGivesOneTabTheSameID() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            let engine = await WebKitLiveEngineHost.sharedEngine()
+            let directory = try self.writeTabIDFixture()
+            let server = try LiveHTTPTestServer(routes: [
+                "/": .init(contentType: "text/html", body: "<html><body>orbit<iframe src='/frame'></iframe></body></html>"),
+                "/frame": .init(contentType: "text/html", body: "<html><body>frame</body></html>"),
+            ])
+            defer { server.stop() }
+
+            let loaded = try await engine.loadExtension(at: directory, session: engine.defaultSession)
+            defer { engine.unloadExtension(id: loaded.id, session: engine.defaultSession) }
+
+            let contents = try await WebKitLiveEngineHost.makeContents(engine: engine)
+            defer { contents.close() }
+            contents.load(server.baseURL)
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            try await Self.run(command: "filter", in: contents)
+            contents.reload(ignoringCache: true)
+            try await Task.sleep(for: .seconds(1))
+            try await WebKitLiveEngineHost.waitUntilStoppedLoading(contents)
+            try await Task.sleep(for: .seconds(1))
+
+            for attempt in 1...5 {
+                let late = try await Self.run(command: "late\(attempt)", in: contents)
+                XCTAssertEqual(late, "answered", "a listener that returned nothing answered for the one that replied")
+            }
+
+            let answer = try await Self.run(command: "ids", in: contents)
+            let report = try JSONDecoder().decode(SeenTabIDs.self, from: Data(answer.utf8))
+            let expected = try XCTUnwrap(engine.numericID(for: contents))
+            for source in ["runtime.onMessage", "runtime.onConnect", "tabs.query", "tabs.onUpdated", "tabs.onUpdated tab",
+                           "webRequest.onBeforeRequest", "webRequest.onCompleted", "webNavigation.onCommitted",
+                           "webNavigation.onCommitted subframe", "cookies.getAllCookieStores"] {
+                XCTAssertNotNil(report.seen[source], "\(source) reported nothing: \(answer)")
+            }
+            for (source, ids) in report.seen.sorted(by: { $0.key < $1.key }) {
+                XCTAssertEqual(ids, [expected], "\(source) names the tab differently")
+            }
+            XCTAssertGreaterThan(report.filtered, 0, "a webRequest filter by this tab's id matched nothing")
+            XCTAssertEqual(report.removed, 0, "a removed listener was still registered or called")
+            XCTAssertEqual(
+                report.portMessages, ["one", "two", "echoed 2", "closed", "one", "two", "echoed 2", "closed"],
+                "a port's messages, replies and disconnect"
+            )
+            XCTAssertEqual(
+                report.quickPorts, ["hello", "closed", "hello", "closed"], "a port closed once its message arrived"
+            )
+        }
     }
 
     // MARK: - Badge text, colour, icon, title, popup

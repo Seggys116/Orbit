@@ -52,8 +52,15 @@ enum ChromeAPIWrapperScript {
         var proto = Object.getPrototypeOf(sample);
         if (!proto || !proto.addListener || proto.addListener.__orbitWrapped) { return; }
         var orig = proto.addListener;
+        var origRemove = proto.removeListener;
+        var origHas = proto.hasListener;
+        var wrappedByListener = new WeakMap();
+        function registeredFor(listener) {
+          return typeof listener === "function" && wrappedByListener.get(listener) || listener;
+        }
         function wrappedAdd(listener) {
-          var wrapped = function (first) {
+          if (typeof listener !== "function") { return orig.apply(this, arguments); }
+          var wrapped = wrappedByListener.get(listener) || function (first) {
             if (first && typeof first === "object" && typeof first.__orbitDisconnectError === "string") {
               globalThis.__orbitNativeDisconnectError = first.__orbitDisconnectError;
               return;
@@ -68,7 +75,16 @@ enum ChromeAPIWrapperScript {
             }
             return listener.apply(this, arguments);
           };
-          return orig.call(this, wrapped);
+          wrappedByListener.set(listener, wrapped);
+          var args = Array.prototype.slice.call(arguments);
+          args[0] = wrapped;
+          return orig.apply(this, args);
+        }
+        if (typeof origRemove === "function") {
+          proto.removeListener = function (listener) { return origRemove.call(this, registeredFor(listener)); };
+        }
+        if (typeof origHas === "function") {
+          proto.hasListener = function (listener) { return origHas.call(this, registeredFor(listener)); };
         }
         wrappedAdd.__orbitWrapped = true;
         proto.addListener = wrappedAdd;
@@ -404,6 +420,56 @@ enum ChromeAPIWrapperScript {
         }, function () { throw missing; });
       }
 
+      // webkit's own events carry webkit's id. one lookup holds back the events behind it, so order is kept.
+      var tabEventQueue = null;
+      function withShownTabIDs(slots, run) {
+        var unknown = slots.filter(function (slot) {
+          var id = slot[0][slot[1]];
+          if (typeof id !== "number" || id < 0) { return false; }
+          if (tabNumberByID[id] == null) { return true; }
+          slot[0][slot[1]] = tabNumberByID[id];
+          return false;
+        });
+        if (!unknown.length && !tabEventQueue) { run(); return; }
+        var lookups = Promise.all(unknown.map(function (slot) {
+          return tabNumberFor(slot[0][slot[1]], 0, true).then(function (number) {
+            slot[0][slot[1]] = number;
+          }, function () {});
+        }));
+        var turn = (tabEventQueue || Promise.resolve()).then(function () { return lookups; }).then(function () {
+          try { run(); } catch (e) { reportListenerError(e); }
+        });
+        tabEventQueue = turn;
+        turn.then(function () { if (tabEventQueue === turn) { tabEventQueue = null; } });
+      }
+      function copyOf(value) {
+        var copy = {};
+        Object.keys(value).forEach(function (key) { copy[key] = value[key]; });
+        return copy;
+      }
+      function tabFieldSlots(args, position, fields) {
+        if (!args[position] || typeof args[position] !== "object") { return []; }
+        args[position] = copyOf(args[position]);
+        return fields.map(function (field) { return [args[position], field]; });
+      }
+      var TAB_EVENT_SLOTS = {
+        onCreated: function (args) { return tabFieldSlots(args, 0, ["id", "openerTabId"]); },
+        onUpdated: function (args) { return [[args, 0]].concat(tabFieldSlots(args, 2, ["id", "openerTabId"])); },
+        onMoved: function (args) { return [[args, 0]]; },
+        onAttached: function (args) { return [[args, 0]]; },
+        onDetached: function (args) { return [[args, 0]]; },
+        onRemoved: function (args) { return [[args, 0]]; },
+        onReplaced: function (args) { return [[args, 0], [args, 1]]; },
+        onActivated: function (args) { return tabFieldSlots(args, 0, ["tabId", "previousTabId"]); },
+        onHighlighted: function (args) {
+          if (!args[0] || !Array.isArray(args[0].tabIds)) { return []; }
+          args[0] = copyOf(args[0]);
+          var ids = args[0].tabIds = args[0].tabIds.slice();
+          return ids.map(function (_, index) { return [ids, index]; });
+        }
+      };
+      function detailsTabSlots(args) { return tabFieldSlots(args, 0, ["tabId"]); }
+
       function actionTabArgument(args) {
         return args[0] && typeof args[0] === "object" && typeof args[0].tabId === "number" ? [[args[0], "tabId"]] : [];
       }
@@ -629,21 +695,37 @@ enum ChromeAPIWrapperScript {
         });
         return api;
       }
-      function captureEvent(ev) {
+      function captureEvent(ev, tabSlots) {
         if (!ev || ev.__orbitCaptured) { return ev; }
         var listeners = [];
+        var registered = [];
+        function fromWebKit(listener) {
+          if (!tabSlots || typeof listener !== "function") { return listener; }
+          return function () {
+            var args = Array.prototype.slice.call(arguments);
+            withShownTabIDs(tabSlots(args), function () {
+              if (listeners.indexOf(listener) !== -1) { listener.apply(null, args); }
+            });
+          };
+        }
         try {
           if (typeof ev.addListener === "function") {
             var originalAdd = ev.addListener.bind(ev);
             ev.addListener = function (listener) {
+              if (listeners.indexOf(listener) !== -1) { return; }
+              var args = Array.prototype.slice.call(arguments);
+              args[0] = fromWebKit(listener);
               listeners.push(listener);
-              return originalAdd.apply(ev, arguments);
+              registered.push(args[0]);
+              return originalAdd.apply(ev, args);
             };
             if (typeof ev.removeListener === "function") {
               var originalRemove = ev.removeListener.bind(ev);
               ev.removeListener = function (listener) {
-                listeners = listeners.filter(function (item) { return item !== listener; });
-                return originalRemove(listener);
+                var index = listeners.indexOf(listener);
+                if (index === -1) { return originalRemove(listener); }
+                listeners.splice(index, 1);
+                return originalRemove(registered.splice(index, 1)[0]);
               };
             }
             if (typeof ev.hasListener === "function") {
@@ -655,7 +737,7 @@ enum ChromeAPIWrapperScript {
           }
           ev.__orbitDispatch = function () {
             var args = Array.prototype.slice.call(arguments);
-            listeners.forEach(function (listener) {
+            listeners.slice().forEach(function (listener) {
               try { listener.apply(null, args); } catch (e) {}
             });
           };
@@ -709,8 +791,8 @@ enum ChromeAPIWrapperScript {
       function ensureTabs(root) {
         var api = root.tabs || {};
         ensureMissingEvents(api, ["onCreated", "onUpdated", "onMoved", "onActivated", "onRemoved", "onReplaced"]);
-        ["onCreated", "onUpdated", "onMoved", "onActivated", "onRemoved", "onReplaced"].forEach(function (name) {
-          if (api[name]) { captureEvent(api[name]); }
+        Object.keys(TAB_EVENT_SLOTS).forEach(function (name) {
+          if (api[name]) { captureEvent(api[name], TAB_EVENT_SLOTS[name]); }
         });
         if (typeof api.query === "function" && !api.query.__orbitWrapped) {
           var originalQuery = api.query.bind(api);
@@ -1307,6 +1389,30 @@ enum ChromeAPIWrapperScript {
           wrapCookieMutator(api, "set", false);
           wrapCookieMutator(api, "remove", true);
         }
+        if (typeof api.getAllCookieStores === "function" && !api.getAllCookieStores.__orbitStores) {
+          var nativeStores = api.getAllCookieStores.bind(api);
+          var wrappedStores = function (callback) {
+            var pending = new Promise(function (resolve, reject) {
+              nativeStores(function (stores) {
+                var error = runtime() && runtime().lastError;
+                if (error) { reject(new Error(error.message || String(error))); return; }
+                var copies = (stores || []).map(copyOf);
+                var slots = [];
+                copies.forEach(function (store) {
+                  store.tabIds = (store.tabIds || []).slice();
+                  store.tabIds.forEach(function (_, index) { slots.push([store.tabIds, index]); });
+                });
+                withShownTabIDs(slots, function () { resolve(copies); });
+              });
+            });
+            if (typeof callback !== "function") { return pending; }
+            pending.then(function (stores) { setTimeout(function () { callback(stores); }, 0); }, function (error) {
+              raiseLastError(error.message, callback);
+            });
+          };
+          wrappedStores.__orbitStores = true;
+          api.getAllCookieStores = wrappedStores;
+        }
         // WebKit sometimes never calls getAll back, and anything awaiting it never finishes.
         if (typeof api.getAll === "function" && !api.getAll.__orbitGetAll) {
           var nativeGetAll = api.getAll.bind(api);
@@ -1396,6 +1502,28 @@ enum ChromeAPIWrapperScript {
         ensureStorage(root);
         tolerateDeclarativeNetRequest(root);
         hookAction(root);
+        holdNamespaces(root);
+      }
+      // webkit keeps only a weak reference to these objects, and a collected one comes back without its hooks.
+      function holdNamespaces(root) {
+        var held = globalThis.__orbitHeldNamespaces;
+        if (!held) {
+          held = new Set();
+          Object.defineProperty(globalThis, "__orbitHeldNamespaces", { value: held, enumerable: false });
+        }
+        function hold(value) {
+          if (value && typeof value === "object") { held.add(value); }
+        }
+        hold(root);
+        for (var name in root) {
+          var api = null;
+          try { api = root[name]; } catch (e) {}
+          if (!api || typeof api !== "object") { continue; }
+          hold(api);
+          for (var member in api) {
+            try { hold(api[member]); } catch (e) {}
+          }
+        }
       }
       function hookWindows(root) {
         var api = root.windows;
@@ -1429,7 +1557,6 @@ enum ChromeAPIWrapperScript {
       function hookAction(root) {
         var api = root.action;
         if (!api) { return; }
-        // WebKit replaces these methods in place. The flag on the namespace would hide that.
         if (api.setBadgeText && api.setBadgeText.__orbitAction) { return; }
         // WebKit's action object has no disable, enable, or isEnabled, and no badge-colour
         // pair. The toolbar reads those from Orbit, so the call has to land here.
@@ -1493,6 +1620,7 @@ enum ChromeAPIWrapperScript {
 
       function webRequestMatches(filter, details) {
         if (!filter || !details || typeof details.url !== "string") { return !filter; }
+        if (typeof filter.tabId === "number" && filter.tabId >= 0 && filter.tabId !== details.tabId) { return false; }
         var urls = filter.urls;
         if (Array.isArray(urls) && urls.length && !urls.some(function (pattern) { return webRequestPatternMatches(pattern, details.url); })) {
           return false;
@@ -1539,13 +1667,33 @@ enum ChromeAPIWrapperScript {
         ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"].forEach(function (name) {
           var ev = api[name];
           if (!ev || typeof ev.addListener !== "function" || ev.__orbitFilterWrapped) { return; }
-          captureEvent(ev);
+          // an auth listener answers with its return value, so it cannot wait for a lookup.
+          captureEvent(ev, name === "onAuthRequired" ? null : detailsTabSlots);
           var original = ev.addListener.bind(ev);
+          var originalRemove = ev.removeListener.bind(ev);
+          var originalHas = ev.hasListener.bind(ev);
+          var added = [];
+          function indexOfAdded(listener) {
+            for (var i = 0; i < added.length; i++) { if (added[i].listener === listener) { return i; } }
+            return -1;
+          }
+          ev.removeListener = function (listener) {
+            var index = indexOfAdded(listener);
+            return originalRemove(index === -1 ? listener : added.splice(index, 1)[0].gated);
+          };
+          ev.hasListener = function (listener) { return indexOfAdded(listener) !== -1 || originalHas(listener); };
           ev.addListener = function (listener, filter, extra) {
+            if (indexOfAdded(listener) !== -1) { return; }
             var gated = function (details) {
+              if (name === "onAuthRequired" && details && tabNumberByID[details.tabId] != null) {
+                details = copyOf(details);
+                details.tabId = tabNumberByID[details.tabId];
+                arguments[0] = details;
+              }
               if (!webRequestMatches(filter, details)) { return; }
               return listener.apply(null, arguments);
             };
+            added.push({ listener: listener, gated: gated });
             var next = filter;
             if (filter && Array.isArray(filter.urls)) {
               var urls = filter.urls.filter(function (pattern) { return !/^wss?:/i.test(pattern); });
@@ -1554,10 +1702,107 @@ enum ChromeAPIWrapperScript {
               Object.keys(filter).forEach(function (key) { next[key] = filter[key]; });
               next.urls = urls;
             }
+            // the filter names orbit's tab, which only the gate above can match.
+            if (next && typeof next.tabId === "number") {
+              next = copyOf(next);
+              delete next.tabId;
+            }
             return original(gated, next, extra);
           };
           ev.__orbitFilterWrapped = true;
         });
+      }
+
+      // webkit builds a new sender on every read and ignores an override, so the port gets a stand-in.
+      function portShowing(port, sender, number) {
+        var shownSender = copyOf(sender);
+        shownSender.tab = copyOf(sender.tab);
+        shownSender.tab.id = number;
+        var events = {};
+        var standIn = new Proxy(port, {
+          get: function (target, key) {
+            if (key === "sender") { return shownSender; }
+            if (key === "onMessage" || key === "onDisconnect") { return events[key]; }
+            var value = target[key];
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+          set: function (target, key, value) { target[key] = value; return true; }
+        });
+        ["onMessage", "onDisconnect"].forEach(function (name) {
+          var native = port[name];
+          var added = new Map();
+          events[name] = {
+            addListener: function (listener) {
+              if (typeof listener !== "function" || added.has(listener)) { return; }
+              var wrapped = function (message) {
+                return name === "onMessage" ? listener(message, standIn) : listener(standIn);
+              };
+              added.set(listener, wrapped);
+              native.addListener(wrapped);
+            },
+            removeListener: function (listener) {
+              if (!added.has(listener)) { return; }
+              native.removeListener(added.get(listener));
+              added.delete(listener);
+            },
+            hasListener: function (listener) { return added.has(listener); },
+            hasListeners: function () { return added.size > 0; },
+            __orbitDispatch: function () {
+              var args = arguments;
+              Array.from(added.keys()).forEach(function (listener) {
+                try { listener.apply(null, args); } catch (e) { reportListenerError(e); }
+              });
+            }
+          };
+        });
+        return standIn;
+      }
+      // messages sent while the tab is looked up are kept, or the listeners would miss them.
+      function installConnectTabIDs(rt) {
+        var ev = rt.onConnect;
+        if (!ev || typeof ev.addListener !== "function" || ev.__orbitConnect) { return; }
+        ev.__orbitConnect = true;
+        var originalAdd = ev.addListener.bind(ev);
+        var originalRemove = ev.removeListener.bind(ev);
+        var listeners = [];
+        function announce(port) {
+          listeners.slice().forEach(function (listener) {
+            try { listener(port); } catch (e) { reportListenerError(e); }
+          });
+        }
+        function dispatchConnect(port) {
+          var sender = port && port.sender;
+          var tab = sender && sender.tab;
+          if (!tab || typeof tab.id !== "number") { announce(port); return; }
+          if (tabNumberByID[tab.id] != null) { announce(portShowing(port, sender, tabNumberByID[tab.id])); return; }
+          var early = [];
+          var closed = false;
+          function keep(message) { early.push(message); }
+          function close() { closed = true; }
+          port.onMessage.addListener(keep);
+          port.onDisconnect.addListener(close);
+          tabNumberFor(tab.id, 0, true).catch(function () { return tab.id; }).then(function (number) {
+            var shown = portShowing(port, sender, number);
+            port.onMessage.removeListener(keep);
+            port.onDisconnect.removeListener(close);
+            announce(shown);
+            early.forEach(function (message) { shown.onMessage.__orbitDispatch(message, shown); });
+            if (closed) { shown.onDisconnect.__orbitDispatch(shown); }
+          });
+        }
+        ev.addListener = function (listener) {
+          if (typeof listener !== "function" || listeners.indexOf(listener) !== -1) { return; }
+          listeners.push(listener);
+          if (listeners.length === 1) { originalAdd(dispatchConnect); }
+        };
+        ev.removeListener = function (listener) {
+          var index = listeners.indexOf(listener);
+          if (index === -1) { return; }
+          listeners.splice(index, 1);
+          if (!listeners.length) { originalRemove(dispatchConnect); }
+        };
+        ev.hasListener = function (listener) { return listeners.indexOf(listener) !== -1; };
+        ev.hasListeners = function () { return listeners.length > 0; };
       }
 
       function bindRuntimeBridge() {
@@ -1593,79 +1838,81 @@ enum ChromeAPIWrapperScript {
           copy.origin = derived;
           return copy;
         }
-        rt.onMessage.addListener = function (listener) {
-          var wrapped = function (message, sender, sendResponse) {
-            var chromeRoot = globalThis.chrome;
-            if (chromeRoot && chromeRoot.tabs && typeof chromeRoot.tabs.query === "function" && !chromeRoot.tabs.query.__orbitWrapped) {
-              try { ensureTabs(chromeRoot); } catch (e) {}
-            }
-            var normalized = normalizeSender(sender);
-            var tab = normalized && normalized.tab;
-            function deliver() {
-              var keep;
-              try { keep = listener(message, normalized, sendResponse); }
-              catch (e) { try { sendResponse(); } catch (e2) {} return; }
-              if (keep === true) { return; }
-              // An async listener calls sendResponse later. Answering now drops that reply.
-              if (keep && typeof keep.then === "function") {
-                keep.then(function (value) {
-                  if (value !== true) { try { sendResponse(); } catch (e) {} }
-                }, function () { try { sendResponse(); } catch (e) {} });
-                return;
-              }
-              try { sendResponse(); } catch (e) {}
-            }
-            if (!tab || typeof tab.id !== "number") {
-              var immediate;
-              try { immediate = listener(message, normalized, sendResponse); }
-              catch (e) { return; }
-              if (immediate && typeof immediate.then === "function") {
-                immediate.then(function () {}, function () {});
-                return true;
-              }
-              return immediate;
-            }
-            if (tabNumberByID[tab.id] != null) {
-              var mapped = tabNumberByID[tab.id];
-              var knownWebKitId = tab.id;
-              if (!tab.url) {
-                tab.id = mapped;
-                return listener(message, normalized, sendResponse);
-              }
-              numberForURL(tab.url, knownWebKitId).then(function (shown) {
-                tab.id = shown;
-                deliver();
-              }, function () {
-                tab.id = mapped;
-                deliver();
-              });
-              return true;
-            }
-            tabNumberFor(tab.id, 0, true).then(function (number) {
-              var webKitId = tab.id;
-              function finish(shown) {
-                tab.id = shown;
-                deliver();
-              }
-              if (!tab.url) { finish(number); return; }
-              numberForURL(tab.url, webKitId).then(finish, function () { finish(number); });
-            }, function () { deliver(); });
-            return true;
-          };
-          listeners.push(wrapped);
-          var registered = originalAdd(wrapped);
-          if (queuedUntilListener.length) {
-            var queued = queuedUntilListener.splice(0);
-            queued.forEach(function (item) {
-              try { wrapped(item[0], item[1], item[2]); } catch (e) {}
-            });
-          }
-          return registered;
-        };
-        rt.__orbitDispatch = function (message, sendResponse) {
-          listeners.forEach(function (listener) {
-            try { listener(message, {}, sendResponse); } catch (e) {}
+        var originalRemove = rt.onMessage.removeListener.bind(rt.onMessage);
+        // one listener's silence must not answer for another, so the channel closes only when none will reply.
+        function callListeners(message, sender, sendResponse) {
+          var open = false;
+          var pending = [];
+          listeners.slice().forEach(function (listener) {
+            var keep;
+            try { keep = listener(message, sender, sendResponse); }
+            catch (e) { reportListenerError(e); return; }
+            if (keep === true) { open = true; }
+            // An async listener calls sendResponse later. Answering now drops that reply.
+            else if (keep && typeof keep.then === "function") { pending.push(keep); }
           });
+          return { open: open, pending: pending };
+        }
+        function deliver(message, sender, sendResponse) {
+          var outcome = callListeners(message, sender, sendResponse);
+          if (outcome.open) { return; }
+          Promise.all(outcome.pending.map(function (keep) {
+            return Promise.resolve(keep).then(function (value) { return value === true; }, function () { return false; });
+          })).then(function (kept) {
+            if (kept.indexOf(true) === -1) { try { sendResponse(); } catch (e) {} }
+          });
+        }
+        function dispatchMessage(message, sender, sendResponse) {
+          if (message && message.orbitChromeWrapper === true) { return; }
+          var chromeRoot = globalThis.chrome;
+          if (chromeRoot && chromeRoot.tabs && typeof chromeRoot.tabs.query === "function" && !chromeRoot.tabs.query.__orbitWrapped) {
+            try { ensureTabs(chromeRoot); } catch (e) {}
+          }
+          var normalized = normalizeSender(sender);
+          var tab = normalized && normalized.tab;
+          if (!tab || typeof tab.id !== "number") {
+            var outcome = callListeners(message, normalized, sendResponse);
+            return outcome.open || outcome.pending.length ? true : undefined;
+          }
+          var webKitId = tab.id;
+          function finish(shown) {
+            tab.id = shown;
+            deliver(message, normalized, sendResponse);
+          }
+          if (tabNumberByID[webKitId] != null) {
+            var mapped = tabNumberByID[webKitId];
+            if (!tab.url) { finish(mapped); return true; }
+            numberForURL(tab.url, webKitId).then(finish, function () { finish(mapped); });
+            return true;
+          }
+          tabNumberFor(webKitId, 0, true).then(function (number) {
+            if (!tab.url) { finish(number); return; }
+            numberForURL(tab.url, webKitId).then(finish, function () { finish(number); });
+          }, function () { deliver(message, normalized, sendResponse); });
+          return true;
+        }
+        rt.onMessage.addListener = function (listener) {
+          if (typeof listener !== "function" || listeners.indexOf(listener) !== -1) { return; }
+          listeners.push(listener);
+          if (listeners.length === 1) { originalAdd(dispatchMessage); }
+          // the worker's other listeners are added in the same turn and need these messages too.
+          Promise.resolve().then(function () {
+            queuedUntilListener.splice(0).forEach(function (item) {
+              if (dispatchMessage(item[0], item[1], item[2]) !== true) { try { item[2](); } catch (e) {} }
+            });
+          });
+        };
+        rt.onMessage.removeListener = function (listener) {
+          var index = listeners.indexOf(listener);
+          if (index === -1) { return; }
+          listeners.splice(index, 1);
+          if (!listeners.length) { originalRemove(dispatchMessage); }
+        };
+        rt.onMessage.hasListener = function (listener) { return listeners.indexOf(listener) !== -1; };
+        rt.onMessage.hasListeners = function () { return listeners.length > 0; };
+        installConnectTabIDs(rt);
+        rt.__orbitDispatch = function (message, sendResponse) {
+          callListeners(message, {}, sendResponse);
         };
         originalAdd(function (message, sender, sendResponse) {
           if (message && message.orbitChromeWrapper === true) {
@@ -1797,6 +2044,7 @@ enum ChromeAPIWrapperScript {
           ensureLifecycle(root);
           hookAction(root);
           hookWindows(root);
+          holdNamespaces(root);
           tolerateWebRequestFilters(root);
           ensureRuntimeID(root);
           installNativeTabTargets(root);
