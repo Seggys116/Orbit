@@ -22,7 +22,8 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    # Watching the Swift build of the whole app has taken over three hours.
+    timeout-minutes: 350
     permissions:
       contents: read
       actions: read
@@ -45,6 +46,23 @@ jobs:
         with:
           persist-credentials: false
 
+      # Built once unwatched, so CodeQL does not spend an hour on the packages, which are not our code.
+      - name: Build the packages
+        if: matrix.language == 'swift'
+        run: |
+          xcodebuild build \
+            -project Orbit.xcodeproj \
+            -scheme Orbit \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            ARCHS=arm64 \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=NO \
+            SWIFT_ENABLE_COMPILE_CACHE=NO \
+            SWIFT_USE_INTEGRATED_DRIVER=NO
+
       - name: Start CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
@@ -56,6 +74,7 @@ jobs:
       - name: Build Orbit
         if: matrix.language == 'swift'
         run: |
+          rm -rf "$RUNNER_TEMP/DerivedData/Build/Intermediates.noindex/Orbit.build"
           xcodebuild build \
             -project Orbit.xcodeproj \
             -scheme Orbit \
