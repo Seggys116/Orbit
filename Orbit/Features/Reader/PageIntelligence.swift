@@ -62,7 +62,8 @@ nonisolated enum PageIntelligence {
 
     /// true when the on-device model can take images (macos 27 and ios 27).
     static var onDeviceSupportsImages: Bool {
-        #if canImport(FoundationModels)
+        // the image apis came with xcode 27's sdk; codeql builds with xcode 26.
+        #if canImport(FoundationModels) && compiler(>=6.4)
         if #available(macOS 27.0, iOS 27.0, *) {
             guard onDeviceStatus.isAvailable else { return false }
             return SystemLanguageModel.default.capabilities.contains(.vision)
