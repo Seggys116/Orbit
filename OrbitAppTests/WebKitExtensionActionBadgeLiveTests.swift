@@ -334,8 +334,12 @@ final class WebKitExtensionActionBadgeLiveTests: XCTestCase {
               { urls: ['http://127.0.0.1/*'], tabId: sender.tab.id });
             chrome.webRequest.onCompleted.addListener(removable, { urls: ['http://127.0.0.1/*'] });
             chrome.webRequest.onCompleted.removeListener(removable);
-            sendResponse('ok');
-            return;
+            var closing = setInterval(function () {
+              if (portMessages.indexOf('closed') === -1 || quickPorts.indexOf('closed') === -1) { return; }
+              clearInterval(closing);
+              sendResponse('ok');
+            }, 20);
+            return true;
           }
           if (message.indexOf('late') === 0) {
             setTimeout(function () { sendResponse('answered'); }, 150);
@@ -361,7 +365,7 @@ final class WebKitExtensionActionBadgeLiveTests: XCTestCase {
         quick.postMessage('hello');
         quick.onMessage.addListener(function () { quick.disconnect(); });
         var echoed = 0;
-        port.onMessage.addListener(function () { if (++echoed === 2) { port.postMessage('echoed 2'); setTimeout(function () { port.disconnect(); }, 200); } });
+        port.onMessage.addListener(function () { echoed += 1; if (echoed === 2) { port.postMessage('echoed 2'); } if (echoed === 3) { port.disconnect(); } });
         port.postMessage('one');
         port.postMessage('two');
         var last = null;
