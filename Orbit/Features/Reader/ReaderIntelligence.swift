@@ -1138,6 +1138,7 @@ final class ReaderIntelligence {
 
     @available(macOS 27.0, iOS 27.0, *)
     private func describe(_ image: ReaderImage, context: String) async -> String? {
+        #if compiler(>=6.4)
         guard let url = URL(string: image.source), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let cgImage = await Self.loadImage(from: url),
               min(cgImage.width, cgImage.height) >= Self.minimumImageSide
@@ -1159,6 +1160,9 @@ final class ReaderIntelligence {
             Self.logger.info("image description skipped: \(String(describing: error), privacy: .public)")
             return nil
         }
+        #else
+        return nil
+        #endif
     }
     #endif
 
