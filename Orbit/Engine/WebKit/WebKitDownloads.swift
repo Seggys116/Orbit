@@ -216,8 +216,8 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
         entries[entry.id] = entry
         return try await withCheckedThrowingContinuation { continuation in
             entry.started = continuation
-            Task { @MainActor in
-                let download = await webView.startDownload(using: request)
+            // attached inside the callback: webkit cancels a download that has no delegate when the response arrives
+            webView.startDownload(using: request) { download in
                 self.attach(download, to: entry)
             }
         }
@@ -295,12 +295,16 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
         } else {
             webView = scratchWebView(dataStore: entry.dataStore, userAgent: entry.userAgent)
         }
-        let download = await webView.resumeDownload(fromResumeData: data)
-        entry.intent = .none
-        entry.resumeData = nil
-        speedReset(entry)
-        attach(download, to: entry)
-        report(entry, state: .inProgress, force: true)
+        await withCheckedContinuation { continuation in
+            webView.resumeDownload(fromResumeData: data) { download in
+                entry.intent = .none
+                entry.resumeData = nil
+                self.speedReset(entry)
+                self.attach(download, to: entry)
+                self.report(entry, state: .inProgress, force: true)
+                continuation.resume()
+            }
+        }
         return nil
     }
 

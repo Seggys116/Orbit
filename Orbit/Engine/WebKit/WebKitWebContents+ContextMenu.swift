@@ -368,8 +368,9 @@ extension WebKitWebContents {
         let request = Self.resourceRequest(for: url, referrer: navigationState.url ?? webView.url)
         Task { @MainActor [weak self] in
             guard let self, !self.isClosed else { return }
-            let download = await self.webView.startDownload(using: request)
-            WebKitDownloads.shared.adopt(download, owner: self, sourceURL: url)
+            self.webView.startDownload(using: request) { download in
+                WebKitDownloads.shared.adopt(download, owner: self, sourceURL: url)
+            }
         }
     }
 
@@ -380,8 +381,11 @@ extension WebKitWebContents {
             return try? Data(contentsOf: url)
         }
         let request = Self.resourceRequest(for: url, referrer: navigationState.url ?? webView.url)
-        let download = await webView.startDownload(using: request)
-        return await ResourceFetch(download: download).data()
+        return await withCheckedContinuation { continuation in
+            webView.startDownload(using: request) { download in
+                ResourceFetch(download: download).start(continuation)
+            }
+        }
     }
 
     static func resourceRequest(for url: URL, referrer: URL?) -> URLRequest {
@@ -408,12 +412,10 @@ private final class ResourceFetch: NSObject, WKDownloadDelegate {
         super.init()
     }
 
-    func data() async -> Data? {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            self.retained = self
-            download.delegate = self
-        }
+    func start(_ continuation: CheckedContinuation<Data?, Never>) {
+        self.continuation = continuation
+        retained = self
+        download.delegate = self
     }
 
     func download(
