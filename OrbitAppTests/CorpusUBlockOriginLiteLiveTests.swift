@@ -1,7 +1,7 @@
 //  corpus: ddkjiahejlhfcafbddmgiahcphecmpfh
 //  Drives real uBlock Origin Lite against a server-side oracle: the blocked request
-//  (easylist.json rule 2810) must never reach LiveHTTPTestServer, with Orbit's own blocker off.
-//  Rule 2810 is a valid oracle: no initiatorDomains/requestDomains/exclusions (a loopback origin matches),
+//  (easylist.json rule 3718) must never reach LiveHTTPTestServer, with Orbit's own blocker off.
+//  Rule 3718 is a valid oracle: no initiatorDomains/requestDomains/exclusions (a loopback origin matches),
 //  it's the only default-enabled rule matching the URL, and uBOL's default optimal mode adds no allowAllRequests for the host.
 
 import Foundation
@@ -106,7 +106,7 @@ final class CorpusUBlockOriginLiteLiveTests: CorpusLiveTestCase {
         )
     }
 
-    /// Orbit's EasyList carries the same rule uBOL compiles into id 2810, so
+    /// Orbit's EasyList carries the same rule uBOL compiles into id 3718, so
     /// if Orbit's own blocker is armed both stop the request and neither leg means anything.
     private static func orbitOwnBlockerVerdict(server: LiveHTTPTestServer) -> ContentBlockingDecision {
         let blockedURL = URL(string: blockedPath, relativeTo: server.baseURL)?.absoluteString
@@ -187,8 +187,13 @@ final class CorpusUBlockOriginLiteLiveTests: CorpusLiveTestCase {
             let rulesets = await self.readEnabledRulesets(engine: engine, extensionID: loaded.id)
             print("ORBIT-UBOL enabled rulesets = \(rulesets)")
 
-            let protected = try await self.visitSubject(spaceID: spaceID, settle: .seconds(3))
-            print("ORBIT-UBOL protected visit: \(protected.description)")
+            // WebKit reports a ruleset enabled while it is still compiling it, and nothing announces the end.
+            let began = ContinuousClock.now
+            var protected = try await self.visitSubject(spaceID: spaceID, settle: .seconds(3))
+            while protected.blockedRequests > 0, ContinuousClock.now - began < .seconds(60) {
+                protected = try await self.visitSubject(spaceID: spaceID, settle: .seconds(1))
+            }
+            print("ORBIT-UBOL protected visit after \(ContinuousClock.now - began): \(protected.description)")
 
             // Same preconditions again: uBOL is the only thing that changed
             // between legs, so it is the only thing the missing request can be attributed to.
@@ -210,8 +215,8 @@ final class CorpusUBlockOriginLiteLiveTests: CorpusLiveTestCase {
                 protected.blockedRequests, 0,
                 """
                 \(Self.blockedPath) still reached the socket with uBlock Origin Lite loaded. Its own \
-                rulesets/main/easylist.json ships rule id 2810 -- block, resourceTypes ["script"], \
-                urlFilter "/pagead/conversion.js" -- in a ruleset its manifest enables by default, and \
+                rulesets/main/easylist.json ships rule id 3718 -- block, resourceTypes ["script"], \
+                urlFilter "/pagead/conversion.js|" -- in a ruleset its manifest enables by default, and \
                 nothing in any enabled ruleset allows it back. Enabled rulesets the extension itself \
                 reports: \(rulesets). \(protected.description)
                 """

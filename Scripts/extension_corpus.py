@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -32,6 +33,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 
 MANIFEST_PATH = os.path.join(REPO_ROOT, "ExtensionCorpus", "extension-corpus.json")
+
+STORE_CLIENT_PATH = os.path.join(REPO_ROOT, "Orbit", "Engine", "Extensions", "ChromeWebStoreClient.swift")
 
 DEFAULT_UNPACK_ROOT = "ThirdParty/extension-corpus"
 DEFAULT_UPDATE_SERVICE_URL = "https://clients2.google.com/service/update2/crx"
@@ -142,7 +145,12 @@ def save_manifest(manifest: dict) -> None:
         handle.write("\n")
 
 def chromium_major() -> str:
-    return "120"
+    """The Chrome version Orbit itself gives the store, which answers an older one with 204 for many extensions."""
+    with open(STORE_CLIENT_PATH, encoding="utf-8") as handle:
+        found = re.search(r'defaultProdVersion = "([0-9.]+)"', handle.read())
+    if not found:
+        die(f"No defaultProdVersion in {os.path.relpath(STORE_CLIENT_PATH, REPO_ROOT)}; it moved, and this script has to follow it.")
+    return found.group(1)
 
 def unpack_root(manifest: dict) -> str:
     return os.path.join(REPO_ROOT, manifest.get("unpack_root", DEFAULT_UNPACK_ROOT))

@@ -256,7 +256,10 @@ final class WebKitPageInteractionLiveTests: XCTestCase {
                 page.contents.view.isDescendant(of: container)
             }
             container.layoutSubtreeIfNeeded()
-            XCTAssertEqual(page.contents.view.frame.size.width, 640, accuracy: 1)
+            XCTAssertEqual(
+                page.contents.view.frame.size.width, container.bounds.width, accuracy: 1,
+                "the page did not fill its pane after fullscreen (window content \(page.window.contentLayoutRect.size), pane \(container.frame))"
+            )
             container.setFrameSize(NSSize(width: 500, height: 400))
             container.layoutSubtreeIfNeeded()
             XCTAssertEqual(
