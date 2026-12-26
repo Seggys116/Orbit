@@ -1712,7 +1712,7 @@ public final class CloudSyncEngine {
         compactTask?.cancel()
         compactTask = nil
         let recordFile = recordFile
-        cacheWriter.perform(for: recordFile.changesURL) { recordFile.compact() }
+        cacheWriter.perform(for: recordFile.changesURL, last: true) { recordFile.compact() }
     }
 
     // an older version reads only the whole file, so it is never left more than about an hour behind
@@ -3744,10 +3744,16 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
         }
     }
 
-    /// `work` replaces work for the same file that is still waiting.
-    func perform(for url: URL, _ work: @escaping @Sendable () -> Void) {
+    /// `work` replaces work for the same file that is still waiting, in its place unless it has to follow everything else.
+    func perform(for url: URL, last: Bool = false, _ work: @escaping @Sendable () -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        if last {
+            pending.removeAll { if case .perform(url, _) = $0 { true } else { false } }
+            pending.append(.perform(url: url, work: work))
+            scheduleDrainLocked()
+            return
+        }
         for index in pending.indices.reversed() {
             switch pending[index] {
             case .remove(let urls) where urls.contains(url):

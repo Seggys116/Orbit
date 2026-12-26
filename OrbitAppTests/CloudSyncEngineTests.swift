@@ -1946,6 +1946,24 @@ final class SyncCacheWriterTests: XCTestCase {
         super.tearDown()
     }
 
+    func testWorkThatHasToComeLastFollowsASaveQueuedAfterItsFirstRequest() throws {
+        let writer = SyncCacheWriter()
+        let (whole, changes) = (directory.appendingPathComponent("whole"), directory.appendingPathComponent("changes"))
+        let order = directory.appendingPathComponent("order")
+        try Data().write(to: order)
+        func note(_ text: String) -> @Sendable () -> Void {
+            { try? ((String(contentsOf: order, encoding: .utf8)) + text).write(to: order, atomically: true, encoding: .utf8) }
+        }
+        let gate = DispatchSemaphore(value: 0)
+        writer.perform(for: directory.appendingPathComponent("busy")) { gate.wait() }
+        writer.perform(for: changes, last: true, note("early "))
+        writer.perform(for: whole, note("save "))
+        writer.perform(for: changes, last: true, note("compact"))
+        gate.signal()
+        writer.flush()
+        XCTAssertEqual(try String(contentsOf: order, encoding: .utf8), "save compact")
+    }
+
     /// Occupies the writer's queue until `release()` so later requests pile up behind it.
     private func blockWriter(_ writer: SyncCacheWriter) -> () -> Void {
         let started = DispatchSemaphore(value: 0)
