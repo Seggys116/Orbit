@@ -33,6 +33,14 @@ struct MobileLaunchOptions {
     var pageFitIntelligence: Bool?
     // `-OrbitShowCutouts YES`: draws the camera, status cluster and fold over the window, for screenshots. demo builds only.
     var showsCutouts = false
+    // `-OrbitCameraControl YES`: turns camera control on where the button does not exist, for its settings and its
+    // journey. demo builds only.
+    var posesCameraControl = false
+    // `-OrbitHistory N`: starts with N visited pages, as a library in use has. demo builds only.
+    var historyCount = 0
+    // `-OrbitCutouts x,y,w,h;x,y,w,h`: the cut-outs the window reports, as with a live activity beside the island, which
+    // the simulator cannot be made to show. demo builds only.
+    var cutouts: [CGRect]?
     var journey: DemoJourney?
     // `-OrbitWindowFrame x,y,w,h` in screen points: the browser runs in a window of that frame, as beside another app
     // in split view, with the rest of the screen left to a plain stand-in. demo builds only.
@@ -64,6 +72,9 @@ struct MobileLaunchOptions {
             pageFit: value("OrbitPageFit").map { ["yes", "1", "true", "on"].contains($0.lowercased()) },
             pageFitIntelligence: value("OrbitPageFitIntelligence").map { ["yes", "1", "true", "on"].contains($0.lowercased()) },
             showsCutouts: isDemo && flag("OrbitShowCutouts"),
+            posesCameraControl: isDemo && flag("OrbitCameraControl"),
+            historyCount: isDemo ? value("OrbitHistory").flatMap(Int.init) ?? 0 : 0,
+            cutouts: isDemo ? value("OrbitCutouts").map { $0.split(separator: ";").compactMap { Self.frame(from: String($0)) } } : nil,
             journey: value("OrbitJourney").flatMap(DemoJourney.init(rawValue:)),
             windowFrame: isDemo ? value("OrbitWindowFrame").flatMap(Self.frame(from:)) : nil,
             secondWindowURL: isDemo ? value("OrbitSecondWindow").flatMap(URL.init(string:)) : nil

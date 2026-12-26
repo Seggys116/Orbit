@@ -51,6 +51,16 @@ final class OrbitServices {
             }
             store = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
             history = try? HistoryStore(databaseURL: root.url.appendingPathComponent("History/History.sqlite"))
+            ScreenGeometryProbeView.demoCutouts = launch.cutouts
+            if let history, launch.historyCount > 0, let profileID = store.state.spaces.first?.profileID {
+                let count = launch.historyCount
+                Task {
+                    for index in 0..<count {
+                        guard let url = URL(string: "https://zebra\(index).example.com/") else { continue }
+                        _ = try? await history.record(visit: HistoryVisit(url: url, title: "Zebra \(index)", profileID: profileID, visitedAt: Date(timeIntervalSinceNow: Double(-index) * 60)))
+                    }
+                }
+            }
             sync = nil
             // filter lists are not user data, but the demo keeps its settings and downloads to itself like the rest.
             contentBlocking = MobileContentBlocking(directory: root.contentBlocking)
@@ -80,11 +90,16 @@ final class OrbitServices {
         contentBlocking.start()
         TabSnapshots.shared.configure(directory: snapshotFolder, liveTabs: Set(store.state.tabs.keys))
         tabHistory.prune(keeping: Set(store.state.tabs.keys))
+        if let old = store.strandedTemporaryProfileID, let new = store.state.temporarySpaceProfileID {
+            pages.moveCookies(from: old, to: new)
+        }
         if let sync {
+            sync.onTemporarySpaceMoved = { [pages] in pages.moveCookies(from: $0, to: $1) }
             sync.easelImages = easelStore
             sync.attach(store: store)
             if OrbitRuntimeScope.current.isProduction { sync.start() }
         }
+        if launch.posesCameraControl { CameraControlSettings.shared.poseForDemo() }
         if launch.isDemo {
             if let pageFit = launch.pageFit { PageFitSettings.shared.isEnabled = pageFit }
             if let intelligence = launch.pageFitIntelligence { PageFitSettings.shared.usesAppleIntelligence = intelligence }

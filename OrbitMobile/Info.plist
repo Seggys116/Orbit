@@ -39,6 +39,8 @@
 	<array>
 		<string>com.orbit.browser.window</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Orbit turns the camera on so the Camera Control button can switch tabs, scroll and run actions, and when a website you allow asks for it. Camera Control never uses the picture.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

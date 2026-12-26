@@ -106,7 +106,10 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
             // the window's safe area comes from the screen's, cropped to its frame, as BrowserRootView applies it.
             host.safeAreaRegions = .keyboard
         }
-        window.addGestureRecognizer(MultiTouchMonitor())
+        browser.cameraControl = CameraControlCoordinator(browser: browser, host: host)
+        let touches = MultiTouchMonitor()
+        touches.onTouch = { [weak browser] in browser?.cameraControl?.noteTouch() }
+        window.addGestureRecognizer(touches)
         window.makeKeyAndVisible()
         self.window = window
         // side by side windows are all active; the one taking key focus takes the live page of a tab both show.
@@ -198,6 +201,8 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         keyObserver = nil
         guard let browser else { return }
+        browser.cameraControl?.tearDown()
+        browser.cameraControl = nil
         browser.persistSelection()
         services?.unregister(browser)
         self.browser = nil
@@ -218,9 +223,11 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
         browser?.refreshWindowCapability()
         browser?.windowDidComeForward()
         browser?.publishPresence()
+        browser?.cameraControl?.setSceneActive(true)
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        browser?.cameraControl?.setSceneActive(false)
         browser?.flushForBackground()
     }
 }

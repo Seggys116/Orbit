@@ -480,8 +480,8 @@ private struct SuggestionRow: View {
     }
 }
 
-// steps a row in from whichever side has a camera or island beside it, by just as much as the cut-out reaches over
-// the row, so rows above and below it keep the full width.
+// steps a row in beside the camera or island next to it, into the widest space the cut-outs leave, so rows above and
+// below it keep the full width.
 struct OcclusionAvoidance: ViewModifier {
     @Environment(\.screenGeometry) private var screen
     @State private var frame: CGRect = .zero
@@ -493,22 +493,28 @@ struct OcclusionAvoidance: ViewModifier {
         content
             .padding(.leading, insets.leading)
             .padding(.trailing, insets.trailing)
+            // the width offered, whatever the padding: a frame that grew with it would ask for more padding every pass.
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
     }
 
     static func insets(for frame: CGRect, in screen: ScreenGeometry) -> (leading: CGFloat, trailing: CGFloat) {
         guard frame.width > 0 else { return (0, 0) }
-        var leading: CGFloat = 0
-        var trailing: CGFloat = 0
-        let middle = screen.windowSize.width > 0 ? screen.windowSize.width / 2 : frame.midX
-        for rect in cutOuts(in: screen) where rect.maxY + margin > frame.minY && rect.minY - margin < frame.maxY {
-            if rect.midX < middle {
-                leading = max(leading, rect.maxX - frame.minX + margin)
-            } else {
-                trailing = max(trailing, frame.maxX - rect.minX + margin)
-            }
+        let beside = cutOuts(in: screen)
+            .filter { $0.maxY + margin > frame.minY && $0.minY - margin < frame.maxY && $0.maxX + margin > frame.minX && $0.minX - margin < frame.maxX }
+            .sorted { $0.minX < $1.minX }
+        guard !beside.isEmpty else { return (0, 0) }
+        var widest = (start: frame.minX, end: frame.minX)
+        var start = frame.minX
+        for rect in beside {
+            let end = rect.minX - margin
+            if end - start > widest.end - widest.start { widest = (start, end) }
+            start = max(start, rect.maxX + margin)
         }
-        return (max(leading, 0), max(trailing, 0))
+        if frame.maxX - start > widest.end - widest.start { widest = (start, frame.maxX) }
+        // cut-outs across the whole row leave nowhere to step to.
+        guard widest.end > widest.start else { return (0, 0) }
+        return (widest.start - frame.minX, frame.maxX - widest.end)
     }
 
     // before ios 27.1 the os does not report the island; a phone in landscape has it mid-edge on its cut-out side.

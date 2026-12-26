@@ -60,6 +60,12 @@ enum ProfileListing {
     static func listed(in store: BrowserStore) -> [Profile] {
         store.profiles.filter(\.isPersistent)
     }
+
+    // two profiles can share a name, so the settings that list them say which spaces each one covers
+    static func spaceNames(for profile: Profile, in store: BrowserStore) -> String {
+        let names = store.spaces.filter { $0.profileID == profile.id }.map(\.name)
+        return names.isEmpty ? "Not used by any Space" : names.formatted(.list(type: .and))
+    }
 }
 
 private struct ProfileSettingsRow: View {

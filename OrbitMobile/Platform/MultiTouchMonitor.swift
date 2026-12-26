@@ -7,6 +7,8 @@ final class MultiTouchMonitor: UIGestureRecognizer, UIGestureRecognizerDelegate 
 
     static var isMultiTouch: Bool { touchesDown.count > 1 }
 
+    var onTouch: (() -> Void)?
+
     init() {
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
@@ -17,6 +19,7 @@ final class MultiTouchMonitor: UIGestureRecognizer, UIGestureRecognizerDelegate 
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         for touch in touches { Self.touchesDown.insert(ObjectIdentifier(touch)) }
+        onTouch?()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {

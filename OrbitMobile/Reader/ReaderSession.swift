@@ -47,6 +47,8 @@ final class ReaderSession {
     @ObservationIgnored private var refinement: Task<Void, Never>?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var lastScrollY: CGFloat = 0
+    // true while the camera control's slider moves the reader.
+    @ObservationIgnored var isScrolledByControl = false
 
     init(webTab: WebTab) {
         self.webTab = webTab
@@ -488,7 +490,7 @@ final class ReaderSession {
 
     fileprivate func scrolled(to y: CGFloat, isUserDriven: Bool) {
         defer { lastScrollY = y }
-        guard isUserDriven else { return }
+        guard isUserDriven || isScrolledByControl else { return }
         let delta = y - lastScrollY
         if y <= 8 {
             setBarHidden(false)

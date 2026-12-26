@@ -90,6 +90,7 @@ public final class BrowserStore {
         migrateSpaceArchivePolicyToProfile()
         purgeIncognitoResidue()
         purgeTemporaryResidue()
+        rehomeStrandedTemporarySpace()
         runArchiveSweep()
         repairSidebarMembership()
         if let autoArchiveInterval {
@@ -170,6 +171,17 @@ public final class BrowserStore {
         let purged = state.strippingTemporaryTabs(keepingAccessedSince: cutoff)
         guard purged.tabs.count != state.tabs.count else { return }
         state = purged
+    }
+
+    /// the profile the temporary space was on at launch, when that profile no longer existed and it was moved to another
+    public private(set) var strandedTemporaryProfileID: ProfileID?
+
+    private func rehomeStrandedTemporarySpace() {
+        var repaired = state
+        repaired.rehomeTemporarySpaces()
+        guard let before = state.temporarySpaceProfileID, repaired.temporarySpaceProfileID != before else { return }
+        strandedTemporaryProfileID = before
+        state = repaired
     }
 
     // MARK: - Autosave

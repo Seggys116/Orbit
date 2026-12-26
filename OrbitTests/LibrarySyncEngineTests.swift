@@ -86,6 +86,124 @@ final class LibrarySyncEngineTests: XCTestCase {
         XCTAssertTrue(transport.pendingSaveNames.contains(fresh.profileID.uuidString))
     }
 
+    // MARK: default profiles left by other installs
+
+    // one profile with a space of the person's own, as every other device already holds it
+    private func makeOwnLibrary() -> (state: OrbitState, profileID: ProfileID) {
+        var state = OrbitState()
+        let profile = Profile(name: "default", createdAt: Date(timeIntervalSince1970: 1_000))
+        var space = Space(name: "Mine", profileID: profile.id)
+        space.createdAt = Date(timeIntervalSince1970: 1_000)
+        state.profiles = [profile]
+        state.spaces = [space]
+        state.activeSpaceID = space.id
+        return (state, profile.id)
+    }
+
+    private func records(of state: OrbitState) -> [CKRecord] {
+        CloudSyncEngine.desiredPushes(from: state).values.compactMap { push in
+            switch push.payload {
+            case .profile(let model): return SyncRecordMapping.profileRecord(from: model, clientModifiedAt: Date(), existing: nil)
+            case .space(let model): return SyncRecordMapping.spaceRecord(from: model, clientModifiedAt: Date(), existing: nil)
+            default: return nil
+            }
+        }
+    }
+
+    // a new iphone has the untouched Home and a temporary space on the same default profile when icloud first answers
+    func testAFreshInstallWithATemporarySpaceLeavesNoSecondDefaultProfile() async throws {
+        let stateStore = StateStore(rootDirectory: scratch.appendingPathComponent("Phone", isDirectory: true), maxBackups: 1)
+        let phone = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
+        let temporaryID = phone.ensureTemporarySpace()
+        let fresh = try XCTUnwrap(CloudSyncEngine.firstRunBootstrap(in: phone.state))
+        XCTAssertEqual(phone.space(temporaryID)?.profileID, fresh.profileID, "the premise is gone: the temporary space is not on the default")
+        let store = LibraryTestSyncableStore(state: phone.state)
+        let transport = LibraryTestTransport()
+        let engine = makeEngine(store, transport)
+        var moves: [[ProfileID]] = []
+        engine.onTemporarySpaceMoved = { moves.append([$0, $1]) }
+        let own = makeOwnLibrary()
+
+        engine.start()
+        engine.reconcile()
+        engine.beginFetch()
+        engine.absorbIncoming(modifications: records(of: own.state), deletions: [])
+        engine.finishFetch(completed: true)
+        engine.reconcile()
+
+        XCTAssertEqual(store.state.profiles.map(\.id), [own.profileID], "the install's own default stayed next to the person's")
+        XCTAssertFalse(store.state.spaces.contains { $0.id == fresh.spaceID }, "the untouched Home stayed")
+        XCTAssertEqual(store.state.spaces.first { $0.id == temporaryID }?.profileID, own.profileID, "the temporary space was left on a profile that is gone")
+        XCTAssertEqual(moves, [[fresh.profileID, own.profileID]])
+        XCTAssertFalse(transport.pendingSaveNames.contains(fresh.profileID.uuidString), "the install's default went up to icloud")
+    }
+
+    func testDefaultProfilesNoSpaceUsesAreRemovedHereAndFromICloud() throws {
+        var (state, ownID) = makeOwnLibrary()
+        let leftovers = (0..<4).map { Profile(name: "default", createdAt: Date(timeIntervalSince1970: 2_000 + Double($0))) }
+        var renamed = Profile(name: "Work")
+        renamed.createdAt = Date(timeIntervalSince1970: 3_000)
+        var recoloured = Profile(name: "default")
+        recoloured.tint = ThemeColor(red: 1, green: 0, blue: 0)
+        var ruled = Profile(name: "default")
+        ruled.createdAt = Date(timeIntervalSince1970: 3_100)
+        state.profiles += leftovers + [renamed, recoloured, ruled]
+        var temporary = Space(name: "Temporary", profileID: leftovers[0].id)
+        temporary.isTemporary = true
+        state.spaces.append(temporary)
+        state.routingRules = [RoutingRule(pattern: "example.com", destination: .profile(ruled.id))]
+
+        XCTAssertEqual(CloudSyncEngine.emptyDefaultProfiles(in: state, settling: []), Set(leftovers.map(\.id)))
+        XCTAssertEqual(
+            CloudSyncEngine.emptyDefaultProfiles(in: state, settling: [leftovers[1].id.uuidString]), Set(leftovers.map(\.id)).subtracting([leftovers[1].id]),
+            "a default whose spaces may still be arriving was taken for an empty one"
+        )
+
+        let store = LibraryTestSyncableStore(state: state)
+        let engine = makeEngine(store, LibraryTestTransport())
+        engine.reconcile()
+        XCTAssertEqual(Set(store.state.profiles.map(\.id)), [ownID, renamed.id, recoloured.id, ruled.id])
+        XCTAssertEqual(store.state.spaces.first(where: \.isTemporary)?.profileID, ownID)
+    }
+
+    func testADefaultWithNoSpacesStaysWhileNothingElseHoldsTheSpaces() {
+        var state = OrbitState()
+        state.profiles = [Profile(name: "default"), Profile(name: "default")]
+        XCTAssertTrue(CloudSyncEngine.emptyDefaultProfiles(in: state, settling: []).isEmpty)
+    }
+
+    func testAProfileDeletedElsewhereTakesTheTemporarySpaceToTheOneInUse() throws {
+        var (state, ownID) = makeOwnLibrary()
+        let gone = Profile(name: "Old", createdAt: Date(timeIntervalSince1970: 500))
+        state.profiles.append(gone)
+        var temporary = Space(name: "Temporary", profileID: gone.id)
+        temporary.isTemporary = true
+        state.spaces.append(temporary)
+        let store = LibraryTestSyncableStore(state: state)
+        let engine = makeEngine(store, LibraryTestTransport())
+        engine.reconcile()
+
+        engine.absorbIncoming(modifications: [], deletions: [(CloudSyncEngine.recordID(SyncRecordType.profile, name: gone.id.uuidString), SyncRecordType.profile)])
+
+        XCTAssertEqual(store.state.profiles.map(\.id), [ownID])
+        XCTAssertEqual(store.state.spaces.first(where: \.isTemporary)?.profileID, ownID)
+    }
+
+    func testATemporarySpaceStrandedByAnEarlierBuildIsRepairedAtLaunch() throws {
+        var (state, ownID) = makeOwnLibrary()
+        let goneID = ProfileID()
+        var temporary = Space(name: "Temporary", profileID: goneID)
+        temporary.isTemporary = true
+        state.spaces.append(temporary)
+        let stateStore = StateStore(rootDirectory: scratch.appendingPathComponent("Stranded", isDirectory: true), maxBackups: 1)
+        try stateStore.saveNow(state)
+
+        let store = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
+
+        XCTAssertEqual(store.temporarySpace?.profileID, ownID)
+        XCTAssertEqual(store.strandedTemporaryProfileID, goneID)
+    }
+
     // MARK: an easel too large for one record
 
     private func hugeDrawingEasel() -> Easel {

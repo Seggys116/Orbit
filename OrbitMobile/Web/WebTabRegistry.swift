@@ -63,6 +63,8 @@ final class WebTab: NSObject {
     private static let foldTravel: CGFloat = 32
     private static let unfoldTravel: CGFloat = 24
     private var lastSampledY: CGFloat = -1000
+    // true while the camera control's slider moves the page.
+    var isScrolledByControl = false
     private var sampling = false
     private var hasCommitted = false
     private(set) var isWarming = false
@@ -691,7 +693,7 @@ extension WebTab: UIScrollViewDelegate {
         let y = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
         defer { lastScrollY = y }
         if abs(y - lastSampledY) > 36 { sampleTopColorWhileScrolling() }
-        guard scrollView.isTracking || scrollView.isDecelerating else { return }
+        guard scrollView.isTracking || scrollView.isDecelerating || isScrolledByControl else { return }
         let delta = y - lastScrollY
         let inset = scrollView.adjustedContentInset
         let maxY = max(scrollView.contentSize.height + inset.bottom - scrollView.bounds.height, -inset.top) + inset.top
@@ -761,6 +763,7 @@ final class WebTabRegistry {
 
     @ObservationIgnored private var tabs: [TabID: WebTab] = [:]
     @ObservationIgnored private var dataStores: [ProfileID: WKWebsiteDataStore] = [:]
+    @ObservationIgnored private var cookieMoves: [ProfileID: Task<Void, Never>] = [:]
     @ObservationIgnored weak var browser: MobileBrowser?
     @ObservationIgnored let darkMode = SiteDarkModeCoordinator()
     private(set) var liveTabIDs: Set<TabID> = []
@@ -817,7 +820,7 @@ final class WebTabRegistry {
         tabs[tab.id] = live
         liveTabIDs.insert(tab.id)
         if let startURL = Self.loadableURL(for: tab) {
-            contentBlocking.performWhenRulesAreInstalled { [weak self, weak live] in
+            performWhenCookiesHaveMoved(to: profileID) { [weak self, weak live] in
                 // a page the person opened in the meantime has already started loading.
                 guard let live, self?.tabs[tab.id] === live, live.webView.url == nil, !live.webView.isLoading else { return }
                 // the tab's back and forward list comes back with its page when it was saved at this address.
@@ -827,6 +830,32 @@ final class WebTabRegistry {
         }
         evictIfNeeded(keeping: tab.id)
         return live
+    }
+
+    // the first page on a profile the temporary space moved to waits for the cookies coming with it.
+    private func performWhenCookiesHaveMoved(to profileID: ProfileID, _ body: @escaping @MainActor () -> Void) {
+        guard let move = cookieMoves[profileID] else {
+            contentBlocking.performWhenRulesAreInstalled(body)
+            return
+        }
+        Task { [weak self] in
+            await move.value
+            self?.contentBlocking.performWhenRulesAreInstalled(body)
+        }
+    }
+
+    // sign-ins made in the temporary space live under its old profile. the profile it joins keeps its own where both have one.
+    func moveCookies(from old: ProfileID, to new: ProfileID) {
+        guard persistentWebsiteData, old != new else { return }
+        let source = dataStore(for: old).httpCookieStore
+        let target = dataStore(for: new).httpCookieStore
+        let earlier = cookieMoves[new]
+        cookieMoves[new] = Task {
+            await earlier?.value
+            func key(_ cookie: HTTPCookie) -> [String] { [cookie.domain, cookie.path, cookie.name] }
+            let kept = Set(await target.allCookies().map(key))
+            for cookie in await source.allCookies() where !kept.contains(key(cookie)) { await target.setCookie(cookie) }
+        }
     }
 
     static func loadableURL(for tab: Tab) -> URL? {

@@ -13,6 +13,8 @@ enum DemoJourney: String {
     case swipeTabsRapid = "swipe-tabs-rapid"
     case shortcuts
     case measureSwitching = "measure-switching"
+    // `-OrbitCameraControl YES -OrbitJourney camera-control`: moves the controls the way the hardware button reports it.
+    case cameraControl = "camera-control"
 
     @MainActor
     func run(on browser: MobileBrowser, width: CGFloat) async {
@@ -97,6 +99,27 @@ enum DemoJourney: String {
             }
             await drag(from: travel, to: 10, duration: 0.4) { browser.shortcutPull = $0 }
             withAnimation(MobileMotion.morph) { browser.shortcutPull = nil }
+        case .cameraControl:
+            guard let control = browser.cameraControl else { return }
+            try? await Task.sleep(for: .seconds(4))
+            await drag(from: 0, to: 60, duration: 1.2) { control.pageMoved(to: Float($0)) }
+            try? await Task.sleep(for: .seconds(3))
+            await drag(from: 60, to: 20, duration: 1.2) { control.pageMoved(to: Float($0)) }
+            try? await Task.sleep(for: .seconds(3))
+            let settings = CameraControlSettings.shared
+            settings.configuration.kind = .tabs
+            try? await Task.sleep(for: .seconds(1))
+            if let layout = control.installed, let index = layout.tabIndex(of: browser.activeTab?.id) {
+                control.tabMoved(to: index > 0 ? index - 1 : index + 1)
+                try? await Task.sleep(for: .seconds(3))
+                control.tabMoved(to: index)
+                try? await Task.sleep(for: .seconds(3))
+            }
+            settings.configuration.kind = .actions
+            try? await Task.sleep(for: .seconds(1))
+            control.actionMoved(.copyLink, to: 2)
+            try? await Task.sleep(for: .seconds(4))
+            control.actionMoved(.reload, to: 0)
         case .collapseSidebar:
             withAnimation(MobileMotion.standard) { browser.isSidebarCollapsed = true }
             try? await Task.sleep(for: .seconds(2.5))

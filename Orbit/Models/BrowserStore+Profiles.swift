@@ -65,3 +65,28 @@ public extension BrowserStore {
         return true
     }
 }
+
+extension OrbitState {
+    // where a space goes when its profile is gone: the oldest profile the person's own spaces use, else the oldest one.
+    var profileForStrandedSpaces: ProfileID? {
+        let lasting = profiles.filter(\.isPersistent)
+        let used = Set(spaces.filter { !$0.isTemporary && !$0.isEphemeral }.map(\.profileID))
+        let candidates = lasting.contains { used.contains($0.id) } ? lasting.filter { used.contains($0.id) } : lasting
+        return candidates.min { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }?.id
+    }
+
+    mutating func moveSpaces(fromMissing missing: Set<ProfileID>) {
+        let present = Set(profiles.map(\.id))
+        guard let target = profileForStrandedSpaces else { return }
+        for index in spaces.indices where missing.contains(spaces[index].profileID) && !present.contains(spaces[index].profileID) {
+            spaces[index].profileID = target
+        }
+    }
+
+    // the temporary space never syncs, so a profile deleted on another device can leave it behind on nothing.
+    mutating func rehomeTemporarySpaces() {
+        moveSpaces(fromMissing: Set(spaces.filter(\.isTemporary).map(\.profileID)))
+    }
+
+    var temporarySpaceProfileID: ProfileID? { spaces.first(where: \.isTemporary)?.profileID }
+}

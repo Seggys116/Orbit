@@ -160,6 +160,7 @@ ORBIT_TESTS_REUSED_SOURCES = [
     "Orbit/UI/Theme/ThemeBackgroundView.swift",
     "Orbit/UI/Theme/ThemeSelfCheck.swift",
     "Orbit/UI/Window/ClickCatcherHitTesting.swift",
+    "OrbitMobile/CameraControl/CameraControlModel.swift",
     "OrbitMobile/Media/FloatingVideoGeometry.swift",
 ]
 

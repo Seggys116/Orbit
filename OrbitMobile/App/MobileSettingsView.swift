@@ -35,6 +35,13 @@ struct MobileSettingsView: View {
                     NavigationLink(value: SettingsRoute.voices) {
                         Label("Voices", systemImage: "waveform")
                     }
+                    if CameraControlSettings.shared.isSupported {
+                        NavigationLink {
+                            CameraControlSettingsView()
+                        } label: {
+                            Label("Camera Control", systemImage: "button.horizontal.top.press")
+                        }
+                    }
                     NavigationLink {
                         SearchSettingsPage()
                     } label: {
@@ -281,7 +288,7 @@ private struct SearchSettingsPage: View {
     @Environment(MobileBrowser.self) private var browser
 
     var body: some View {
-        let profiles = browser.store.profiles
+        let profiles = ProfileListing.listed(in: browser.store)
         Form {
             ForEach(profiles) { profile in
                 Section {
@@ -293,7 +300,10 @@ private struct SearchSettingsPage: View {
                     Toggle("Search Suggestions", isOn: suggestionsBinding(for: profile.id))
                 } header: {
                     if profiles.count > 1 {
-                        Label(profile.name, systemImage: profile.symbolName)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(profile.name, systemImage: profile.symbolName)
+                            Text(ProfileListing.spaceNames(for: profile, in: browser.store)).font(.footnote)
+                        }
                     }
                 } footer: {
                     if profile.id == profiles.last?.id {
@@ -351,11 +361,21 @@ private struct PrivacySettingsPage: View {
             }
             if browser.pages.persistentWebsiteData {
                 Section {
-                    ForEach(browser.store.profiles) { profile in
+                    let profiles = ProfileListing.listed(in: browser.store)
+                    ForEach(profiles) { profile in
                         Button(role: .destructive) {
                             profileToClear = profile
                         } label: {
-                            Text(browser.store.profiles.count > 1 ? "Clear Website Data for \(profile.name)" : "Clear Website Data")
+                            if profiles.count > 1 {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Clear Website Data for \(profile.name)")
+                                    Text(ProfileListing.spaceNames(for: profile, in: browser.store))
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text("Clear Website Data")
+                            }
                         }
                     }
                 } footer: {

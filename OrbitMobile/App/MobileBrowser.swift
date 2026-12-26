@@ -42,6 +42,7 @@ final class MobileBrowser {
     private var windowTabBySpace: [SpaceID: TabID] = [:]
     @ObservationIgnored weak var sceneSession: UISceneSession?
     @ObservationIgnored weak var windowScene: UIWindowScene?
+    @ObservationIgnored var cameraControl: CameraControlCoordinator?
     // false on a phone that runs one window at a time, or a screen where ios won't open another, so the ui leaves the
     // window commands out. refreshed when the window's screen or geometry changes.
     var canOpenNewWindows = UIApplication.shared.supportsMultipleScenes

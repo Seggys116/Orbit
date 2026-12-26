@@ -25,6 +25,17 @@ final class TemporarySpaceTests: XCTestCase {
 
     private func url(_ name: String) -> URL { URL(string: "https://\(name).example.com")! }
 
+    func testMakingTheTemporarySpaceLeavesTheOtherSpacesFavoritesAlone() throws {
+        let store = makeStore()
+        let home = try XCTUnwrap(store.spaces.first)
+        XCTAssertFalse(home.favorites.isEmpty, "the premise is gone: the first space has no favorites")
+
+        let id = store.ensureTemporarySpace()
+
+        XCTAssertEqual(store.space(home.id)?.favorites, home.favorites)
+        XCTAssertEqual(store.space(id)?.favorites, [])
+    }
+
     func testEnsuringItMakesOneSpaceWithNoFavouritesAndDoesNotDoSoTwice() {
         let store = makeStore()
         let before = store.spaces.count

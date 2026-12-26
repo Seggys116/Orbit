@@ -155,6 +155,8 @@ public final class CloudSyncEngine {
     private var refetchesForLostParkedRows = false
     // "default" profiles that arrived from icloud, by when; see strayFirstRunBootstraps
     private var arrivedDefaultProfiles: [String: Date] = [:]
+    /// the temporary space was moved off a profile that went away; its website data is on this device only
+    @ObservationIgnored public var onTemporarySpaceMoved: ((_ from: ProfileID, _ to: ProfileID) -> Void)?
     private var pinnedRowLedger = PinnedRowLedger()
     private let launchedAt = Date()
 
@@ -463,6 +465,7 @@ public final class CloudSyncEngine {
         }
         healDocument(store)
         removeStrayFirstRunBootstraps(store)
+        removeEmptyDefaultProfiles(store, now: now)
         var pushed = store.syncSnapshot
         if !isRecovering, let held = untouchedFirstRunToHold(in: pushed) {
             Self.remove(held, from: &pushed)
@@ -487,9 +490,33 @@ public final class CloudSyncEngine {
         let strays = Self.strayFirstRunBootstraps(in: store.syncSnapshot, arrivedProfiles: Set(arrivedDefaultProfiles.keys))
         guard !strays.isEmpty else { return }
         Self.logger.notice("removing \(strays.count, privacy: .public) untouched first-run spaces left next to the user's own")
-        store.applySyncEngineUpdate { state in
+        updateFollowingTemporarySpace(store) { state in
             for stray in strays { Self.remove(stray, from: &state) }
         }
+    }
+
+    // a first-run default whose Home was deleted leaves its profile behind, one for every install there ever was
+    private func removeEmptyDefaultProfiles(_ store: any SyncableStore, now: Date) {
+        // part of a full fetch may still be missing, and with it the spaces that use a profile
+        guard !awaitingFirstFetch, !nextFetchIsFull else { return }
+        let settling = arrivedDefaultProfiles.filter { now.timeIntervalSince($0.value) < Self.defaultProfileSettleTime }
+        let empty = Self.emptyDefaultProfiles(in: store.syncSnapshot, settling: Set(settling.keys))
+        guard !empty.isEmpty else { return }
+        Self.logger.notice("removing \(empty.count, privacy: .public) default profiles no space uses")
+        updateFollowingTemporarySpace(store) { state in
+            state.profiles.removeAll { empty.contains($0.id) }
+            state.moveSpaces(fromMissing: empty)
+        }
+    }
+
+    private func updateFollowingTemporarySpace(_ store: any SyncableStore, _ mutate: (inout OrbitState) -> Void) {
+        let before = store.syncSnapshot.temporarySpaceProfileID
+        store.applySyncEngineUpdate { state in
+            mutate(&state)
+            state.rehomeTemporarySpaces()
+        }
+        guard let before, let after = store.syncSnapshot.temporarySpaceProfileID, before != after else { return }
+        onTemporarySpaceMoved?(before, after)
     }
 
     private func diffAndQueue(desired: [String: PendingPush]) {
@@ -968,7 +995,7 @@ public final class CloudSyncEngine {
         let rowsOnTheirWay = pinnedRowsOnTheirWay(besides: orphans)
         var healed = HealResult()
         var parked = orphans
-        store.applySyncEngineUpdate { state in
+        updateFollowingTemporarySpace(store) { state in
             buckets.apply(
                 to: &state, tombstonedUUIDs: tombstonedUUIDs, tombstonedPinnedTabIDs: tombstonedPinnedTabIDs, knownSlots: slots
             )
@@ -1363,6 +1390,27 @@ public final class CloudSyncEngine {
         return strays
     }
 
+    // how long a default profile from iCloud is given for the spaces on it to follow
+    static let defaultProfileSettleTime: TimeInterval = 10 * 60
+
+    // defaults nobody changed and no synced space or rule uses, next to a profile the person's spaces do use. search
+    // settings are left out of it: they stay on each device, so devices would disagree about the same profile.
+    static func emptyDefaultProfiles(in rawState: OrbitState, settling: Set<String>) -> Set<ProfileID> {
+        let state = SyncScope.syncable(rawState)
+        let used = Set(state.spaces.map(\.profileID))
+        guard state.profiles.contains(where: { $0.isPersistent && used.contains($0.id) }) else { return [] }
+        let ruled = Set(state.routingRules.compactMap { rule -> ProfileID? in
+            if case .profile(let id) = rule.destination { return id }
+            return nil
+        })
+        let fresh = Profile(name: "default")
+        return Set(state.profiles.filter { profile in
+            profile.name == fresh.name && profile.symbolName == fresh.symbolName && profile.tint == fresh.tint
+                && profile.isPersistent && profile.archivePolicy == fresh.archivePolicy
+                && !used.contains(profile.id) && !ruled.contains(profile.id) && !settling.contains(profile.id.uuidString)
+        }.map(\.id))
+    }
+
     static func remove(_ bootstrap: FirstRunBootstrap, from state: inout OrbitState) {
         state.profiles.removeAll { $0.id == bootstrap.profileID }
         state.spaces.removeAll { $0.id == bootstrap.spaceID }
@@ -1525,24 +1573,13 @@ public final class CloudSyncEngine {
               state.profiles.contains(where: { $0.id == bootstrap.profileID }),
               let space = state.spaces.first(where: { $0.id == bootstrap.spaceID }),
               Self.isUntouchedFirstRunSpace(space, in: state),
-              !state.spaces.contains(where: { $0.id != bootstrap.spaceID && $0.profileID == bootstrap.profileID })
+              // the temporary space is made on the default at launch and only lives here; it moves to the person's profile
+              !state.spaces.contains(where: { $0.id != bootstrap.spaceID && !$0.isTemporary && $0.profileID == bootstrap.profileID })
         else { return }
         let syncedSpaceIDs = Set(SyncScope.syncable(state).spaces.map(\.id)).subtracting([bootstrap.spaceID])
         guard !syncedSpaceIDs.isEmpty else { return }
 
-        store.applySyncEngineUpdate { state in
-            state.profiles.removeAll { $0.id == bootstrap.profileID }
-            state.spaces.removeAll { $0.id == bootstrap.spaceID }
-            for (tabID, tab) in state.tabs where tab.spaceID == bootstrap.spaceID {
-                state.tabs.removeValue(forKey: tabID)
-            }
-            state.activeTabBySpace.removeValue(forKey: bootstrap.spaceID)
-            if state.activeSpaceID == nil || state.activeSpaceID == bootstrap.spaceID {
-                state.activeSpaceID = state.spaces
-                    .filter { syncedSpaceIDs.contains($0.id) }
-                    .min { $0.order < $1.order }?.id
-            }
-        }
+        updateFollowingTemporarySpace(store) { Self.remove(bootstrap, from: &$0) }
     }
 
     // MARK: Building CKRecords to save
@@ -2533,6 +2570,7 @@ public final class CloudSyncEngine {
                 }
             }
             state.spaces.removeAll { deletedSpaceIDs.contains($0.id) && !localEphemeralSpaces.contains($0.id) }
+            state.moveSpaces(fromMissing: deletedProfileIDs)
 
             for tab in tabs where !localEphemeralSpaces.contains(tab.spaceID) && !tombstonedUUIDs.contains(tab.id) {
                 state.tabs[tab.id] = SyncRecordMapping.merging(incoming: tab, onto: state.tabs[tab.id])

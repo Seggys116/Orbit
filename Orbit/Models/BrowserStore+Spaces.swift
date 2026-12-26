@@ -29,10 +29,12 @@ public extension BrowserStore {
     func ensureTemporarySpace() -> SpaceID {
         if let existing = temporarySpace { return existing.id }
         let id = createSpace(name: "Temporary", icon: "timer", activate: false)
-        mutateSpace(id) {
-            $0.isTemporary = true
-            $0.favorites = []
-        }
+        // written directly: mutateSpace would take these favorites out of every other space on the profile too.
+        guard let index = state.spaces.firstIndex(where: { $0.id == id }) else { return id }
+        var newState = state
+        newState.spaces[index].isTemporary = true
+        newState.spaces[index].favorites = []
+        state = newState
         return id
     }
 

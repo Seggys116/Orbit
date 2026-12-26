@@ -315,6 +315,9 @@ final class ScreenGeometryProbeView: UIView {
         DispatchQueue.main.async { callback?(geometry, posture) }
     }
 
+    // stands in for the regions the system reports. set by the demo build only.
+    static var demoCutouts: [CGRect]?
+
     // the regions are also read through `view` when given, so a change to them runs that view's constraint pass again.
     static func measure(_ window: UIWindow, through view: UIView? = nil) -> ScreenGeometry {
         var geometry = ScreenGeometry()
@@ -335,6 +338,10 @@ final class ScreenGeometryProbeView: UIView {
                 .filter(\.isActive)
                 .map(\.frame)
                 .filter { !geometry.isUnreservedEdgeBand($0) }
+        }
+        if let demoCutouts {
+            geometry.reportsOcclusions = true
+            geometry.occlusions = demoCutouts
         }
         guard let scene = window.windowScene else { return geometry }
         if let bar = scene.statusBarManager?.statusBarFrame, !bar.isEmpty {
