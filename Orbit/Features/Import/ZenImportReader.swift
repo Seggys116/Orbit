@@ -8,19 +8,19 @@ import SQLite3
 
 // MARK: - What comes out
 
-public struct ZenColor: Sendable, Hashable {
+nonisolated public struct ZenColor: Sendable, Hashable {
     public var red: Double
     public var green: Double
     public var blue: Double
 }
 
-public struct ZenWorkspaceTheme: Sendable, Hashable {
+nonisolated public struct ZenWorkspaceTheme: Sendable, Hashable {
     public var colors: [ZenColor]
     public var rotation: Double?
     public var texture: Double
 }
 
-public struct ZenWorkspace: Sendable, Hashable, Identifiable {
+nonisolated public struct ZenWorkspace: Sendable, Hashable, Identifiable {
     public var uuid: String
     public var name: String
     public var emoji: String?
@@ -29,7 +29,7 @@ public struct ZenWorkspace: Sendable, Hashable, Identifiable {
     public var id: String { uuid }
 }
 
-public struct ZenFolder: Sendable, Hashable, Identifiable {
+nonisolated public struct ZenFolder: Sendable, Hashable, Identifiable {
     public var id: String
     public var name: String
     public var parentID: String?
@@ -37,7 +37,7 @@ public struct ZenFolder: Sendable, Hashable, Identifiable {
     public var isCollapsed: Bool
 }
 
-public struct ZenTab: Sendable, Hashable {
+nonisolated public struct ZenTab: Sendable, Hashable {
     public enum Kind: String, Sendable, Hashable {
         case essential
         case pinned
@@ -52,7 +52,7 @@ public struct ZenTab: Sendable, Hashable {
     public var lastAccessedAt: Date?
 }
 
-public struct ZenStructure: Sendable, Hashable {
+nonisolated public struct ZenStructure: Sendable, Hashable {
     public var workspaces: [ZenWorkspace] = []
     public var folders: [ZenFolder] = []
     public var tabs: [ZenTab] = []
@@ -70,7 +70,7 @@ public struct ZenStructure: Sendable, Hashable {
 
 // MARK: - mozLz4
 
-enum MozLz4 {
+nonisolated enum MozLz4 {
 
     private static let magic = Array("mozLz40\0".utf8)
     private static let headerSize = 12
@@ -101,14 +101,22 @@ enum MozLz4 {
 
 // MARK: - Reader
 
-enum ZenImportReader {
+nonisolated enum ZenImportReader {
 
     private static let sessionFile = "zen-sessions.jsonlz4"
     private static let recoveryFiles = ["sessionstore-backups/recovery.jsonlz4", "sessionstore.jsonlz4"]
 
     static func read(profile: FirefoxProfile) throws -> ZenStructure {
+        try read(profile: profile) { try readLegacyPlaces(in: profile.directory) }
+    }
+
+    static func read(profile: FirefoxProfile, places handle: OpaquePointer) throws -> ZenStructure {
+        try read(profile: profile) { try readLegacyPlaces(handle) }
+    }
+
+    private static func read(profile: FirefoxProfile, legacyPlaces: () throws -> ZenStructure) throws -> ZenStructure {
         let session = try readState(at: profile.directory.appendingPathComponent(sessionFile))
-        let legacy = try readLegacyPlaces(in: profile.directory)
+        let legacy = try legacyPlaces()
 
         var workspaces = session?.workspaces ?? []
         if workspaces.isEmpty { workspaces = legacy.workspaces }
@@ -284,46 +292,50 @@ enum ZenImportReader {
         guard FileManager.default.fileExists(atPath: url.path) else { return ZenStructure() }
 
         return try ImportSQLiteSnapshot.withReadOnlyCopy(of: url, browser: .zen) { handle in
-            let workspaceRows = try rows(of: "zen_workspaces", orderedBy: "position", in: handle)
-            let pinRows = try rows(of: "zen_pins", orderedBy: "position", in: handle)
-
-            let workspaces = parseWorkspaces(workspaceRows.map { row -> [String: Any] in
-                var item = row
-                item["theme"] = [
-                    "colors": row["theme_colors"] as Any,
-                    "rotation": row["theme_rotation"] as Any,
-                    "texture": row["theme_texture"] as Any,
-                ]
-                return item
-            })
-
-            var folders: [ZenFolder] = []
-            var tabs: [ZenTab] = []
-            for row in pinRows {
-                let parent = string(row["folder_parent_uuid"]) ?? string(row["parent_uuid"])
-                if flag(row["is_group"]) {
-                    guard let id = string(row["uuid"]) else { continue }
-                    folders.append(ZenFolder(
-                        id: id,
-                        name: string(row["title"]) ?? "Folder",
-                        parentID: parent,
-                        workspaceUUID: string(row["workspace_uuid"]),
-                        isCollapsed: row["is_folder_collapsed"] == nil ? true : flag(row["is_folder_collapsed"])
-                    ))
-                    continue
-                }
-                guard let pinURL = string(row["url"]).flatMap(FirefoxImportReader.importableURL) else { continue }
-                tabs.append(ZenTab(
-                    url: pinURL,
-                    title: string(row["edited_title"]) ?? string(row["title"]) ?? "",
-                    kind: flag(row["is_essential"]) ? .essential : .pinned,
-                    workspaceUUID: string(row["workspace_uuid"]),
-                    folderID: parent,
-                    lastAccessedAt: nil
-                ))
-            }
-            return ZenStructure(workspaces: workspaces, folders: folders, tabs: tabs)
+            try readLegacyPlaces(handle)
         }
+    }
+
+    private static func readLegacyPlaces(_ handle: OpaquePointer) throws -> ZenStructure {
+        let workspaceRows = try rows(of: "zen_workspaces", orderedBy: "position", in: handle)
+        let pinRows = try rows(of: "zen_pins", orderedBy: "position", in: handle)
+
+        let workspaces = parseWorkspaces(workspaceRows.map { row -> [String: Any] in
+            var item = row
+            item["theme"] = [
+                "colors": row["theme_colors"] as Any,
+                "rotation": row["theme_rotation"] as Any,
+                "texture": row["theme_texture"] as Any,
+            ]
+            return item
+        })
+
+        var folders: [ZenFolder] = []
+        var tabs: [ZenTab] = []
+        for row in pinRows {
+            let parent = string(row["folder_parent_uuid"]) ?? string(row["parent_uuid"])
+            if flag(row["is_group"]) {
+                guard let id = string(row["uuid"]) else { continue }
+                folders.append(ZenFolder(
+                    id: id,
+                    name: string(row["title"]) ?? "Folder",
+                    parentID: parent,
+                    workspaceUUID: string(row["workspace_uuid"]),
+                    isCollapsed: row["is_folder_collapsed"] == nil ? true : flag(row["is_folder_collapsed"])
+                ))
+                continue
+            }
+            guard let pinURL = string(row["url"]).flatMap(FirefoxImportReader.importableURL) else { continue }
+            tabs.append(ZenTab(
+                url: pinURL,
+                title: string(row["edited_title"]) ?? string(row["title"]) ?? "",
+                kind: flag(row["is_essential"]) ? .essential : .pinned,
+                workspaceUUID: string(row["workspace_uuid"]),
+                folderID: parent,
+                lastAccessedAt: nil
+            ))
+        }
+        return ZenStructure(workspaces: workspaces, folders: folders, tabs: tabs)
     }
 
     /// Every column is read by name, so a Zen release that adds or drops columns still yields whatever this reader understands.

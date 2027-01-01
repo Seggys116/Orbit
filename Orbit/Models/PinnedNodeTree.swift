@@ -142,7 +142,7 @@ public enum PinnedNodeTree {
 
     public static func peekedTabID(inCollapsedFolder folder: Folder, activeTabID: TabID?) -> TabID? {
         guard !folder.isExpanded, let activeTabID else { return nil }
-        guard folder.children.flatMap(\.allTabIDs).contains(activeTabID) else { return nil }
+        guard containsID(activeTabID, in: folder.children) else { return nil }
         return activeTabID
     }
 
@@ -203,6 +203,17 @@ public enum PinnedNodeTree {
     }
 
     // MARK: - ID-based mutation (what `BrowserStore` calls)
+
+    static func removingTabs(_ ids: Set<TabID>, from nodes: [SidebarNode]) -> [SidebarNode] {
+        nodes.compactMap { node in
+            switch node {
+            case .tab(let id): return ids.contains(id) ? nil : node
+            case .folder(var folder):
+                folder.children = removingTabs(ids, from: folder.children)
+                return .folder(folder)
+            }
+        }
+    }
 
     public static func removing(_ id: UUID, from nodes: [SidebarNode]) -> (forest: [SidebarNode], removed: SidebarNode?) {
         guard let path = path(to: id, in: nodes) else { return (nodes, nil) }
@@ -314,29 +325,44 @@ public struct ArchivedFolderNode: Identifiable {
 
 public enum ArchivedTabTreeBuilder {
     public static func build(from tabs: [Tab]) -> [ArchivedTabNode] {
-        var roots: [ArchivedTabNode] = []
+        let roots = Level()
         for tab in tabs {
-            insert(tab, trail: tab.archivedFolderTrail ?? [], into: &roots)
+            roots.insert(tab, trail: (tab.archivedFolderTrail ?? [])[...])
         }
-        return roots
+        return roots.materialize()
     }
 
-    private static func insert(_ tab: Tab, trail: [ArchivedFolderCrumb], into nodes: inout [ArchivedTabNode]) {
-        guard let crumb = trail.first else {
-            nodes.append(.tab(tab))
-            return
+    private final class Level {
+        var nodes: [ArchivedTabNode] = []
+        var positions: [FolderID: Int] = [:]
+        var children: [Int: Level] = [:]
+
+        func insert(_ tab: Tab, trail: ArraySlice<ArchivedFolderCrumb>) {
+            guard let crumb = trail.first else {
+                nodes.append(.tab(tab))
+                return
+            }
+            let level: Level
+            if let index = positions[crumb.id], let child = children[index] {
+                level = child
+            } else {
+                level = Level()
+                positions[crumb.id] = nodes.count
+                children[nodes.count] = level
+                nodes.append(.folder(ArchivedFolderNode(
+                    id: crumb.id, name: crumb.name, icon: crumb.icon, iconIsEmoji: crumb.iconIsEmoji, children: []
+                )))
+            }
+            level.insert(tab, trail: trail.dropFirst())
         }
-        if let index = nodes.firstIndex(where: {
-            if case .folder(let folder) = $0 { return folder.id == crumb.id }
-            return false
-        }) {
-            guard case .folder(var folder) = nodes[index] else { return }
-            insert(tab, trail: Array(trail.dropFirst()), into: &folder.children)
-            nodes[index] = .folder(folder)
-            return
+
+        func materialize() -> [ArchivedTabNode] {
+            for (index, level) in children {
+                guard case .folder(var folder) = nodes[index] else { continue }
+                folder.children = level.materialize()
+                nodes[index] = .folder(folder)
+            }
+            return nodes
         }
-        var folder = ArchivedFolderNode(id: crumb.id, name: crumb.name, icon: crumb.icon, iconIsEmoji: crumb.iconIsEmoji, children: [])
-        insert(tab, trail: Array(trail.dropFirst()), into: &folder.children)
-        nodes.append(.folder(folder))
     }
 }

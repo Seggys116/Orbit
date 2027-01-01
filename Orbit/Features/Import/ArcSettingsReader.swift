@@ -9,7 +9,7 @@ import SQLite3
 
 // MARK: - Values
 
-public struct ArcHostZoom: Sendable, Hashable {
+nonisolated public struct ArcHostZoom: Sendable, Hashable {
     public var host: String
     public var zoomFactor: Double        // 1.0 == unzoomed
 
@@ -19,7 +19,7 @@ public struct ArcHostZoom: Sendable, Hashable {
     }
 }
 
-public struct ArcSitePermission: Sendable, Hashable {
+nonisolated public struct ArcSitePermission: Sendable, Hashable {
     public var origin: URL
     public var kind: ArcPermissionKind
     public var isAllowed: Bool           // false == explicitly blocked; undecided sites aren't represented at all
@@ -31,11 +31,11 @@ public struct ArcSitePermission: Sendable, Hashable {
     }
 }
 
-public enum ArcPermissionKind: String, Sendable, Hashable, CaseIterable {
+nonisolated public enum ArcPermissionKind: String, Sendable, Hashable, CaseIterable {
     case notifications, geolocation, camera, microphone, clipboardRead, automaticDownloads, localNetwork, durableStorage
 }
 
-public struct ArcSettings: Sendable, Hashable {
+nonisolated public struct ArcSettings: Sendable, Hashable {
     public var searchEngineName: String?      // nil == Arc did not record one
     public var downloadDirectory: URL?
     public var hostZoomLevels: [ArcHostZoom]
@@ -63,7 +63,7 @@ public struct ArcSettings: Sendable, Hashable {
 
 // MARK: - Reader
 
-public enum ArcSettingsReader {
+nonisolated public enum ArcSettingsReader {
 
     static let zoomLevelBase: Double = 1.2
     static let contentSettingAllow = 1

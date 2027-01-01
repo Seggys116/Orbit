@@ -998,3 +998,70 @@ final class ReaderTemplateTextHelperTests: XCTestCase {
         XCTAssertEqual(ReaderTemplateBuilder.shorten("short text", to: 50), "short text")
     }
 }
+
+// MARK: - cached patterns and formatters
+
+final class ReaderTemplateCachingTests: XCTestCase {
+
+    private func start(of stamp: String) -> String? {
+        let json = #"{"@type":"Event","name":"Fair","startDate":""# + stamp + #""}"#
+        let document = ReaderFixtures.document(types: ["event"], items: [json])
+        return ReaderTemplateBuilder.fromPageData(document)?.content.eventValue?.starts
+    }
+
+    private func freshlyFormatted(_ stamp: String, as format: String, time: DateFormatter.Style) throws -> String {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.timeZone = TimeZone(identifier: "UTC")
+        parser.dateFormat = format
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateStyle = .medium
+        formatter.timeStyle = time
+        return formatter.string(from: try XCTUnwrap(parser.date(from: stamp)))
+    }
+
+    func test_eventStampsOfEveryLengthMatchAFreshFormatterOnEveryCall() throws {
+        let cases: [(stamp: String, expected: String)] = [
+            ("2026-07-18T19:30:45", try freshlyFormatted("2026-07-18T19:30:45", as: "yyyy-MM-dd'T'HH:mm:ss", time: .short)),
+            ("2026-07-18T19:30", try freshlyFormatted("2026-07-18T19:30", as: "yyyy-MM-dd'T'HH:mm", time: .short)),
+            ("2026-07-18", try freshlyFormatted("2026-07-18", as: "yyyy-MM-dd", time: .none)),
+            ("2026-13-45", "2026-13-45"),
+        ]
+        for _ in 0..<2 {
+            for (stamp, expected) in cases {
+                XCTAssertEqual(start(of: stamp), expected, stamp)
+            }
+        }
+    }
+
+    func test_aFormatterIsReusedUntilTheRegionSettingsChange() {
+        let first = ReaderDateFormatters.display(date: .medium, time: .short)
+        XCTAssertTrue(ReaderDateFormatters.display(date: .medium, time: .short) === first)
+        XCTAssertFalse(ReaderDateFormatters.display(date: .long, time: .short) === first)
+
+        NotificationCenter.default.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+
+        XCTAssertFalse(ReaderDateFormatters.display(date: .medium, time: .short) === first)
+    }
+
+    func test_yieldAndTimesAreReadFromTheTextOnEveryCall() throws {
+        let document = ReaderFixtures.document(blocks: [
+            ReaderFixtures.paragraph("SERVES 4 to 6. Prep time: 1 hr and 20 mins. Cooking time 45 mins. Total time: 2 hours"),
+            ReaderFixtures.heading(2, "Ingredients"),
+            .list(ordered: false, items: [[.text("2 cups flour")], [.text("1 cup water")], [.text("1 tsp salt")]]),
+            ReaderFixtures.heading(2, "Method"),
+            .list(ordered: true, items: [[.text("Mix everything together well.")], [.text("Bake until golden.")]]),
+        ])
+        for _ in 0..<2 {
+            let recipe = try XCTUnwrap(ReaderTemplateBuilder.fromPageContent(document)?.content.recipeValue)
+            XCTAssertEqual(recipe.servings, 4)
+            XCTAssertEqual(recipe.yieldText, "SERVES 4 to 6")
+            XCTAssertEqual(recipe.times, [
+                ReaderLabeledValue(label: "Prep", value: "1 hr and 20 mins"),
+                ReaderLabeledValue(label: "Cook", value: "45 mins"),
+                ReaderLabeledValue(label: "Total", value: "2 hours"),
+            ])
+        }
+    }
+}

@@ -1,30 +1,61 @@
-// One session per page lives as long as the page, so console and network history exist before the panel is opened.
-
 import AppKit
 import WebKit
 
+@MainActor
 enum OrbitInspectPreferences {
     private static let dockKey = "orbit.inspect.dock"
     private static let breadthKey = "orbit.inspect.breadth"
     private static let panelKey = "orbit.inspect.panel"
 
+    private static var cachedDock: OrbitInspectDock?
+    private static var cachedBreadth: CGFloat?
+    private static var cachedPanel: OrbitInspectPanel?
+
     static var dock: OrbitInspectDock {
-        get { OrbitDefaults.standard.string(forKey: dockKey).flatMap(OrbitInspectDock.init(rawValue:)) ?? .right }
-        set { OrbitDefaults.standard.set(newValue.rawValue, forKey: dockKey) }
+        get {
+            if let cachedDock { return cachedDock }
+            let value = OrbitDefaults.standard.string(forKey: dockKey).flatMap(OrbitInspectDock.init(rawValue:)) ?? .right
+            cachedDock = value
+            return value
+        }
+        set {
+            cachedDock = newValue
+            OrbitDefaults.standard.set(newValue.rawValue, forKey: dockKey)
+        }
     }
 
     static var breadth: CGFloat {
         get {
+            if let cachedBreadth { return cachedBreadth }
             let stored = OrbitDefaults.standard.double(forKey: breadthKey)
-            return stored >= 280 ? CGFloat(stored) : 520
+            let value = stored >= 280 ? CGFloat(stored) : 520
+            cachedBreadth = value
+            return value
         }
-        set { OrbitDefaults.standard.set(Double(newValue), forKey: breadthKey) }
+        set {
+            cachedBreadth = newValue >= 280 ? newValue : 520
+            OrbitDefaults.standard.set(Double(newValue), forKey: breadthKey)
+        }
     }
 
     static var panel: OrbitInspectPanel {
-        get { OrbitDefaults.standard.string(forKey: panelKey).flatMap(OrbitInspectPanel.init(rawValue:)) ?? .elements }
-        set { OrbitDefaults.standard.set(newValue.rawValue, forKey: panelKey) }
+        get {
+            if let cachedPanel { return cachedPanel }
+            let value = OrbitDefaults.standard.string(forKey: panelKey).flatMap(OrbitInspectPanel.init(rawValue:)) ?? .elements
+            cachedPanel = value
+            return value
+        }
+        set {
+            cachedPanel = newValue
+            OrbitDefaults.standard.set(newValue.rawValue, forKey: panelKey)
+        }
     }
+}
+
+@MainActor
+@Observable
+final class OrbitInspectSlot {
+    var session: OrbitInspectSession?
 }
 
 @MainActor
@@ -32,19 +63,16 @@ enum OrbitInspectPreferences {
 final class OrbitDevToolsStore {
     static let shared = OrbitDevToolsStore()
 
-    private var sessions: [ObjectIdentifier: OrbitInspectSession] = [:]
-
     private init() {}
 
     func session(for contents: any WebContents) -> OrbitInspectSession? {
-        sessions[ObjectIdentifier(contents)]
+        (contents as? WebKitWebContents)?.inspectSlot.session
     }
 
     func ensureSession(for contents: WebKitWebContents) -> OrbitInspectSession {
-        let key = ObjectIdentifier(contents)
-        if let existing = sessions[key] { return existing }
+        if let existing = contents.inspectSlot.session { return existing }
         let created = OrbitInspectSession(contents: contents)
-        sessions[key] = created
+        contents.inspectSlot.session = created
         return created
     }
 
@@ -97,7 +125,7 @@ final class OrbitDevToolsStore {
 
     func pageClosed(_ contents: WebKitWebContents) {
         close(contents)
-        sessions.removeValue(forKey: ObjectIdentifier(contents))
+        contents.inspectSlot.session = nil
     }
 
     func receive(_ body: Any, webView: WKWebView?, isMainFrame: Bool, frameURL: String?, frameInfo: WKFrameInfo? = nil) {
@@ -127,9 +155,25 @@ final class OrbitInspectSession {
     weak var windowController: OrbitInspectWindowController?
 
     var isPresented = false
-    var panel: OrbitInspectPanel
-    var dock: OrbitInspectDock
-    var breadth: CGFloat
+    private var selectedPanel: OrbitInspectPanel?
+    private var selectedDock: OrbitInspectDock?
+    private var selectedBreadth: CGFloat?
+    @ObservationIgnored private lazy var initialPanel = OrbitInspectPreferences.panel
+    @ObservationIgnored private lazy var initialDock = OrbitInspectPreferences.dock
+    @ObservationIgnored private lazy var initialBreadth = OrbitInspectPreferences.breadth
+
+    var panel: OrbitInspectPanel {
+        get { selectedPanel ?? initialPanel }
+        set { selectedPanel = newValue }
+    }
+    var dock: OrbitInspectDock {
+        get { selectedDock ?? initialDock }
+        set { selectedDock = newValue }
+    }
+    var breadth: CGFloat {
+        get { selectedBreadth ?? initialBreadth }
+        set { selectedBreadth = newValue }
+    }
     var pageTitle = ""
     var pageURL = ""
     var notice: String?
@@ -141,17 +185,33 @@ final class OrbitInspectSession {
         isPresented && (dock == .undocked || contents?.isHiddenFromPane == false)
     }
 
-    @ObservationIgnored let elements = OrbitElementsModel()
-    @ObservationIgnored let console = OrbitConsoleModel()
-    @ObservationIgnored let sources = OrbitSourcesModel()
-    @ObservationIgnored let network = OrbitNetworkModel()
-    @ObservationIgnored let performance = OrbitPerformanceModel()
-    @ObservationIgnored let animations = OrbitAnimationsModel()
-    @ObservationIgnored let application = OrbitApplicationModel()
-    @ObservationIgnored let lighthouse = OrbitLighthouseModel()
-    @ObservationIgnored let security = OrbitSecurityModel()
-    @ObservationIgnored let metadata = OrbitMetadataModel()
-    @ObservationIgnored let frameworks = OrbitFrameworksModel()
+    @ObservationIgnored private var loadedModules: [OrbitInspectPanel: any OrbitInspectModule] = [:]
+
+    private func model<Model: OrbitInspectModule>(_ panel: OrbitInspectPanel, _ create: @autoclosure () -> Model) -> Model {
+        if let existing = loadedModules[panel] as? Model { return existing }
+        let model = create()
+        model.session = self
+        loadedModules[panel] = model
+        if let security = model as? OrbitSecurityModel, let contents {
+            if let response = contents.inspectResponse { security.noteDocumentResponse(response) }
+            security.documentDidCommit(webView: contents.webView)
+        }
+        return model
+    }
+
+    var loadedSecurity: OrbitSecurityModel? { loadedModules[.security] as? OrbitSecurityModel }
+    var elements: OrbitElementsModel { model(.elements, OrbitElementsModel()) }
+    var console: OrbitConsoleModel { model(.console, OrbitConsoleModel()) }
+    var sources: OrbitSourcesModel { model(.sources, OrbitSourcesModel()) }
+    var network: OrbitNetworkModel { model(.network, OrbitNetworkModel()) }
+    var performance: OrbitPerformanceModel { model(.performance, OrbitPerformanceModel()) }
+    var animations: OrbitAnimationsModel { model(.animations, OrbitAnimationsModel()) }
+    var application: OrbitApplicationModel { model(.application, OrbitApplicationModel()) }
+    var lighthouse: OrbitLighthouseModel { model(.lighthouse, OrbitLighthouseModel()) }
+    var security: OrbitSecurityModel { model(.security, OrbitSecurityModel()) }
+    var metadata: OrbitMetadataModel { model(.metadata, OrbitMetadataModel()) }
+    var frameworks: OrbitFrameworksModel { model(.frameworks, OrbitFrameworksModel()) }
+
     @ObservationIgnored lazy var device = OrbitInspectDeviceModel(
         webView: { [weak self] in self?.contents?.webView },
         baseUserAgent: { [weak self] in self?.contents?.webKitSession.userAgent },
@@ -179,12 +239,13 @@ final class OrbitInspectSession {
 
     init(contents: WebKitWebContents) {
         self.contents = contents
-        self.panel = OrbitInspectPreferences.panel
-        self.dock = OrbitInspectPreferences.dock
-        self.breadth = OrbitInspectPreferences.breadth
-        for module in modules { module.session = self }
     }
 
+    private static let messagePanels: [Substring: OrbitInspectPanel] = [
+        "el": .elements, "con": .console, "src": .sources, "net": .network, "perf": .performance,
+        "anim": .animations, "app": .application, "lh": .lighthouse, "sec": .security,
+        "meta": .metadata, "fw": .frameworks
+    ]
 
     func receive(type: String, object: [String: Any], frame: OrbitInspectFrame) {
         switch type {
@@ -209,6 +270,13 @@ final class OrbitInspectSession {
         case "agentError":
             notice = "\(OrbitInspectDecode.string(object, "op")): \(OrbitInspectDecode.string(object, "message"))"
         default:
+            if let panel = Self.messagePanels[type.prefix(while: { $0 != "." })] {
+                let target = module(for: panel)
+                if target.messageTypes.contains(type) {
+                    target.receive(type: type, object: object, frame: frame)
+                    return
+                }
+            }
             for module in modules where module.messageTypes.contains(type) {
                 module.receive(type: type, object: object, frame: frame)
             }
@@ -221,7 +289,11 @@ final class OrbitInspectSession {
         subframes.removeAll()
         // A closed inspector's pages carry no agent, so the next command has to inject it itself.
         if !isPresented { agentReady = false }
-        for module in modules { module.pageDidReset(preservingLog: preserveLog) }
+        if !loadedModules.isEmpty {
+            for panel in OrbitInspectPanel.allCases {
+                loadedModules[panel]?.pageDidReset(preservingLog: preserveLog)
+            }
+        }
         picking = false
     }
 

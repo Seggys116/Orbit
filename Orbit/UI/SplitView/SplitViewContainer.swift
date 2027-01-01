@@ -258,12 +258,18 @@ struct SplitDividerView: View {
             .frame(width: divider.frame.width, height: divider.frame.height)
             .contentShape(Rectangle())
             .onHover { hovering in
+                guard hovering != isHovering else { return }
                 isHovering = hovering
                 if hovering {
                     (divider.axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
                 } else {
                     NSCursor.pop()
                 }
+            }
+            .onDisappear {
+                guard isHovering else { return }
+                isHovering = false
+                NSCursor.pop()
             }
             .onTapGesture(count: 2) {
                 env.store.updateSplit(group.id) { $0.equalizeStack(at: divider.path) }

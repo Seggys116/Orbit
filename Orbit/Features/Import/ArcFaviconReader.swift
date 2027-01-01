@@ -4,7 +4,7 @@
 import Foundation
 import SQLite3
 
-public struct ArcFavicon: Sendable, Hashable {
+nonisolated public struct ArcFavicon: Sendable, Hashable {
     public var host: String
     public var imageData: Data
     public var width: Int
@@ -20,7 +20,7 @@ public struct ArcFavicon: Sendable, Hashable {
     var isSquare: Bool { width == height }
 }
 
-public enum ArcFaviconReader {
+nonisolated public enum ArcFaviconReader {
 
     static let databaseName = "Favicons"
     private static let blobBatchSize = 400

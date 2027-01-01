@@ -10,6 +10,7 @@ final class ChromeWebStoreClientTests: XCTestCase {
 
     override func tearDown() {
         StubURLProtocol.handler = nil
+        StubURLProtocol.onStop = nil
         super.tearDown()
     }
 
@@ -463,6 +464,48 @@ final class ChromeWebStoreClientTests: XCTestCase {
         """
     }
 
+    // MARK: - Cancellation
+
+    @MainActor
+    func test_cancellingTheTask_cancelsAFetchTheServerNeverAnswers() async throws {
+        let started = expectation(description: "the request started")
+        let stopped = expectation(description: "the data task was cancelled")
+        StubURLProtocol.handler = { _ in
+            started.fulfill()
+            return .hang
+        }
+        StubURLProtocol.onStop = { stopped.fulfill() }
+        let client = ChromeWebStoreClient(session: makeStubbedSession())
+        let id = ublockOriginLiteID
+
+        let task = Task { try await client.checkForUpdate(id: id, installedVersion: nil) }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+
+        let outcome = await task.result
+        XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue($0 is CancellationError, "got \($0)") }
+        await fulfillment(of: [stopped], timeout: 5)
+    }
+
+    @MainActor
+    func test_aTaskCancelledBeforeItStartsSendsNothing() async {
+        let sent = expectation(description: "nothing is sent")
+        sent.isInverted = true
+        StubURLProtocol.handler = { _ in
+            sent.fulfill()
+            return .hang
+        }
+        let client = ChromeWebStoreClient(session: makeStubbedSession())
+        let id = ublockOriginLiteID
+
+        let task = Task { try await client.checkForUpdate(id: id, installedVersion: nil) }
+        task.cancel()
+
+        let outcome = await task.result
+        XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue($0 is CancellationError, "got \($0)") }
+        await fulfillment(of: [sent], timeout: 0.2)
+    }
+
     private static func omahaV3UnknownApplicationXML(appID: String) -> String {
         """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -488,10 +531,12 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     enum Script {
         case respond(status: Int, headers: [String: String], body: Data)
         case redirect(to: URL)
+        case hang
     }
 
     // nonisolated(unsafe): global test-harness state, cleared in tearDown(); XCTest runs one class's methods sequentially.
     nonisolated(unsafe) static var handler: ((URLRequest) -> Script)?
+    nonisolated(unsafe) static var onStop: (() -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -502,6 +547,8 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         switch handler(request) {
+        case .hang:
+            break
         case .redirect(let redirectURL):
             let redirectRequest = URLRequest(url: redirectURL)
             let redirectResponse = HTTPURLResponse(
@@ -519,5 +566,5 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { StubURLProtocol.onStop?() }
 }

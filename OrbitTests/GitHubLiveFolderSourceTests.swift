@@ -113,6 +113,22 @@ final class GitHubLiveFolderSourceTests: XCTestCase {
         XCTAssertEqual(GitHubLiveFolderTitle.clean("Handle &#47; in paths"), "Handle / in paths")
     }
 
+    func test_numericReferencesDecodeTheSameOnEveryCallAndLeaveBadOnesAlone() {
+        let cases = [
+            ("a&#x2F;b&#47;c", "a/b/c"),
+            ("&#X41;&#x61;&#98;", "Aab"),
+            ("&#x1F600; done", "\u{1F600} done"),
+            ("&#x110000; &#xD800; &#1F;", "&#x110000; &#xD800; &#1F;"),
+            ("&#; &#x; &# 47;", "&#; &#x; &# 47;"),
+            ("no references", "no references"),
+        ]
+        for _ in 0..<2 {
+            for (raw, expected) in cases {
+                XCTAssertEqual(GitHubLiveFolderTitle.decodeEntities(raw), expected, raw)
+            }
+        }
+    }
+
     func test_aTitleThatLiterallyContainsAnEmTagKeepsIt() {
         XCTAssertEqual(GitHubLiveFolderTitle.clean("Render &lt;em&gt; correctly"), "Render <em> correctly")
     }

@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import XCTest
 @testable import Orbit
 
@@ -22,6 +24,86 @@ final class AppEnvironmentWebContentsDelegateTests: XCTestCase {
     private func detach(_ tabID: TabID) {
         env._test_detachWebContents(for: tabID)
         env.state.tabs.removeValue(forKey: tabID)
+    }
+
+    func testNativeTabsBuildTheirWebViewAfterTheOpeningTurn() async throws {
+        let spaceID = try XCTUnwrap(env.activeSpace?.id)
+        env._test_webContentsFactory = { _, url in
+            let page = MockWebContents()
+            page.navigationState = NavigationState(url: url)
+            return page
+        }
+        let note = env.openTab(url: try XCTUnwrap(URL(string: "orbit://note/\(UUID())")), in: spaceID)
+        let blank = env.openTab(url: NewTabPageModel.url, in: spaceID, activate: false)
+        let group = try XCTUnwrap(env.createSplit(existingTabID: note, newTabID: blank, edge: .right))
+        let easel = env.openTab(url: try XCTUnwrap(URL(string: "orbit://easel/\(UUID())")), in: spaceID, activate: false)
+        XCTAssertEqual(env.addToSplit(tabID: easel, groupID: group, edge: .bottom), group)
+        for id in [note, blank, easel] {
+            env.activateTab(id)
+            env.materializeActiveTabIfNeeded()
+            env.materializeDisplayedTab(id)
+            XCTAssertNil(env.webContents[id])
+            XCTAssertTrue(env.isTabOpen(id))
+        }
+        XCTAssertTrue(env._test_materializations.isEmpty)
+        let closed = env.openTab(url: NewTabPageModel.url, in: spaceID, activate: false)
+        env.closeTab(closed)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while [note, blank, easel].contains(where: { env.webContents[$0] == nil }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        for id in [note, blank, easel] {
+            XCTAssertEqual(env.webContents[id]?.navigationState.url, env.tab(id)?.url)
+        }
+        XCTAssertEqual(Set(env._test_materializations.map(\.tabID)), [note, blank, easel])
+        XCTAssertEqual(env._test_materializations.count, 3)
+
+        let destination = try XCTUnwrap(URL(string: "https://example.org/"))
+        env.loadInTab(blank, url: destination)
+        env.activateTab(blank)
+        XCTAssertEqual(env.tab(blank)?.url, destination)
+        XCTAssertEqual(env.webContents[blank]?.navigationState.url, destination)
+        XCTAssertEqual(env._test_materializations.count, 3)
+    }
+
+    func testNavigatingANativeTabBuildsItsOwnPageFirst() throws {
+        let spaceID = try XCTUnwrap(env.activeSpace?.id)
+        var built: [URL] = []
+        env._test_webContentsFactory = { _, url in
+            built.append(url)
+            return MockWebContents()
+        }
+        let blank = env.openTab(url: NewTabPageModel.url, in: spaceID)
+        XCTAssertNil(env.webContents[blank])
+        env.loadInTab(blank, url: try XCTUnwrap(URL(string: "https://example.org/")))
+        XCTAssertEqual(built, [NewTabPageModel.url])
+        XCTAssertNotNil(env.webContents[blank])
+    }
+
+    func testNativeBookmarkOnlyReopensOnSelection() throws {
+        let spaceID = try XCTUnwrap(env.activeSpace?.id)
+        env._test_webContentsFactory = { _, _ in MockWebContents() }
+        let url = try XCTUnwrap(URL(string: "orbit://note/\(UUID())"))
+        let id = env.openTab(url: url, in: spaceID, section: .pinned)
+        XCTAssertTrue(env.isTabOpen(id))
+        env.closeTabKeepingBookmark(id)
+        XCTAssertFalse(env.isTabOpen(id))
+        env.prefetchRenderer(for: id)
+        XCTAssertFalse(env.warmTab(id))
+        XCTAssertFalse(env.isTabOpen(id))
+        env.activateTab(id)
+        XCTAssertTrue(env.isTabOpen(id))
+        XCTAssertNil(env.webContents[id])
+    }
+
+    func testViewSourceAndInvalidDocumentRoutesStillBuildWebContents() throws {
+        let spaceID = try XCTUnwrap(env.activeSpace?.id)
+        env._test_webContentsFactory = { _, _ in MockWebContents() }
+        for raw in ["view-source:https://example.org/", "orbit://note/invalid", "orbit://easel/invalid", "orbit://other"] {
+            let id = env.openTab(url: try XCTUnwrap(URL(string: raw)), in: spaceID)
+            XCTAssertNotNil(env.webContents[id], raw)
+        }
     }
 
     // MARK: - tabID(for:) itself
@@ -69,33 +151,39 @@ final class AppEnvironmentWebContentsDelegateTests: XCTestCase {
         XCTAssertEqual(env.store.tab(tabID)?.faviconURL, faviconURL, "didChangeFavicon did not persist faviconURL to BrowserStore.")
     }
 
-    // BrowserStore.state's didSet clears archivedTabsCache on every write, so a surviving sentinel proves no write happened.
-    private func primeWriteSentinel() {
-        env.store.archivedTabsCache = [nil: []]
+    private func observedStateWrite(during action: () -> Void) -> Bool {
+        let store = env.store
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = store.state
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        action()
+        return changed.withLock { $0 }
     }
-
-    private var writeSentinelSurvived: Bool { env.store.archivedTabsCache[nil] != nil }
 
     func testDidChangeTitleWithTheSameTitleDoesNotWriteState() {
         let (tabID, mock) = makeAttachedTab()
         defer { detach(tabID) }
         env.webContents(mock, didChangeTitle: "Google")
-        primeWriteSentinel()
+        let wroteState = observedStateWrite {
+            env.webContents(mock, didChangeTitle: "Google")
+        }
 
-        env.webContents(mock, didChangeTitle: "Google")
-
-        XCTAssertTrue(writeSentinelSurvived, "An unchanged title still wrote state.tabs, which autosaves and invalidates the sidebar.")
+        XCTAssertFalse(wroteState, "An unchanged title still wrote state.tabs, which autosaves and invalidates the sidebar.")
+        XCTAssertEqual(env.store.tab(tabID)?.title, "Google")
     }
 
     func testDidChangeTitleWithANewTitleStillWritesState() {
         let (tabID, mock) = makeAttachedTab()
         defer { detach(tabID) }
         env.webContents(mock, didChangeTitle: "Google")
-        primeWriteSentinel()
+        let wroteState = observedStateWrite {
+            env.webContents(mock, didChangeTitle: "Google Search")
+        }
 
-        env.webContents(mock, didChangeTitle: "Google Search")
-
-        XCTAssertFalse(writeSentinelSurvived)
+        XCTAssertTrue(wroteState)
         XCTAssertEqual(env.store.tab(tabID)?.title, "Google Search")
     }
 
@@ -104,23 +192,25 @@ final class AppEnvironmentWebContentsDelegateTests: XCTestCase {
         defer { detach(tabID) }
         let faviconURL = URL(string: "https://www.google.com/favicon.ico")!
         env.webContents(mock, didChangeFavicon: nil, url: faviconURL)
-        primeWriteSentinel()
+        let wroteState = observedStateWrite {
+            env.webContents(mock, didChangeFavicon: nil, url: faviconURL)
+        }
 
-        env.webContents(mock, didChangeFavicon: nil, url: faviconURL)
-
-        XCTAssertTrue(writeSentinelSurvived, "An unchanged favicon URL still wrote state.tabs.")
+        XCTAssertFalse(wroteState, "An unchanged favicon URL still wrote state.tabs.")
+        XCTAssertEqual(env.store.tab(tabID)?.faviconURL, faviconURL)
     }
 
     func testDidChangeFaviconWithANewURLStillWritesState() {
         let (tabID, mock) = makeAttachedTab()
         defer { detach(tabID) }
         env.webContents(mock, didChangeFavicon: nil, url: URL(string: "https://www.google.com/favicon.ico")!)
-        primeWriteSentinel()
         let replacement = URL(string: "https://www.google.com/icon.png")!
 
-        env.webContents(mock, didChangeFavicon: nil, url: replacement)
+        let wroteState = observedStateWrite {
+            env.webContents(mock, didChangeFavicon: nil, url: replacement)
+        }
 
-        XCTAssertFalse(writeSentinelSurvived)
+        XCTAssertTrue(wroteState)
         XCTAssertEqual(env.store.tab(tabID)?.faviconURL, replacement)
     }
 

@@ -1,5 +1,4 @@
-import CoreImage
-import CoreImage.CIFilterBuiltins
+import CoreGraphics
 import SwiftUI
 
 // the same mesh, jitter seed and grain the mac sidebar paints, so a space reads identically on every device.
@@ -114,18 +113,55 @@ struct SpaceGrain: View {
 enum SpaceGrainTile {
     static let image: CGImage? = {
         let size = 256
-        let context = CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: true])
-        guard let noise = CIFilter.randomGenerator().outputImage else { return nil }
-        let rect = CGRect(x: 0, y: 0, width: size, height: size)
-        let controls = CIFilter.colorControls()
-        controls.inputImage = noise.cropped(to: rect)
-        controls.saturation = 0
-        controls.contrast = 0.18
-        let blur = CIFilter.gaussianBlur()
-        blur.inputImage = (controls.outputImage ?? noise).clampedToExtent()
-        blur.radius = 0.6
-        guard let softened = blur.outputImage?.cropped(to: rect) else { return nil }
-        return context.createCGImage(softened, from: rect)
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        var generator = SpaceSeededGenerator(seed: 0x4F72_6269_7447_7261)
+        var rows = [SIMD2<Int32>](repeating: .zero, count: size * 3)
+        func noise() -> SIMD2<Int32> {
+            let bits = generator.next()
+            let red = Int32(bits & 255)
+            let green = Int32((bits >> 8) & 255)
+            let blue = Int32((bits >> 16) & 255)
+            let alpha = Int32((bits >> 24) & 255)
+            // luminance at 0.18 contrast around premultiplied middle grey, in 8.8 fixed point
+            let grey = 105 * alpha + 10 * red + 33 * green + 3 * blue
+            return SIMD2(grey, alpha * 256)
+        }
+
+        // separable [1, 3, 1] blur with just three scanlines resident
+        for y in 0...size {
+            let row = (y % 3) * size
+            if y < size {
+                var center = noise()
+                var left = center
+                for x in 0..<size {
+                    let right = x + 1 < size ? noise() : center
+                    rows[row + x] = left &+ (center &* 3) &+ right
+                    left = center
+                    center = right
+                }
+            }
+            guard y > 0 else { continue }
+            let middle = ((y - 1) % 3) * size
+            let above = y == 1 ? middle : ((y - 2) % 3) * size
+            let below = y == size ? middle : row
+            for x in 0..<size {
+                let value = rows[above + x] &+ (rows[middle + x] &* 3) &+ rows[below + x]
+                let alpha = UInt8((value.y + 3200) / 6400)
+                let grey = min(alpha, UInt8((value.x + 3200) / 6400))
+                let offset = ((y - 1) * size + x) * 4
+                pixels[offset] = grey
+                pixels[offset + 1] = grey
+                pixels[offset + 2] = grey
+                pixels[offset + 3] = alpha
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(
+            width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }()
 }
 

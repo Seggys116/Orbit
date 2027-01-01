@@ -33,6 +33,7 @@ final class MobileBrowser {
     var store: BrowserStore { services.store }
     var sync: CloudSyncEngine? { services.sync }
     var history: HistoryStore? { services.history }
+    func resolveHistory() async -> HistoryStore? { await services.resolveHistory() }
     var pages: WebTabRegistry { services.pages }
     var launch: MobileLaunchOptions { services.launch }
     var toasts: MobileToastCenter { services.toasts }
@@ -229,6 +230,13 @@ final class MobileBrowser {
     }
 
     // MARK: ready before they are shown
+
+    func ensureActivePage() {
+        // a page left on another profile counts as missing: it is replaced here rather than during a view body.
+        guard let tab = activeTab, let space = store.space(tab.spaceID), WebTabRegistry.loadableURL(for: tab) != nil,
+              pages.existing(tab.id)?.profileID != space.profileID, showsLivePage(for: tab.id) else { return }
+        _ = webTab(for: tab)
+    }
 
     func prepare(_ tab: Tab?) {
         guard let tab, tab.id != activeTab?.id, !MobileFloatingVideo.shared.isFloating(tab.id), WebTabRegistry.loadableURL(for: tab) != nil, showsLivePage(for: tab.id),
@@ -583,35 +591,46 @@ final class MobileBrowser {
     }
 
     func close(_ tabID: TabID) {
-        let successor = followsSharedSelection ? nil : successorInWindow(closing: tabID)
+        let spaceID = store.tab(tabID)?.spaceID
+        let successor = successorInWindow(closing: tabID)
         withAnimation(MobileMotion.standard) {
             store.closeTab(tabID)
-            pages.discard(tabID)
-            pages.forgetHistory(tabID)
-            TabSnapshots.shared.forget(tabID)
-            services.webViews.forget(tabID)
-            if let successor, let spaceID = store.tab(successor)?.spaceID {
-                windowTabBySpace[spaceID] = successor
-                persistSelection()
-            }
+            discardClosedTab(tabID)
+            if let spaceID { repairSelections(in: spaceID, closing: [tabID], successor: successor) }
         }
-        forgetCardFrame(for: tabID)
         claimActivePage()
     }
 
     func closeAllToday(in spaceID: SpaceID) {
         guard let space = store.space(spaceID) else { return }
-        let ids = space.today
+        let ids = Set(space.today)
         withAnimation(MobileMotion.standard) {
             store.closeTabsInSpace(spaceID)
-            for id in ids {
-                pages.discard(id)
-                pages.forgetHistory(id)
-                TabSnapshots.shared.forget(id)
-                services.webViews.forget(id)
-            }
+            for id in ids { discardClosedTab(id) }
+            let successor = store.space(spaceID).flatMap { swipeOrder(in: $0).last }
+            repairSelections(in: spaceID, closing: ids, successor: successor)
         }
-        for id in ids { forgetCardFrame(for: id) }
+        ensureActivePage()
+    }
+
+    private func discardClosedTab(_ id: TabID) {
+        pages.discard(id, keepsHistory: false)
+        TabSnapshots.shared.forget(id)
+        services.webViews.forget(id)
+        for window in services.liveWindows { window.forgetCardFrame(for: id) }
+    }
+
+    private func repairSelections(in spaceID: SpaceID, closing ids: Set<TabID>, successor: TabID?) {
+        let next = successor.flatMap { id -> TabID? in
+            guard !ids.contains(id), let tab = store.tab(id), tab.spaceID == spaceID, tab.section != .archived else { return nil }
+            return id
+        }
+        for window in services.liveWindows where !window.followsSharedSelection {
+            guard let selected = window.windowTabBySpace[spaceID], ids.contains(selected) else { continue }
+            window.windowTabBySpace[spaceID] = next
+            window.persistSelection()
+            if window.activeSpace?.id == spaceID { window.ensureActivePage() }
+        }
     }
 
     func reopenLastClosed() {
@@ -648,6 +667,7 @@ final class MobileBrowser {
 
     func move(_ tabID: TabID, to spaceID: SpaceID) {
         withAnimation(MobileMotion.standard) { store.moveTab(tabID, toSpace: spaceID) }
+        ensureActivePage()
     }
 
     func beginNewTab(in spaceID: SpaceID? = nil) {
@@ -726,8 +746,12 @@ final class MobileBrowser {
         if let url, let live = pages.existing(tabID) {
             SiteIconCache.shared.harvest(from: live.webView, pageURL: url)
             // a finished page is what its card and a relaunch should show; once it has settled it is kept.
-            Task { @MainActor [weak live] in
+            services.cancelSnapshot(for: tabID)
+            services.pendingSnapshots[tabID] = Task { @MainActor [weak live, weak services] in
                 try? await Task.sleep(for: .seconds(1.2))
+                guard !Task.isCancelled, let services else { return }
+                services.pendingSnapshots[tabID] = nil
+                guard let live, services.pages.owns(live), live.webView.url == url else { return }
                 await TabSnapshots.shared.capture(live)
             }
         }
@@ -737,13 +761,14 @@ final class MobileBrowser {
     }
 
     func noteVisit(tabID: TabID, url: URL?, title: String) {
-        guard let history, let url, let tab = store.tab(tabID), let space = store.space(tab.spaceID) else { return }
+        guard let url, let tab = store.tab(tabID), let space = store.space(tab.spaceID) else { return }
         guard let scheme = url.scheme, ["http", "https"].contains(scheme) else { return }
         guard profile(for: space)?.isPersistent ?? true else { return }
         let typed = services.pendingTypedVisit.map { $0.url.host() == url.host() } ?? false
         services.pendingTypedVisit = nil
         let visit = HistoryVisit(url: url, title: title, profileID: space.profileID, spaceID: space.id, wasTyped: typed)
         Task {
+            guard let history = await resolveHistory() else { return }
             do {
                 _ = try await history.record(visit: visit)
             } catch {
@@ -804,9 +829,8 @@ final class MobileBrowser {
         guard let tab = store.tab(tabID), tab.section == .today, StartPage.isStartPage(tab.url) else { return }
         guard !services.liveWindows.contains(where: { $0 !== self && $0.isDisplaying(tabID) }) else { return }
         store.closeTab(tabID)
-        pages.discard(tabID)
-        TabSnapshots.shared.forget(tabID)
-        services.webViews.forget(tabID)
+        discardClosedTab(tabID)
+        repairSelections(in: tab.spaceID, closing: [tabID], successor: nil)
     }
 
     private func showSpace(_ spaceID: SpaceID) {
@@ -850,7 +874,7 @@ final class MobileBrowser {
 
     // the neighbour this window moves to when its shown tab closes: the next one along, else the one before.
     private func successorInWindow(closing tabID: TabID) -> TabID? {
-        guard let tab = store.tab(tabID), activeTabID(in: tab.spaceID) == tabID, let space = store.space(tab.spaceID) else { return nil }
+        guard let tab = store.tab(tabID), let space = store.space(tab.spaceID) else { return nil }
         let order = swipeOrder(in: space)
         guard let index = order.firstIndex(of: tabID) else { return nil }
         if order.indices.contains(index + 1) { return order[index + 1] }

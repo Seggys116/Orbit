@@ -413,6 +413,32 @@ final class DevToolsDockingLiveTests: XCTestCase {
         }
     }
 
+    func test_closingWithTheInspectorsOwnButtonKeepsTheDockSideForTheNextOne() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 120) {
+            DevToolsDockPreference.current = .bottom
+            let (page, server) = try await Self.makePage()
+            defer { server.stop() }
+            defer { page.close() }
+            let pane = Self.hostPane(for: page)
+            defer { pane.window.orderOut(nil) }
+            await Self.settle(pane)
+
+            let first = try await Self.openInspector(on: page, pane: pane)
+            await Self.waitForState(page, pane: pane) { $0["dockSide"] as? String == "bottom" }
+            await Self.settle(pane)
+            // the frontend goes away under this call, so its reply may never come
+            _ = try? await first.evaluateJavaScript("InspectorFrontendHost.closeWindow(); true")
+            await Self.waitForState(page, pane: pane) { $0["open"] as? Bool == false }
+            await Self.settle(pane)
+
+            _ = try await Self.openInspector(on: page, pane: pane)
+            let reopened = await Self.waitForState(page, pane: pane) { $0["dockSide"] as? String == "bottom" }
+            XCTAssertEqual(reopened["dockSide"] as? String, "bottom", "state \(reopened)")
+            XCTAssertEqual(DevToolsDockPreference.current, .bottom, "the new inspector's boot request replaced the stored side")
+            page.closeDeveloperTools()
+        }
+    }
+
     func test_anUndockedChoiceReopensInItsOwnWindow() throws {
         try WebKitLiveEngineHost.runLive(timeout: 120) {
             DevToolsDockPreference.current = .undocked

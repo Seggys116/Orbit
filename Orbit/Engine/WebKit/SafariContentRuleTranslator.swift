@@ -11,7 +11,20 @@ nonisolated enum SafariContentRuleTranslator {
     // MARK: Entry points
 
     static func translate(_ ruleSet: ContentBlockerRuleSet, capabilities: SafariRuleCapabilities) -> SafariTranslation {
+        translateWithCoverage(ruleSet, capabilities: capabilities).translation
+    }
+
+    struct CosmeticCoverage: Sendable {
+        var fallback: [Int] = []
+        var generic: [Int] = []
+        var specific: [Int] = []
+    }
+
+    static func translateWithCoverage(
+        _ ruleSet: ContentBlockerRuleSet, capabilities: SafariRuleCapabilities
+    ) -> (translation: SafariTranslation, coverage: CosmeticCoverage) {
         var out = SafariTranslation()
+        var coverage = CosmeticCoverage()
         var tally = Tally()
         var seenBlocks = Set<SafariRule>()
         var seenExceptions = Set<SafariRule>()
@@ -42,7 +55,7 @@ nonisolated enum SafariContentRuleTranslator {
         }
         ruleSet.forEachNetworkRuleForTranslation(consume)
 
-        let cosmetic = cosmeticRules(from: ruleSet.cosmeticRulesForTranslation, tally: &tally)
+        let cosmetic = cosmeticRules(from: ruleSet.cosmeticRulesForTranslation, tally: &tally, coverage: &coverage)
         out.genericCosmetic = cosmetic.generic
         out.specificCosmetic = cosmetic.specific
 
@@ -63,7 +76,7 @@ nonisolated enum SafariContentRuleTranslator {
         if ruleSet.stats.unsupportedRules > 0 {
             out.report.note("Parser left out \(ruleSet.stats.unsupportedRules) rule(s) (scriptlets, procedural cosmetics and unsupported options)")
         }
-        return out
+        return (out, coverage)
     }
 
     static func json(_ rules: [SafariRule]) -> String {
@@ -244,10 +257,12 @@ nonisolated enum SafariContentRuleTranslator {
     // WebKit rejects a trigger with both lists, and a list it cannot fully express would widen the rule.
     static func domainRestriction(
         included: [String],
-        excluded: [String]
+        excluded: [String],
+        requireAll: Bool = false
     ) -> (ifDomain: [String]?, unlessDomain: [String]?)? {
         let ifDomain = included.compactMap { webKitDomain($0) }
         let unlessDomain = excluded.compactMap { webKitDomain($0) }
+        if requireAll && (ifDomain.count != included.count || unlessDomain.count != excluded.count) { return nil }
         if !included.isEmpty && ifDomain.isEmpty { return nil }
         if included.isEmpty {
             return (nil, unlessDomain.isEmpty ? nil : unlessDomain)
@@ -473,7 +488,8 @@ nonisolated enum SafariContentRuleTranslator {
 
     private static func cosmeticRules(
         from rules: [CosmeticFilterRule],
-        tally: inout Tally
+        tally: inout Tally,
+        coverage: inout CosmeticCoverage
     ) -> (generic: [SafariRule], specific: [SafariRule]) {
         var exemptions: [String: [CosmeticFilterRule]] = [:]
         for rule in rules where rule.isException {
@@ -484,8 +500,10 @@ nonisolated enum SafariContentRuleTranslator {
         var specific: [SafariRule] = []
         var seen = Set<SafariRule>()
 
-        outer: for rule in rules where !rule.isException {
+        outer: for (index, rule) in rules.enumerated() where !rule.isException {
+            if exemptions[rule.selector]?.contains(where: { $0.includedDomains.isEmpty }) == true { continue }
             guard isUsableSelector(rule.selector) else {
+                coverage.fallback.append(index)
                 tally.skip("cosmetic selector WebKit cannot parse")
                 continue
             }
@@ -495,13 +513,13 @@ nonisolated enum SafariContentRuleTranslator {
 
             // A #@# exception removes the selector from the pages it names: via unless-domain, or by dropping the rule.
             for exception in exemptions[rule.selector] ?? [] {
-                if exception.includedDomains.isEmpty { continue outer }
                 for domain in exception.includedDomains {
                     if included.isEmpty {
                         excluded.append(domain)
                     } else {
                         included.removeAll { ContentBlockingURL.host($0, matchesDomain: domain) }
                         if included.contains(where: { ContentBlockingURL.host(domain, matchesDomain: $0) }) {
+                            coverage.fallback.append(index)
                             tally.skip("cosmetic exception narrower than the rule's domain")
                             continue outer
                         }
@@ -510,7 +528,8 @@ nonisolated enum SafariContentRuleTranslator {
             }
             if wasSpecific && included.isEmpty { continue }
 
-            guard let domains = domainRestriction(included: included, excluded: excluded) else {
+            guard let domains = domainRestriction(included: included, excluded: excluded, requireAll: true) else {
+                coverage.fallback.append(index)
                 tally.skip("domain list WebKit cannot express")
                 continue
             }
@@ -522,7 +541,13 @@ nonisolated enum SafariContentRuleTranslator {
                 action: SafariRule.Action(type: "css-display-none", selector: rule.selector)
             )
             guard seen.insert(item).inserted else { continue }
-            if wasSpecific { specific.append(item) } else { generic.append(item) }
+            if wasSpecific {
+                specific.append(item)
+                coverage.specific.append(index)
+            } else {
+                generic.append(item)
+                coverage.generic.append(index)
+            }
         }
         return (generic, specific)
     }

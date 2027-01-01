@@ -9,7 +9,7 @@ import Foundation
 
 /// One extension found in Arc's profile. This is an INVENTORY entry, not an
 /// installation — reading it never loads anything into Orbit's engine.
-public struct ArcExtension: Sendable, Hashable {
+nonisolated public struct ArcExtension: Sendable, Hashable {
     public var identifier: String
     public var name: String
     public var version: String
@@ -45,7 +45,7 @@ public struct ArcExtension: Sendable, Hashable {
 
 // MARK: - Reader
 
-public enum ArcExtensionInventory {
+nonisolated public enum ArcExtensionInventory {
 
     static let webStoreDetailPrefix = "https://chromewebstore.google.com/detail/"
     static let extensionIDLength = 32

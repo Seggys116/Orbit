@@ -49,7 +49,7 @@ public actor FilterListStore {
         }
     }
 
-    private let directory: URL
+    nonisolated let directory: URL
     private let session: URLSession
     private let now: @Sendable () -> Date
     private var index: [String: FilterListCacheEntry] = [:]
@@ -92,7 +92,7 @@ public actor FilterListStore {
         return directory.appendingPathComponent(String(safe) + ".txt")
     }
 
-    private func compiledCacheURL(for listID: String) -> URL {
+    private nonisolated func compiledCacheURL(for listID: String) -> URL {
         let safe = listID.unicodeScalars
             .map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }
         return directory.appendingPathComponent(String(safe) + ".compiled")
@@ -131,7 +131,11 @@ public actor FilterListStore {
     // Callers must still validate against the list's current contentHash via
     // CompiledFilterListCache.decode; existing here says nothing about validity.
     public func compiledCacheData(for listID: String) -> Data? {
-        try? Data(contentsOf: compiledCacheURL(for: listID))
+        readCompiledCache(for: listID)
+    }
+
+    nonisolated func readCompiledCache(for listID: String) -> Data? {
+        try? Data(contentsOf: compiledCacheURL(for: listID), options: .mappedIfSafe)
     }
 
     public func storeCompiledCache(_ data: Data, for listID: String) {

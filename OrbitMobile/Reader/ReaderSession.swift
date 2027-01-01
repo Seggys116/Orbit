@@ -35,6 +35,8 @@ final class ReaderSession {
     @ObservationIgnored private var bridge: ReaderWebBridge?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var sourceURL: String?
+    // the address readability was last judged for.
+    @ObservationIgnored private var probedURL: String?
     @ObservationIgnored private var windowID: UUID?
     @ObservationIgnored private var layout: ReaderLayoutClass = .compact
     @ObservationIgnored private var insets: [Double] = [0, 0, 0, 0]
@@ -78,9 +80,14 @@ final class ReaderSession {
             readability = .unknown
             return
         }
-        let url = Self.stripped(webTab.webView.url)
+        let key = Self.probeKey(for: webTab.webView.url)
         let result = try? await webTab.webView.callAsyncJavaScript(Self.readabilityScript, contentWorld: Self.world)
-        guard !Task.isCancelled, url == Self.stripped(webTab.webView.url) else { return }
+        guard !Task.isCancelled else { return }
+        guard key == Self.probeKey(for: webTab.webView.url) else {
+            if !webTab.state.isLoading, Self.isWeb(webTab.webView.url) { scheduleProbe(after: .seconds(1)) }
+            return
+        }
+        probedURL = key
         readability = (result as? Bool) == true ? .readable : .unreadable
     }
 
@@ -92,6 +99,8 @@ final class ReaderSession {
             reset()
             return
         }
+        // a move within the judged page needs no new look; one to, from or between fragment routes does.
+        if Self.probeKey(for: webTab.webView.url) == probedURL { return }
         guard readability != .unknown, !webTab.state.isLoading else { return }
         scheduleProbe(after: .seconds(1))
     }
@@ -297,6 +306,7 @@ final class ReaderSession {
         document = nil
         template = nil
         sourceURL = nil
+        probedURL = nil
         refinementDone = false
         pendingAnchor = nil
         clearChromeColor()
@@ -533,6 +543,13 @@ final class ReaderSession {
     static func stripped(_ url: URL?) -> String? {
         guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         parts.fragment = nil
+        return parts.string
+    }
+
+    // the address with a plain #section dropped but a #/route or #!route kept, since that one names another page.
+    static func probeKey(for url: URL?) -> String? {
+        guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if parts.fragment?.contains(where: { $0 == "/" || $0 == "!" }) != true { parts.fragment = nil }
         return parts.string
     }
 }

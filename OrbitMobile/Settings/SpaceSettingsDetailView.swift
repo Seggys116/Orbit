@@ -148,7 +148,7 @@ struct SpaceSettingsDetailView: View {
     }
 
     private func delete() {
-        browser.store.deleteSpace(spaceID)
+        browser.services.deleteSpace(spaceID)
         if browser.store.space(spaceID) == nil {
             dismiss()
         }

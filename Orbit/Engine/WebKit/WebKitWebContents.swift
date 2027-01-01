@@ -359,6 +359,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     private var extensionPageHost: String?
     var isExtensionPage: Bool { extensionPageHost != nil }
     private let scriptBridge: WebKitScriptBridge
+    let inspectSlot = OrbitInspectSlot()
+    private var pendingInspectResponse: HTTPURLResponse?
+    private(set) var inspectResponse: HTTPURLResponse?
     private var lastStatusCode = 0
     private var faviconGate = FaviconRefreshGate()
     private var preferredScheme: ContentColorScheme?
@@ -413,6 +416,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         super.init()
         view.menuOwner = self
         bridge.owner = self
+        WebKitScriptBridge.attach(self, to: configuration.userContentController)
         view.navigationDelegate = self
         view.uiDelegate = self
         attachResourceLoadDelegate(view)
@@ -440,7 +444,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         if !isExtensionPage, session.isPersistent { WebKitPasswordAutofill.install(on: controller) }
         if !isExtensionPage { WebKitContextMenuProbe.install(on: controller) }
         OrbitInspectAgent.install(on: controller)
-        OrbitDevToolsStore.shared.session(for: self)?.device.reinstallUserScript()
+        if let session = OrbitDevToolsStore.shared.session(for: self), session.isPresented {
+            session.device.reinstallUserScript()
+        }
     }
 
     /// Warms a connection to a likely next http(s) origin, throttled per origin and profile; `fromPage`'s own origin is skipped.
@@ -606,6 +612,12 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             ])
             old.removeFromSuperview()
         }
+        WebKitScriptBridge.detach(self, from: old.configuration.userContentController)
+        if extensionHost == nil {
+            WebKitScriptBridge.attach(self, to: configuration.userContentController)
+        }
+        pendingInspectResponse = nil
+        inspectResponse = nil
         old.navigationDelegate = nil
         old.uiDelegate = nil
         detachResourceLoadDelegate(old)
@@ -867,8 +879,12 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             )
             var target = WebKitDownloads.downloadsDirectory.appendingPathComponent(base).appendingPathExtension("webarchive")
             do {
-                let data = try await withCheckedThrowingContinuation { continuation in
-                    self.webView.createWebArchiveData { continuation.resume(with: $0) }
+                let view = self.webView
+                let data: Data = try await WebKitDownloads.withArchiveSlot(for: view) {
+                    guard !self.isClosed, self.webView === view else { throw CancellationError() }
+                    return try await withCheckedThrowingContinuation { continuation in
+                        view.createWebArchiveData { continuation.resume(with: $0) }
+                    }
                 }
                 // Named after the await, with no suspension before the write, so two saves cannot pick the same name.
                 target = WebKitDownloads.uniqueFileURL(
@@ -893,6 +909,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         inspectorObject = inspector
         inspectorCloseGeneration += 1
         inspectorCloseSuppressed = false
+        beginDockSteering()
         observeInspectorWindowClose()
         // WebKit ignores connect() until it has observed the inspectable flag on a later turn.
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
@@ -1119,6 +1136,13 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         NSApp.windows.contains { $0.isVisible && $0.title.hasPrefix("Web Inspector") }
     }
 
+    func stopObservingInspectorWindowClose() {
+        if let inspectorCloseObserver {
+            NotificationCenter.default.removeObserver(inspectorCloseObserver)
+            self.inspectorCloseObserver = nil
+        }
+    }
+
     private func observeInspectorWindowClose() {
         guard inspectorCloseObserver == nil else { return }
         inspectorCloseObserver = NotificationCenter.default.addObserver(
@@ -1128,8 +1152,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // Attach can take the page into the closing inspector window; put it back without detaching, which removes it mid-script.
-                    guard let self, !self.inspectorCloseSuppressed, !self.canDockInspector else { return }
-                    self.scheduleUndockedPageHostRestore()
+                    guard let self, !self.isClosed, !self.inspectorCloseSuppressed else { return }
+                    if !self.developerToolsAreOpen() { self.stopDockSteering() }
+                    if !self.canDockInspector { self.scheduleUndockedPageHostRestore() }
                 }
             }
         }
@@ -1161,14 +1186,15 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         extras.mainFrameNavigationHook = nil
         closeHook?()
         (webView as? OrbitWebView)?.setFloatingInPictureInPicture(false)
+        WebKitScriptBridge.detach(self, from: webView.configuration.userContentController)
+        PaneFrameRestore.stop(self)
+        stopDockSteering()
+        pendingInspectResponse = nil
+        inspectResponse = nil
         OrbitDevToolsStore.shared.pageClosed(self)
         extras.tearDown()
         inspectorCloseSuppressed = true
         stopUndockedPageHostWatch()
-        if let inspectorCloseObserver {
-            NotificationCenter.default.removeObserver(inspectorCloseObserver)
-            self.inspectorCloseObserver = nil
-        }
         if notifyExtensionController { engine.noteTabClosed(self) }
         inspectorReparentLock = false
         destroyWebView()
@@ -1230,7 +1256,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
                   let page = URL(string: object["url"] as? String ?? ""),
                   let http = Self.httpCookie(fromDocumentAssignment: raw, page: page)
             else { return }
-            engine.services.reportBrowserCookieChange(http, removed: false)
+            webKitSession.notePageCookieWrite(http)
         case WebStorePrivateBridgeScript.channelName:
             let payload = json
             Task { [weak self] in
@@ -1248,6 +1274,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        pendingInspectResponse = nil
         navigationDownloadID = nil
         extras.redirectedLoadURL = nil
         LoadRecovery.shared.forget(id)
@@ -1273,9 +1300,12 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         navigationState.canGoBack = webView.canGoBack
         navigationState.canGoForward = webView.canGoForward
         // The inspector's new-page reset and page URL come from here, never from the page agent.
-        let inspectSession = OrbitDevToolsStore.shared.ensureSession(for: self)
-        inspectSession.documentDidCommit(url: webView.url)
-        inspectSession.security.documentDidCommit(webView: webView)
+        inspectResponse = pendingInspectResponse
+        pendingInspectResponse = nil
+        let session = OrbitDevToolsStore.shared.ensureSession(for: self)
+        if let inspectResponse { session.loadedSecurity?.noteDocumentResponse(inspectResponse) }
+        session.documentDidCommit(url: webView.url)
+        session.loadedSecurity?.documentDidCommit(webView: webView)
         // The requested address is now the document's own. Held past the commit, it made the app ignore every address the page changed to afterwards until the page finished loading, which a page with one hanging request never does.
         extras.requestedLoadURL = nil
         if let url = webView.url {
@@ -1314,7 +1344,7 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         navigationState.canGoBack = webView.canGoBack
         navigationState.canGoForward = webView.canGoForward
         if let url = webView.url { navigationState.url = url }
-        OrbitDevToolsStore.shared.ensureSession(for: self).security.documentDidFinish(webView: webView)
+        OrbitDevToolsStore.shared.session(for: self)?.loadedSecurity?.documentDidFinish(webView: webView)
         publishNavigation()
         if let url = webView.url {
             delegate?.webContents(self, didFinishLoading: url, statusCode: lastStatusCode == 0 ? 200 : lastStatusCode)
@@ -1409,9 +1439,9 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let http = navigationResponse.response as? HTTPURLResponse
         if let http { lastStatusCode = http.statusCode }
+        if navigationResponse.isForMainFrame { pendingInspectResponse = http }
         if navigationResponse.isForMainFrame, let http {
             OrbitInspectNativeNetwork.mainFrameDidReceive(contents: self, response: http)
-            OrbitDevToolsStore.shared.ensureSession(for: self).security.noteDocumentResponse(http)
             if http.statusCode >= 400 { reloadOnceRestored() }
         }
         let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?
@@ -1795,58 +1825,23 @@ final class WebKitWebContents: NSObject, WebContents, WKNavigationDelegate, WKUI
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust
         else { return nil }
-        let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] ?? []
-        let leaf = chain.first
-        let subject = leaf.flatMap { distinguishedName($0, oid: kSecOIDX509V1SubjectName) } ?? challenge.protectionSpace.host
-        let issuer = leaf.flatMap { distinguishedName($0, oid: kSecOIDX509V1IssuerName) } ?? ""
-        let dates = leaf.flatMap(validityDates)
-        let trusted = SecTrustEvaluateWithError(trust, nil)
-        let expired = (dates?.until).map { $0 < Date() } ?? false
-        let notYetValid = (dates?.from).map { $0 > Date() } ?? false
-        let code = (!trusted || !(expired || notYetValid)) ? -202 : -201
-        if trusted && !expired && !notYetValid { return nil }
+        guard !SecTrustEvaluateWithError(trust, nil) else { return nil }
+        let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first
+        let oids = [
+            kSecOIDX509V1SubjectName, kSecOIDX509V1IssuerName,
+            kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter
+        ] as CFArray
+        let values = leaf.flatMap { SecCertificateCopyValues($0, oids, nil) as? [String: Any] } ?? [:]
         return CertificateProblem(
             host: challenge.protectionSpace.host,
-            issuer: issuer,
-            subject: subject,
-            validFrom: dates?.from,
-            validUntil: dates?.until,
-            reason: CertificateProblemReason.describe(errorCode: trusted ? code : -202, engineName: ""),
-            errorCode: trusted ? code : -202,
+            issuer: commonName(values[kSecOIDX509V1IssuerName as String]) ?? "",
+            subject: commonName(values[kSecOIDX509V1SubjectName as String]) ?? challenge.protectionSpace.host,
+            validFrom: certificateDate(values[kSecOIDX509V1ValidityNotBefore as String]),
+            validUntil: certificateDate(values[kSecOIDX509V1ValidityNotAfter as String]),
+            reason: CertificateProblemReason.describe(errorCode: -202, engineName: ""),
+            errorCode: -202,
             isOverridable: true
         )
-    }
-
-    nonisolated static func distinguishedName(_ certificate: SecCertificate, oid: CFString) -> String? {
-        guard let values = SecCertificateCopyValues(certificate, [oid] as CFArray, nil) as? [String: Any],
-              let entry = values[oid as String] as? [String: Any],
-              let parts = entry[kSecPropertyKeyValue as String] as? [[String: Any]]
-        else { return nil }
-        for part in parts {
-            let label = (part[kSecPropertyKeyLabel as String] as? String) ?? ""
-            if label == "2.5.4.3" || label == "CN" || label.localizedCaseInsensitiveContains("Common Name") {
-                return part[kSecPropertyKeyValue as String] as? String
-            }
-        }
-        return nil
-    }
-
-    nonisolated static func validityDates(_ certificate: SecCertificate) -> (from: Date?, until: Date?)? {
-        let oids = [kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter] as CFArray
-        guard let values = SecCertificateCopyValues(certificate, oids, nil) as? [String: Any] else { return nil }
-        return (
-            dateValue(values[kSecOIDX509V1ValidityNotBefore as String]),
-            dateValue(values[kSecOIDX509V1ValidityNotAfter as String])
-        )
-    }
-
-    nonisolated private static func dateValue(_ entry: Any?) -> Date? {
-        guard let entry = entry as? [String: Any] else { return nil }
-        let value = entry[kSecPropertyKeyValue as String]
-        if let date = value as? Date { return date }
-        if let interval = value as? TimeInterval { return Date(timeIntervalSinceReferenceDate: interval) }
-        if let number = value as? NSNumber { return Date(timeIntervalSinceReferenceDate: number.doubleValue) }
-        return nil
     }
 
     func publishNavigation() {
@@ -1970,7 +1965,26 @@ final class WebKitScriptBridge: NSObject, WKScriptMessageHandler {
     weak var owner: WebKitWebContents?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        owner?.userContentController(userContentController, didReceive: message)
+        let target = (message.webView as? OrbitWebView)?.menuOwner ?? owner
+        guard let target, !target.isClosed,
+              message.webView == nil || target.webView === message.webView else { return }
+        target.userContentController(userContentController, didReceive: message)
+    }
+
+    private static let users = NSMapTable<WKUserContentController, NSHashTable<WebKitWebContents>>.weakToStrongObjects()
+
+    static func attach(_ contents: WebKitWebContents, to controller: WKUserContentController) {
+        let owners = users.object(forKey: controller) ?? NSHashTable<WebKitWebContents>.weakObjects()
+        owners.add(contents)
+        users.setObject(owners, forKey: controller)
+    }
+
+    static func detach(_ contents: WebKitWebContents, from controller: WKUserContentController) {
+        guard let owners = users.object(forKey: controller), owners.contains(contents) else { return }
+        owners.remove(contents)
+        guard owners.allObjects.isEmpty else { return }
+        users.removeObject(forKey: controller)
+        controller.removeScriptMessageHandler(forName: "orbit")
     }
 }
 

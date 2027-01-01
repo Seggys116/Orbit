@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 
 enum OrbitScrollerMetrics {
     static let thickness: CGFloat = 9
@@ -106,14 +107,18 @@ enum OrbitScrollerInstaller {
 
     private static var isStarted = false
     private static var observers: [NSObjectProtocol] = []
+    private static var swapping: Set<ObjectIdentifier> = []
+    private static var tilePending: Set<ObjectIdentifier> = []
 
     static func start() {
         guard !isStarted else { return }
         isStarted = true
 
+        hookTiling()
+
         observers.append(
             NotificationCenter.default.addObserver(
-                forName: NSView.frameDidChangeNotification, object: nil, queue: .main
+                forName: NSScrollView.willStartLiveScrollNotification, object: nil, queue: .main
             ) { notification in
                 MainActor.assumeIsolated {
                     guard let scrollView = notification.object as? NSScrollView else { return }
@@ -134,19 +139,48 @@ enum OrbitScrollerInstaller {
         )
     }
 
+    // appkit retiles a scroll view when it gains a scroller or a size, so this reaches new ones without watching every view's frame
+    private static func hookTiling() {
+        let selector = #selector(NSScrollView.tile)
+        guard let method = class_getInstanceMethod(NSScrollView.self, selector) else { return }
+        typealias Tile = @convention(c) (NSScrollView, Selector) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Tile.self)
+        let replacement: @convention(block) @Sendable (NSScrollView) -> Void = { scrollView in
+            if Thread.isMainThread, !MainActor.assumeIsolated({ retrofit(beforeTiling: scrollView) }) { return }
+            original(scrollView, selector)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(replacement))
+    }
+
+    private static func retrofit(beforeTiling scrollView: NSScrollView) -> Bool {
+        let id = ObjectIdentifier(scrollView)
+        guard tilePending.insert(id).inserted else { return false }
+        defer { tilePending.remove(id) }
+        apply(to: scrollView)
+        return true
+    }
+
     // .scrollIndicators(.never) leaves hasVerticalScroller false; this must never add one back.
     @discardableResult
     static func apply(to scrollView: NSScrollView) -> Bool {
-        var changed = false
-        if scrollView.hasVerticalScroller, !(scrollView.verticalScroller is OrbitScroller) {
-            scrollView.verticalScroller = OrbitScroller()
-            changed = true
+        let needsVertical = scrollView.hasVerticalScroller && !(scrollView.verticalScroller is OrbitScroller)
+        let needsHorizontal = scrollView.hasHorizontalScroller && !(scrollView.horizontalScroller is OrbitScroller)
+        let id = ObjectIdentifier(scrollView)
+        guard needsVertical || needsHorizontal, !swapping.contains(id), !isInsideWebView(scrollView) else { return false }
+        swapping.insert(id)
+        defer { swapping.remove(id) }
+        if needsVertical { scrollView.verticalScroller = OrbitScroller() }
+        if needsHorizontal { scrollView.horizontalScroller = OrbitScroller() }
+        return true
+    }
+
+    private static func isInsideWebView(_ view: NSView) -> Bool {
+        var ancestor = view.superview
+        while let current = ancestor {
+            if current is WKWebView { return true }
+            ancestor = current.superview
         }
-        if scrollView.hasHorizontalScroller, !(scrollView.horizontalScroller is OrbitScroller) {
-            scrollView.horizontalScroller = OrbitScroller()
-            changed = true
-        }
-        return changed
+        return false
     }
 
     static func sweep(_ view: NSView) {

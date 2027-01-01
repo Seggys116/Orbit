@@ -2,7 +2,7 @@
 
 import Foundation
 
-final class LevelDBWriter {
+nonisolated final class LevelDBWriter {
 
     private static let logFileNumber: UInt64 = 3
     private static let batchByteLimit = 1 << 20
@@ -94,7 +94,7 @@ final class LevelDBWriter {
 }
 
 /// The record framing LevelDB uses for its log and its manifest.
-final class LevelDBLogFileWriter {
+nonisolated final class LevelDBLogFileWriter {
 
     private let handle: FileHandle
     private var buffer: [UInt8] = []

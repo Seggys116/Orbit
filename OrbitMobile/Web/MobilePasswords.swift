@@ -114,6 +114,10 @@ final class MobilePasswords {
         ))
     }
 
+    func detach(_ tabID: TabID) {
+        pages[tabID] = nil
+    }
+
     func forget(_ tabID: TabID) {
         pages[tabID] = nil
         if savePrompt?.tabID == tabID { savePrompt = nil }

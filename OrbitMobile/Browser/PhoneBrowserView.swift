@@ -20,7 +20,7 @@ struct PhoneBrowserView: View {
                 let safe = proxy.safeAreaInsets
                 let width = proxy.size.width + safe.leading + safe.trailing
                 ZStack {
-                    StatusBarFill(theme: space.presentedTheme(for: colorScheme), tint: browser.topTint(followingBarSwipe: usesBottomBar))
+                    PhoneStatusBarFill(theme: space.presentedTheme(for: colorScheme), followsBarSwipe: usesBottomBar)
                     if usesBottomBar {
                         bottomBarLayout(space: space, tab: tab, live: live, proxy: proxy, width: width)
                     } else {
@@ -91,15 +91,12 @@ struct PhoneBrowserView: View {
         // the temporary home stacks the space controls under the address.
         let barHeight: CGFloat = browser.showsTemporaryHome(in: space, showing: tab) ? 108 : 50
         let bottomInset = safe.bottom + barHeight + 14
-        let swipe = browser.barSwipeOffset
-        let neighbour = swipe == 0 ? nil : browser.adjacentTab(offset: swipe < 0 ? 1 : -1)
-        let incomingNewTab = swipe < 0 && browser.swipeOpensNewTab(toward: 1)
         let showsOverview = browser.presentation == .tabOverview
 
         TabOverviewView(showsControls: false)
             .environment(\.overviewZoomsIntoCards, true)
             .environment(\.pageAspect, Self.aspect(width: pageFrame.width, height: pageFrame.height))
-            .modifier(OverviewRevealEffect(progress: browser.overviewPullProgress))
+            .modifier(RevealsWithOverviewPull())
             .allowsHitTesting(showsOverview)
             .accessibilityHidden(!showsOverview)
 
@@ -112,41 +109,20 @@ struct PhoneBrowserView: View {
                 webPageRunsUnderBar: true
             )
             .clipped()
-            .modifier(PageZoomEffect(
-                progress: browser.overviewPullProgress,
-                source: pageFrame,
-                target: browser.activeCardFrame,
-                reduceMotion: reduceMotion
-            ))
-            .offset(x: swipe)
+            .modifier(ZoomsWithOverviewPull(source: pageFrame, reduceMotion: reduceMotion))
+            .modifier(SlidesWithBarSwipe())
             .padding(.top, safe.top)
             .padding(.leading, sideInsets.leading)
             .padding(.trailing, sideInsets.trailing)
             .allowsHitTesting(!showsOverview)
             .accessibilityHidden(showsOverview)
 
-            if let neighbour {
-                Group {
-                    // a start page slides in as itself; a web page as its snapshot or stand-in, never a live page.
-                    if PageSurface.showsWebPage(neighbour) {
-                        TabPlaceholder(tab: neighbour, space: space)
-                    } else {
-                        PageSurface(space: space, tab: neighbour, insets: EdgeInsets(top: 0, leading: 0, bottom: bottomInset, trailing: 0))
-                    }
-                }
-                    .padding(.top, safe.top)
-                    .padding(.leading, sideInsets.leading)
-                    .padding(.trailing, sideInsets.trailing)
-                    .offset(x: swipe < 0 ? width + swipe : -width + swipe)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            } else if incomingNewTab {
-                // past the last tab the page that slides in is the new tab it will open.
-                EmptySpaceView(space: space, topInset: safe.top, bottomInset: bottomInset)
-                    .offset(x: width + swipe)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            SwipeNeighbourPage(
+                space: space,
+                width: width,
+                padding: EdgeInsets(top: safe.top, leading: sideInsets.leading, bottom: 0, trailing: sideInsets.trailing),
+                bottomInset: bottomInset
+            )
         }
         .ignoresSafeArea()
 
@@ -204,6 +180,84 @@ struct PhoneBrowserView: View {
                 Color.clear.frame(width: safe.trailing)
             }
         }
+    }
+}
+
+// gesture progress is read down here, so a finger on the bar redraws only what moves with it, never the page's own
+// view or the overview.
+struct RevealsWithOverviewPull: ViewModifier {
+    @Environment(MobileBrowser.self) private var browser
+
+    func body(content: Content) -> some View {
+        content.modifier(OverviewRevealEffect(progress: browser.overviewPullProgress))
+    }
+}
+
+struct ZoomsWithOverviewPull: ViewModifier {
+    @Environment(MobileBrowser.self) private var browser
+    var source: CGRect
+    var reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content.modifier(PageZoomEffect(
+            progress: browser.overviewPullProgress,
+            source: source,
+            target: browser.activeCardFrame,
+            reduceMotion: reduceMotion
+        ))
+    }
+}
+
+struct SlidesWithBarSwipe: ViewModifier {
+    @Environment(MobileBrowser.self) private var browser
+
+    func body(content: Content) -> some View {
+        content.offset(x: browser.barSwipeOffset)
+    }
+}
+
+// the page a bar swipe is bringing in beside the current one.
+private struct SwipeNeighbourPage: View {
+    @Environment(MobileBrowser.self) private var browser
+    var space: Space
+    var width: CGFloat
+    var padding: EdgeInsets
+    var bottomInset: CGFloat
+
+    var body: some View {
+        let swipe = browser.barSwipeOffset
+        let neighbour = swipe == 0 ? nil : browser.adjacentTab(offset: swipe < 0 ? 1 : -1)
+        let incomingNewTab = swipe < 0 && browser.swipeOpensNewTab(toward: 1)
+        if let neighbour {
+            Group {
+                // a start page slides in as itself; a web page as its snapshot or stand-in, never a live page.
+                if PageSurface.showsWebPage(neighbour) {
+                    TabPlaceholder(tab: neighbour, space: space)
+                } else {
+                    PageSurface(space: space, tab: neighbour, insets: EdgeInsets(top: 0, leading: 0, bottom: bottomInset, trailing: 0))
+                }
+            }
+                .padding(padding)
+                .offset(x: swipe < 0 ? width + swipe : -width + swipe)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        } else if incomingNewTab {
+            // past the last tab the page that slides in is the new tab it will open.
+            EmptySpaceView(space: space, topInset: padding.top, bottomInset: bottomInset)
+                .offset(x: width + swipe)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct PhoneStatusBarFill: View {
+    @Environment(MobileBrowser.self) private var browser
+    var theme: SpaceTheme
+    var followsBarSwipe: Bool
+
+    var body: some View {
+        StatusBarFill(theme: theme, tint: browser.topTint(followingBarSwipe: followsBarSwipe))
     }
 }
 

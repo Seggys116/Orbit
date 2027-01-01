@@ -35,9 +35,20 @@ final class WebKitNotificationPresenter: NSObject, UNUserNotificationCenterDeleg
         }
     }
 
-    private static let logger = Logger(subsystem: "com.orbit.browser", category: "WebKitNotificationPresenter")
+    private nonisolated static let logger = Logger(subsystem: "com.orbit.browser", category: "WebKitNotificationPresenter")
 
-    private var activations: [String: () -> Void] = [:]
+    private struct Activation {
+        let token: UInt64
+        var run: () -> Void
+        var postedAt: ContinuousClock.Instant?
+    }
+
+    private static let activationLimit = 256
+    private static let deliveryGrace: Duration = .seconds(10)
+
+    private var nextToken: UInt64 = 0
+    private var activations: [String: Activation] = [:]
+    private var activationOrder: [String] = []
     private var delegateInstalled = false
     private let dataStoreDelegates = NSMapTable<WKWebsiteDataStore, WebKitNotificationDataStoreDelegate>.weakToStrongObjects()
 
@@ -62,18 +73,70 @@ final class WebKitNotificationPresenter: NSObject, UNUserNotificationCenterDeleg
             center.delegate = self
             delegateInstalled = true
         }
-        activations[content.identifier] = onActivate
+        pruneDismissedActivations(center)
+        let identifier = content.identifier
+        let token = register(onActivate, for: identifier)
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error { Self.logger.error("Notification authorization failed: \(error.localizedDescription, privacy: .public)") }
-            guard granted else { return }
+            guard granted else {
+                Task { @MainActor in self.finishPosting(identifier, token: token, posted: false) }
+                return
+            }
             let payload = UNMutableNotificationContent()
             payload.title = content.title
             payload.body = content.body
             if !content.origin.isEmpty { payload.subtitle = URL(string: content.origin)?.host() ?? content.origin }
             payload.sound = .default
-            let request = UNNotificationRequest(identifier: content.identifier, content: payload, trigger: nil)
-            center.add(request) { error in
+            let request = UNNotificationRequest(identifier: identifier, content: payload, trigger: nil)
+            UNUserNotificationCenter.current().add(request) { error in
                 if let error { Self.logger.error("Notification could not be posted: \(error.localizedDescription, privacy: .public)") }
+                Task { @MainActor in self.finishPosting(identifier, token: token, posted: error == nil) }
+            }
+        }
+    }
+
+    private func register(_ run: @escaping () -> Void, for identifier: String) -> UInt64 {
+        forget(identifier)
+        nextToken += 1
+        activations[identifier] = Activation(token: nextToken, run: run)
+        activationOrder.append(identifier)
+        while activationOrder.count > Self.activationLimit {
+            activations[activationOrder.removeFirst()] = nil
+        }
+        return nextToken
+    }
+
+    private func finishPosting(_ identifier: String, token: UInt64, posted: Bool) {
+        guard activations[identifier]?.token == token else { return }
+        if posted {
+            activations[identifier]?.postedAt = .now
+        } else {
+            forget(identifier)
+        }
+    }
+
+    private func forget(_ identifier: String) {
+        guard activations.removeValue(forKey: identifier) != nil else { return }
+        activationOrder.removeAll { $0 == identifier }
+    }
+
+    // dismissing or expiring a notification reports nothing, so the delivered list is the only sign it is gone
+    private func pruneDismissedActivations(_ center: UNUserNotificationCenter) {
+        let cutoff = ContinuousClock.now - Self.deliveryGrace
+        let candidates = activations.filter { $0.value.postedAt.map { $0 <= cutoff } ?? false }.map(\.key)
+        guard !candidates.isEmpty else { return }
+        center.getNotificationSettings { settings in
+            // with notification center off the list is empty even while an alert is still on screen
+            guard settings.notificationCenterSetting == .enabled else { return }
+            UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+                let shown = Set(delivered.map(\.request.identifier))
+                Task { @MainActor in
+                    for identifier in candidates where !shown.contains(identifier) {
+                        // posted again while the list was being read
+                        guard let postedAt = self.activations[identifier]?.postedAt, postedAt <= cutoff else { continue }
+                        self.forget(identifier)
+                    }
+                }
             }
         }
     }
@@ -96,9 +159,9 @@ final class WebKitNotificationPresenter: NSObject, UNUserNotificationCenterDeleg
         Task { @MainActor in
             if isDefaultAction {
                 NSApp.activate()
-                self.activations[identifier]?()
+                self.activations[identifier]?.run()
             }
-            self.activations[identifier] = nil
+            self.forget(identifier)
         }
         completionHandler()
     }

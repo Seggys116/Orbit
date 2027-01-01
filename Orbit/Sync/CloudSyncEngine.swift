@@ -1,4 +1,5 @@
 import CloudKit
+import CryptoKit
 import Foundation
 import Observation
 import OSLog
@@ -120,15 +121,21 @@ public final class CloudSyncEngine {
     private let hashMemo = ContentHashMemo()
 
     private var recordCache: [String: CachedRecord] = [:]
-    private var tombstones = SyncTombstoneLog()
+    @ObservationIgnored private var dirtyCaches: Set<URL> = []
+    @ObservationIgnored private var needsInitialCacheWrite = true
+    private var tombstones = SyncTombstoneLog() {
+        didSet { dirtyCaches.insert(tombstoneLogURL) }
+    }
 
     private var pendingPush: [String: PendingPush] = [:]
     private var pendingLocalModifiedAt: [String: Date] = [:]
     // local deletes iCloud has not confirmed, by record type; kept on disk so a fetched copy cannot bring one back
-    private var pendingDeletes: [String: String] = [:]
+    private var pendingDeletes: [String: String] = [:] {
+        didSet { dirtyCaches.insert(pendingDeletesURL) }
+    }
     // what each save in flight was built from, so its success is not mistaken for a later edit's
     private var sentSaves: [String: SentSave] = [:]
-    private var pendingAssetFiles: [URL] = []
+    private var pendingAssetFiles: [String: [URL]] = [:]
     private var setAsideRecordTypes: Set<String> = []
     // content hashes of saves iCloud refused for good (too large, no schema for a field); the same content is not
     // sent again this launch, so a refusal is reported once rather than retried with every reconcile
@@ -143,7 +150,9 @@ public final class CloudSyncEngine {
     // names whose server record has the wrong type: it is deleted first, then the pending save goes out as a create
     private var mistypedRecordRepairs: Set<String> = []
     // list rows fetched before the space or folder they belong to; they reach the document when it arrives
-    private var parkedRows: [String: ParkedEntry] = [:]
+    private var parkedRows: [String: ParkedEntry] = [:] {
+        didSet { dirtyCaches.insert(parkedRowsURL) }
+    }
     // the fetch each parked row was parked in; -1 for one parked in an earlier launch
     private var parkedRowGenerations: [String: Int] = [:]
     private var fetchGeneration = 0
@@ -154,10 +163,14 @@ public final class CloudSyncEngine {
     // that fetch has put back what was parked
     private var refetchesForLostParkedRows = false
     // "default" profiles that arrived from icloud, by when; see strayFirstRunBootstraps
-    private var arrivedDefaultProfiles: [String: Date] = [:]
+    private var arrivedDefaultProfiles: [String: Date] = [:] {
+        didSet { dirtyCaches.insert(arrivedDefaultProfilesURL) }
+    }
     /// the temporary space was moved off a profile that went away; its website data is on this device only
     @ObservationIgnored public var onTemporarySpaceMoved: ((_ from: ProfileID, _ to: ProfileID) -> Void)?
-    private var pinnedRowLedger = PinnedRowLedger()
+    private var pinnedRowLedger = PinnedRowLedger() {
+        didSet { dirtyCaches.insert(pinnedRowLedgerURL) }
+    }
     private let launchedAt = Date()
 
     // a fetch arrives as many batches; they are gathered here and reach the document once, when the fetch ends
@@ -172,6 +185,8 @@ public final class CloudSyncEngine {
     // iCloud's zone was deleted elsewhere: the next complete fetch replaces this device's synced data, and nothing is pushed before it
     private var replacesLocalOnNextFetch = false
     private var zoneResetInFlight = false
+    private var latestSerialization: CKSyncEngine.State.Serialization?
+    private var serializationCleared = false
     private var deferredStateSerialization: CKSyncEngine.State.Serialization?
     private var cachePersistDeferred = false
 
@@ -455,58 +470,66 @@ public final class CloudSyncEngine {
 
     func reconcile() {
         guard let store else { return }
-        if !isRecovering, holdsPushes(for: store.syncSnapshot) {
+        var firstFetchScope: OrbitState?
+        if !isRecovering, holdsPushes(for: store.syncSnapshot, firstFetchScope: &firstFetchScope) {
             needsReconcileAfterFetch = true
             return
         }
         let now = Date()
         if Self.retainedDevices(store.syncSnapshot.devices, now: now).count != store.syncSnapshot.devices.count {
             store.applySyncEngineUpdate { $0.devices = Self.retainedDevices($0.devices, now: now) }
+            if let devices = firstFetchScope?.devices {
+                firstFetchScope?.devices = Self.retainedDevices(devices, now: now)
+            }
         }
-        healDocument(store)
-        removeStrayFirstRunBootstraps(store)
-        removeEmptyDefaultProfiles(store, now: now)
-        var pushed = store.syncSnapshot
+        if healDocument(store) { firstFetchScope = nil }
+        var pushed = firstFetchScope ?? SyncScope.syncable(store.syncSnapshot)
+        removeStrayFirstRunBootstraps(store, scoped: &pushed)
+        removeEmptyDefaultProfiles(store, scoped: &pushed, now: now)
         if !isRecovering, let held = untouchedFirstRunToHold(in: pushed) {
             Self.remove(held, from: &pushed)
         }
-        let desired = desiredPushes(for: pushed)
+        var desired = Self.desiredPushes(scoped: pushed, pinnedRowsAsSidebarNodes: writesPinnedRowsAsSidebarNodes)
+        pushingLooseRowsAsICloudHoldsThem(&desired)
         diffAndQueue(desired: desired)
     }
 
     // what an earlier sync left contradictory in the document is put right before it is pushed
-    private func healDocument(_ store: any SyncableStore) {
+    private func healDocument(_ store: any SyncableStore) -> Bool {
         var healed = store.syncSnapshot
         let result = Self.healSidebar(&healed, rowsOnTheirWay: pinnedRowsOnTheirWay())
-        guard result.changed else { return }
+        guard result.changed else { return false }
         recordRepairedPinnedRows(result.pinnedWithoutRow, in: healed)
         let held = rowsAheadOfTheirTabs(result.misplaced, expired: { _ in false })
         if !held.isEmpty { setParkedRows(parkedRows.merging(held) { parked, _ in parked }) }
         store.applySyncEngineUpdate { $0 = healed }
+        return true
     }
 
     // a first-run default another device uploaded after a zone was emptied is only a duplicate next to the user's own
-    private func removeStrayFirstRunBootstraps(_ store: any SyncableStore) {
-        let strays = Self.strayFirstRunBootstraps(in: store.syncSnapshot, arrivedProfiles: Set(arrivedDefaultProfiles.keys))
+    private func removeStrayFirstRunBootstraps(_ store: any SyncableStore, scoped: inout OrbitState) {
+        let strays = Self.strayFirstRunBootstraps(scoped: scoped, arrivedProfiles: Set(arrivedDefaultProfiles.keys))
         guard !strays.isEmpty else { return }
         Self.logger.notice("removing \(strays.count, privacy: .public) untouched first-run spaces left next to the user's own")
         updateFollowingTemporarySpace(store) { state in
             for stray in strays { Self.remove(stray, from: &state) }
         }
+        for stray in strays { Self.remove(stray, from: &scoped) }
     }
 
     // a first-run default whose Home was deleted leaves its profile behind, one for every install there ever was
-    private func removeEmptyDefaultProfiles(_ store: any SyncableStore, now: Date) {
+    private func removeEmptyDefaultProfiles(_ store: any SyncableStore, scoped: inout OrbitState, now: Date) {
         // part of a full fetch may still be missing, and with it the spaces that use a profile
         guard !awaitingFirstFetch, !nextFetchIsFull else { return }
         let settling = arrivedDefaultProfiles.filter { now.timeIntervalSince($0.value) < Self.defaultProfileSettleTime }
-        let empty = Self.emptyDefaultProfiles(in: store.syncSnapshot, settling: Set(settling.keys))
+        let empty = Self.emptyDefaultProfiles(scoped: scoped, settling: Set(settling.keys))
         guard !empty.isEmpty else { return }
         Self.logger.notice("removing \(empty.count, privacy: .public) default profiles no space uses")
         updateFollowingTemporarySpace(store) { state in
             state.profiles.removeAll { empty.contains($0.id) }
             state.moveSpaces(fromMissing: empty)
         }
+        scoped.profiles.removeAll { empty.contains($0.id) }
     }
 
     private func updateFollowingTemporarySpace(_ store: any SyncableStore, _ mutate: (inout OrbitState) -> Void) {
@@ -533,7 +556,8 @@ public final class CloudSyncEngine {
                 tombstones.forget(name)
                 cacheChanged = true
             }
-            if pendingDeletes.removeValue(forKey: name) != nil {
+            if pendingDeletes[name] != nil {
+                pendingDeletes.removeValue(forKey: name)
                 withdrawn.append(.deleteRecord(Self.recordID(push.recordType, name: name)))
                 cacheChanged = true
             }
@@ -579,7 +603,7 @@ public final class CloudSyncEngine {
         hashMemo.forget(notIn: desired)
         // a refused record that has left the document is not waiting to go up any more
         refusedSaves = refusedSaves.filter { desired[$0.key] != nil }
-        if pinnedRowLedger.forgetRows(notIn: desired) { cacheChanged = true }
+        if !pinnedRowLedger.rows.isEmpty, pinnedRowLedger.forgetRows(notIn: desired) { cacheChanged = true }
         if releaseLooseRowsThePersonChanged(desired: desired) { cacheChanged = true }
 
         for (name, cached) in recordCache where desired[name] == nil {
@@ -698,7 +722,7 @@ public final class CloudSyncEngine {
               recordCache[name] == nil, !hasNamedTabRow(tabID),
               let cached = recordCache[tabID.uuidString], cached.recordType == SyncRecordType.tab,
               let push = desired[tabID.uuidString], case .tab(let tab) = push.payload, tab.section == .pinned,
-              cached.contentHash == Self.contentHash(for: push.payload)
+              cached.contentHash == hashMemo.hash(of: push.payload, name: tabID.uuidString)
         else { return nil }
         return cached.clientModifiedAt
     }
@@ -734,7 +758,7 @@ public final class CloudSyncEngine {
         var changed = false
         for (name, push) in desired where Self.listSlot(for: push.payload) != nil {
             guard let cached = recordCache[name], cached.listOrder == nil, cached.recordType == push.recordType,
-                  cached.contentHash == Self.contentHash(for: push.payload) else { continue }
+                  cached.contentHash == hashMemo.hash(of: push.payload, name: name) else { continue }
             if backfillListSlot(name: name, push: push) { changed = true }
         }
         if changed { persistCaches() }
@@ -743,7 +767,7 @@ public final class CloudSyncEngine {
     private func stagePendingPush(_ push: PendingPush, name: String, contentHash: String? = nil, at date: Date = Date()) {
         var stamped = push
         stamped.clientModifiedAt = date
-        stamped.contentHash = contentHash ?? Self.contentHash(for: push.payload)
+        stamped.contentHash = contentHash ?? hashMemo.hash(of: push.payload, name: name)
         pendingPush[name] = stamped
         pendingLocalModifiedAt[name] = date
     }
@@ -774,7 +798,7 @@ public final class CloudSyncEngine {
 
     // mid-fetch the record cache already holds records the document does not, so a diff would delete them from iCloud.
     // an edit made meanwhile is still marked, so neither this fetch nor a later batch of it undoes it.
-    private func holdsPushes(for state: OrbitState) -> Bool {
+    private func holdsPushes(for state: OrbitState, firstFetchScope: inout OrbitState?) -> Bool {
         if replacesLocalOnNextFetch { return true }
         if isFetching {
             markLocalChangesDuringFetch(in: state)
@@ -782,7 +806,9 @@ public final class CloudSyncEngine {
         }
         if refetchesForLostParkedRows { return true }
         guard awaitingFirstFetch else { return false }
-        heldFirstRun = Self.firstRunBootstrap(in: state)
+        let scoped = SyncScope.syncable(state)
+        firstFetchScope = scoped
+        heldFirstRun = Self.firstRunBootstrap(scoped: scoped)
         return heldFirstRun != nil
     }
 
@@ -790,7 +816,7 @@ public final class CloudSyncEngine {
     // refilling. it goes up with the first change the person makes to it. only the default itself waits; boosts,
     // notes and easels beside it go up as usual.
     private func untouchedFirstRunToHold(in state: OrbitState) -> FirstRunBootstrap? {
-        guard let bootstrap = Self.firstRunBootstrap(in: state),
+        guard let bootstrap = Self.firstRunBootstrap(scoped: state),
               recordCache[bootstrap.profileID.uuidString] == nil, recordCache[bootstrap.spaceID.uuidString] == nil
         else { return nil }
         return bootstrap
@@ -808,7 +834,7 @@ public final class CloudSyncEngine {
         var marked = false
         let now = Date()
         for (name, push) in desired {
-            let hash = Self.contentHash(for: push.payload)
+            let hash = hashMemo.hash(of: push.payload, name: name)
             current[name] = hash
             guard baseline[name] != hash, !setAsideRecordTypes.contains(push.recordType) else { continue }
             if let cached = recordCache[name], cached.isUnreadable == true, cached.unreadableLocalHash == hash { continue }
@@ -835,7 +861,7 @@ public final class CloudSyncEngine {
     }
 
     // a record iCloud holds counts at its cached content, one queued here at its pending content
-    private static func fetchBaseline(
+    private func makeFetchBaseline(
         desired: [String: PendingPush], cache: [String: CachedRecord], pending: [String: PendingPush], includingCacheOnly: Bool
     ) -> [String: String] {
         var baseline: [String: String] = [:]
@@ -846,7 +872,7 @@ public final class CloudSyncEngine {
             } else if let cached = cache[name], cached.recordType == push.recordType {
                 baseline[name] = cached.contentHash
             } else {
-                baseline[name] = contentHash(for: push.payload)
+                baseline[name] = hashMemo.hash(of: push.payload, name: name)
             }
         }
         if includingCacheOnly {
@@ -904,19 +930,20 @@ public final class CloudSyncEngine {
             if refetchesForLostParkedRows {
                 // what the document holds that iCloud does not is still this device's own edit, but nothing cached is
                 // taken for a delete, and a row shown loose before its parked entry was lost is not taken for a move
-                var baseline = Self.fetchBaseline(desired: desired, cache: recordCache, pending: pendingPush, includingCacheOnly: false)
+                var baseline = makeFetchBaseline(desired: desired, cache: recordCache, pending: pendingPush, includingCacheOnly: false)
                 for name in lostLooseRowNames(in: desired) {
-                    if let push = desired[name] { baseline[name] = Self.contentHash(for: push.payload) }
+                    if let push = desired[name] { baseline[name] = hashMemo.hash(of: push.payload, name: name) }
                 }
                 fetchBaseline = baseline
             } else {
-                fetchBaseline = Self.fetchBaseline(desired: desired, cache: recordCache, pending: pendingPush, includingCacheOnly: true)
+                fetchBaseline = makeFetchBaseline(desired: desired, cache: recordCache, pending: pendingPush, includingCacheOnly: true)
             }
             // a pre-2.7 entry differing only in date precision starts from the document as it is, so the copy this
             // fetch brings is not measured against a hash the document can no longer produce
             let queued = queuedSaveRecordNames()
             for (name, push) in desired where pendingPush[name] == nil {
-                let hash = Self.contentHash(for: push.payload)
+                guard let cached = recordCache[name], cached.hashVersion == nil, !queued.contains(name) else { continue }
+                let hash = hashMemo.hash(of: push.payload, name: name)
                 if isPrecisionOnlyDifference(name: name, hash: hash, queued: queued) { fetchBaseline?[name] = hash }
             }
         }
@@ -1337,7 +1364,10 @@ public final class CloudSyncEngine {
     // what BrowserStore.bootstrapIfNeeded makes on a new install, while it is all there is and holds nothing the user
     // added. boosts, notes and easels live beside the spaces rather than in them, so they leave it untouched.
     static func firstRunBootstrap(in rawState: OrbitState) -> FirstRunBootstrap? {
-        let state = SyncScope.syncable(rawState)
+        firstRunBootstrap(scoped: SyncScope.syncable(rawState))
+    }
+
+    private static func firstRunBootstrap(scoped state: OrbitState) -> FirstRunBootstrap? {
         guard state.profiles.count == 1, state.spaces.count == 1,
               let profile = state.profiles.first, let space = state.spaces.first,
               profile.name == "default", space.profileID == profile.id,
@@ -1368,7 +1398,10 @@ public final class CloudSyncEngine {
     // a profile that is nothing but an untouched first-run default, that came from icloud rather than being made or
     // held here, and whose space is newer than every other: a device that started over after the zone was emptied
     static func strayFirstRunBootstraps(in rawState: OrbitState, arrivedProfiles: Set<String>) -> [FirstRunBootstrap] {
-        let state = SyncScope.syncable(rawState)
+        strayFirstRunBootstraps(scoped: SyncScope.syncable(rawState), arrivedProfiles: arrivedProfiles)
+    }
+
+    private static func strayFirstRunBootstraps(scoped state: OrbitState, arrivedProfiles: Set<String>) -> [FirstRunBootstrap] {
         guard state.spaces.count > 1, !arrivedProfiles.isEmpty else { return [] }
         var strays: [FirstRunBootstrap] = []
         for profile in state.profiles where profile.name == "default" && arrivedProfiles.contains(profile.id.uuidString) {
@@ -1396,7 +1429,10 @@ public final class CloudSyncEngine {
     // defaults nobody changed and no synced space or rule uses, next to a profile the person's spaces do use. search
     // settings are left out of it: they stay on each device, so devices would disagree about the same profile.
     static func emptyDefaultProfiles(in rawState: OrbitState, settling: Set<String>) -> Set<ProfileID> {
-        let state = SyncScope.syncable(rawState)
+        emptyDefaultProfiles(scoped: SyncScope.syncable(rawState), settling: settling)
+    }
+
+    private static func emptyDefaultProfiles(scoped state: OrbitState, settling: Set<String>) -> Set<ProfileID> {
         let used = Set(state.spaces.map(\.profileID))
         guard state.profiles.contains(where: { $0.isPersistent && used.contains($0.id) }) else { return [] }
         let ruled = Set(state.routingRules.compactMap { rule -> ProfileID? in
@@ -1419,8 +1455,8 @@ public final class CloudSyncEngine {
         }
         state.activeTabBySpace.removeValue(forKey: bootstrap.spaceID)
         if state.activeSpaceID == nil || state.activeSpaceID == bootstrap.spaceID {
-            let synced = Set(SyncScope.syncable(state).spaces.map(\.id))
-            state.activeSpaceID = state.spaces.filter { synced.contains($0.id) }.min { $0.order < $1.order }?.id
+            let hidden = SyncScope.ephemeralSpaceIDs(in: state)
+            state.activeSpaceID = state.spaces.filter { !hidden.contains($0.id) }.min { $0.order < $1.order }?.id
                 ?? state.spaces.first?.id
         }
     }
@@ -1590,8 +1626,8 @@ public final class CloudSyncEngine {
         if pendingPush[name] == nil, let store,
            let rebuilt = desiredPushes(for: store.syncSnapshot)[name],
            !setAsideRecordTypes.contains(rebuilt.recordType),
-           !(recordCache[name]?.isUnreadable == true && recordCache[name]?.unreadableLocalHash == Self.contentHash(for: rebuilt.payload)) {
-            stagePendingPush(rebuilt, name: name, at: ledgerClock(for: name, contentHash: Self.contentHash(for: rebuilt.payload)) ?? Date())
+           !(recordCache[name]?.isUnreadable == true && recordCache[name]?.unreadableLocalHash == hashMemo.hash(of: rebuilt.payload, name: name)) {
+            stagePendingPush(rebuilt, name: name, at: ledgerClock(for: name, contentHash: hashMemo.hash(of: rebuilt.payload, name: name)) ?? Date())
         }
         guard let push = pendingPush[name] else { return nil }
         sentSaves[name] = SentSave(clientModifiedAt: push.clientModifiedAt, contentHash: push.contentHash)
@@ -1604,6 +1640,8 @@ public final class CloudSyncEngine {
             .flatMap { decodeSystemFields($0.systemFieldsData) }
             .flatMap { $0.recordType == push.recordType ? $0 : nil }
 
+        // cloudkit asks for a record again only once the batch that carried it is over, so its older files are spent
+        discardAssets(for: name)
         switch push.payload {
         case .profile(let model):
             return SyncRecordMapping.profileRecord(from: model, clientModifiedAt: push.clientModifiedAt, existing: existing)
@@ -1623,11 +1661,11 @@ public final class CloudSyncEngine {
             return SyncRecordMapping.boostRecord(from: model, existing: existing)
         case .easel(let model):
             let record = SyncRecordMapping.easelRecord(from: model, images: imagesForUpload(of: model), existing: existing)
-            if let assetFile = record.flatMap(SyncRecordMapping.assetFileURL(in:)) { pendingAssetFiles.append(assetFile) }
+            if let assetFile = record.flatMap(SyncRecordMapping.assetFileURL(in:)) { pendingAssetFiles[name, default: []].append(assetFile) }
             return record
         case .note(let model):
             guard let fileURL = try? SyncRecordMapping.writeNoteAssetFile(model.bodyData, noteID: model.id) else { return nil }
-            pendingAssetFiles.append(fileURL)
+            pendingAssetFiles[name, default: []].append(fileURL)
             return SyncRecordMapping.noteRecord(from: model, assetFileURL: fileURL, existing: existing)
         case .routingRule(let model):
             return SyncRecordMapping.routingRuleRecord(from: model, clientModifiedAt: push.clientModifiedAt, existing: existing)
@@ -1694,7 +1732,11 @@ public final class CloudSyncEngine {
     // a burst is written once after the delay, and flush writes at once. only what changed is written.
     // during a fetch they would name records the saved document does not have yet, so they wait for its end.
     private func persistCaches() {
-        tombstones.prune()
+        let now = Date()
+        if tombstones.deletedAt.values.contains(where: { now.timeIntervalSince($0) >= SyncTombstoneLog.retention })
+            || tombstones.deletedContentHash.keys.contains(where: { tombstones.deletedAt[$0] == nil }) {
+            tombstones.prune(now: now)
+        }
         if isFetching {
             cachePersistDeferred = true
             return
@@ -1715,19 +1757,32 @@ public final class CloudSyncEngine {
 
     private func writeCaches() {
         let records = recordCache
-        let log = tombstones
-        let deletes = pendingDeletes
-        let parked = parkedRows
-        let ledger = pinnedRowLedger
-        let arrived = arrivedDefaultProfiles
+        dirtyCaches.formUnion(cacheWriter.takeFailedWrites())
         let recordFile = recordFile
         cacheWriter.perform(for: recordFile.url) { recordFile.save(records) }
         scheduleCompaction()
-        cacheWriter.writeIfChanged(to: tombstoneLogURL) { SyncCacheWriter.encode(log) }
-        cacheWriter.writeIfChanged(to: pendingDeletesURL) { SyncCacheWriter.encode(deletes) }
-        cacheWriter.writeIfChanged(to: parkedRowsURL) { SyncCacheWriter.encode(parked) }
-        cacheWriter.writeIfChanged(to: pinnedRowLedgerURL) { SyncCacheWriter.encode(ledger) }
-        cacheWriter.writeIfChanged(to: arrivedDefaultProfilesURL) { SyncCacheWriter.encode(arrived) }
+        if needsInitialCacheWrite || dirtyCaches.contains(tombstoneLogURL) {
+            let log = tombstones
+            cacheWriter.writeIfChanged(to: tombstoneLogURL) { SyncCacheWriter.encode(log) }
+        }
+        if needsInitialCacheWrite || dirtyCaches.contains(pendingDeletesURL) {
+            let deletes = pendingDeletes
+            cacheWriter.writeIfChanged(to: pendingDeletesURL) { SyncCacheWriter.encode(deletes) }
+        }
+        if needsInitialCacheWrite || dirtyCaches.contains(parkedRowsURL) {
+            let parked = parkedRows
+            cacheWriter.writeIfChanged(to: parkedRowsURL) { SyncCacheWriter.encode(parked) }
+        }
+        if needsInitialCacheWrite || dirtyCaches.contains(pinnedRowLedgerURL) {
+            let ledger = pinnedRowLedger
+            cacheWriter.writeIfChanged(to: pinnedRowLedgerURL) { SyncCacheWriter.encode(ledger) }
+        }
+        if needsInitialCacheWrite || dirtyCaches.contains(arrivedDefaultProfilesURL) {
+            let arrived = arrivedDefaultProfiles
+            cacheWriter.writeIfChanged(to: arrivedDefaultProfilesURL) { SyncCacheWriter.encode(arrived) }
+        }
+        needsInitialCacheWrite = false
+        dirtyCaches.removeAll()
     }
 
     /// Blocks until every queued cache write and delete has reached disk.
@@ -1763,13 +1818,15 @@ public final class CloudSyncEngine {
     }
 
     private func loadStateSerialization() -> CKSyncEngine.State.Serialization? {
-        cacheWriter.flush()
-        guard let data = try? Data(contentsOf: stateSerializationURL) else { return nil }
+        if let latestSerialization { return latestSerialization }
+        guard !serializationCleared, let data = try? Data(contentsOf: stateSerializationURL) else { return nil }
         return try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
     }
 
     private func persistStateSerialization(_ serialization: CKSyncEngine.State.Serialization) {
         guard let data = try? JSONEncoder().encode(serialization) else { return }
+        latestSerialization = serialization
+        serializationCleared = false
         cacheWriter.write(to: stateSerializationURL) { data }
     }
 
@@ -1968,7 +2025,10 @@ public final class CloudSyncEngine {
     }
 
     static func desiredPushes(from rawState: OrbitState, pinnedRowsAsSidebarNodes: Bool = false) -> [String: PendingPush] {
-        let state = SyncScope.syncable(rawState)
+        desiredPushes(scoped: SyncScope.syncable(rawState), pinnedRowsAsSidebarNodes: pinnedRowsAsSidebarNodes)
+    }
+
+    private static func desiredPushes(scoped state: OrbitState, pinnedRowsAsSidebarNodes: Bool) -> [String: PendingPush] {
         var desired: [String: PendingPush] = [:]
 
         for profile in state.profiles {
@@ -2679,7 +2739,10 @@ public final class CloudSyncEngine {
         var hashesOfDocument: [String: String]?
         func documentHashes() -> [String: String] {
             if let hashesOfDocument { return hashesOfDocument }
-            let computed = desiredPushes(for: document).mapValues { Self.contentHash(for: $0.payload) }
+            var computed: [String: String] = [:]
+            for (name, push) in desiredPushes(for: document) {
+                computed[name] = hashMemo.hash(of: push.payload, name: name)
+            }
             hashesOfDocument = computed
             return computed
         }
@@ -2729,7 +2792,7 @@ public final class CloudSyncEngine {
                     if pinnedRowLedger.rows.removeValue(forKey: name) != nil { keptLocalCopy = true }
                     let payload = Self.payload(from: record)
                     recordCache[name] = cachedEntry(
-                        for: record, payload: payload, contentHash: payload.map(Self.contentHash(for:)) ?? "",
+                        for: record, payload: payload, contentHash: payload.map { hashMemo.hash(of: $0, name: record.recordID.recordName) } ?? "",
                         clientModifiedAt: recordCache[name]?.clientModifiedAt ?? localClock
                     )
                     continue
@@ -2741,9 +2804,17 @@ public final class CloudSyncEngine {
             pinnedRowLedger.rows.removeValue(forKey: name)
 
             let previousClock = recordCache[name]?.clientModifiedAt
-            var payload = Self.payload(from: record)
+            let easelDocument: SyncRecordMapping.EaselSyncDocument?
+            var payload: PendingPayload?
+            if record.recordType == SyncRecordType.easel {
+                easelDocument = SyncRecordMapping.easelDocument(from: record)
+                payload = easelDocument.map { .easel($0.easel) }
+            } else {
+                easelDocument = nil
+                payload = Self.payload(from: record)
+            }
             recordCache[name] = cachedEntry(
-                for: record, payload: payload, contentHash: payload.map(Self.contentHash(for:)) ?? "",
+                for: record, payload: payload, contentHash: payload.map { hashMemo.hash(of: $0, name: record.recordID.recordName) } ?? "",
                 clientModifiedAt: extractClock(record)
             )
             if case .easel(let incoming)? = payload, SyncRecordMapping.isInlineOnlyEasel(record),
@@ -2763,8 +2834,8 @@ public final class CloudSyncEngine {
             }
             if let payload {
                 pendingIncoming.absorb(payload, recordName: name)
-                if record.recordType == SyncRecordType.easel {
-                    storeArrivedEaselImages(from: record)
+                if let easelDocument {
+                    storeArrivedEaselImages(from: easelDocument)
                     if record["documentAsset"] != nil { forgetSchemaRefusals(of: SyncRecordType.easel) }
                 }
             } else {
@@ -2852,7 +2923,7 @@ public final class CloudSyncEngine {
     private func keepLocalVersion(of record: CKRecord) {
         let payload = Self.payload(from: record)
         recordCache[record.recordID.recordName] = cachedEntry(
-            for: record, payload: payload, contentHash: payload.map(Self.contentHash(for:)) ?? "", clientModifiedAt: extractClock(record)
+            for: record, payload: payload, contentHash: payload.map { hashMemo.hash(of: $0, name: record.recordID.recordName) } ?? "", clientModifiedAt: extractClock(record)
         )
     }
 
@@ -2897,7 +2968,7 @@ public final class CloudSyncEngine {
         for record in modifications {
             let payload = Self.payload(from: record)
             recordCache[record.recordID.recordName] = cachedEntry(
-                for: record, payload: payload, contentHash: payload.map(Self.contentHash(for:)) ?? "",
+                for: record, payload: payload, contentHash: payload.map { hashMemo.hash(of: $0, name: record.recordID.recordName) } ?? "",
                 clientModifiedAt: extractClock(record)
             )
         }
@@ -2965,7 +3036,7 @@ public final class CloudSyncEngine {
         if clientClock >= serverClock {
             // the cache keeps what iCloud holds until the resubmitted save lands, so a quit before then still resends it
             let serverPayload = Self.payload(from: serverRecord)
-            let serverHash = serverPayload.map(Self.contentHash(for:)) ?? ""
+            let serverHash = serverPayload.map { hashMemo.hash(of: $0, name: name) } ?? ""
             for key in clientRecord.allKeys() + clientRecord.encryptedValues.allKeys() {
                 serverRecord.setStoredValue(clientRecord.storedValue(forKey: key), forKey: key)
             }
@@ -3030,7 +3101,26 @@ public final class CloudSyncEngine {
         handleTopLevelError(error)
     }
 
+    private func discardAssets(for name: String) {
+        guard let files = pendingAssetFiles.removeValue(forKey: name) else { return }
+        for url in files { try? FileManager.default.removeItem(at: url) }
+    }
+
+    // only a file written here: a record from the server carries cloudkit's own
+    private func discardAsset(carriedBy record: CKRecord) {
+        let name = record.recordID.recordName
+        guard let url = SyncRecordMapping.assetFileURL(in: record),
+              let index = pendingAssetFiles[name]?.firstIndex(of: url) else { return }
+        pendingAssetFiles[name]?.remove(at: index)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func discardAllAssets() {
+        for name in pendingAssetFiles.keys { discardAssets(for: name) }
+    }
+
     private func abandonPendingSave(_ recordID: CKRecord.ID) {
+        discardAssets(for: recordID.recordName)
         transport.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
         pendingPush.removeValue(forKey: recordID.recordName)
         pendingLocalModifiedAt.removeValue(forKey: recordID.recordName)
@@ -3043,6 +3133,7 @@ public final class CloudSyncEngine {
     }
 
     func handleFailedSave(record: CKRecord, error: CKError) {
+        defer { discardAsset(carriedBy: record) }
         // the cached change tag names a server record that does not exist (it was deleted, the zone was reset, or the
         // cache came from another cloudkit environment). forgetting it makes the retry a plain create.
         if let serverRecord = error.serverRecord, serverRecord.recordType != record.recordType {
@@ -3111,6 +3202,7 @@ public final class CloudSyncEngine {
         if let hash = sentSaves[name]?.contentHash ?? pendingPush[name]?.contentHash {
             refusedSaves[name] = RefusedSave(contentHash: hash, recordType: record.recordType, problem: problem)
         }
+        discardAssets(for: name)
         let editedSince = sentSaves[name].map { sent in pendingPush[name].map { $0.contentHash != sent.contentHash } ?? false } ?? false
         sentSaves.removeValue(forKey: name)
         if editedSince {
@@ -3176,8 +3268,8 @@ public final class CloudSyncEngine {
         return images
     }
 
-    private func storeArrivedEaselImages(from record: CKRecord) {
-        guard let easelImages, let document = SyncRecordMapping.easelDocument(from: record) else { return }
+    private func storeArrivedEaselImages(from document: SyncRecordMapping.EaselSyncDocument) {
+        guard let easelImages else { return }
         for (fileName, data) in document.images {
             easelImages.storeSyncedImage(data, fileName: fileName, forEasel: document.easel.id)
         }
@@ -3255,7 +3347,8 @@ public final class CloudSyncEngine {
         var replacedRowsAwaitDelete = false
         for record in savedRecords {
             let name = record.recordID.recordName
-            if let tabID = SidebarNodeRecordName.pinnedTabID(in: name) ?? SidebarNodeRecordName.supersededPinRowTabID(in: name) {
+            if !pinnedRowLedger.rows.isEmpty,
+               let tabID = SidebarNodeRecordName.pinnedTabID(in: name) ?? SidebarNodeRecordName.supersededPinRowTabID(in: name) {
                 pinnedRowLedger.forgetTab(tabID)
             }
             if record.recordType == SyncRecordType.pinnedTabRow, let tabID = SidebarNodeRecordName.pinnedTabID(in: name) {
@@ -3264,10 +3357,11 @@ public final class CloudSyncEngine {
                     replacedRowsAwaitDelete = true
                 }
             }
+            defer { discardAssets(for: name) }
             let sent = sentSaves.removeValue(forKey: name)
             let payload = Self.payload(from: record)
             // the hash of what this record carried, never of an edit queued after it was built
-            let savedHash = sent?.contentHash ?? payload.map(Self.contentHash(for:)) ?? ""
+            let savedHash = sent?.contentHash ?? payload.map { hashMemo.hash(of: $0, name: record.recordID.recordName) } ?? ""
             recordCache[name] = cachedEntry(for: record, payload: payload, contentHash: savedHash, clientModifiedAt: extractClock(record))
             if let pending = pendingPush[name],
                !Self.savedRecordCoversPendingSave(pending: pending, sent: sent, savedHash: savedHash, savedClock: record[secure: "clientModifiedAt"] as? Date) {
@@ -3279,14 +3373,11 @@ public final class CloudSyncEngine {
         }
         if !stillToSend.isEmpty { transport.add(pendingRecordZoneChanges: stillToSend) }
         for id in deletedRecordIDs {
+            discardAssets(for: id.recordName)
             recordCache.removeValue(forKey: id.recordName)
             pendingDeletes.removeValue(forKey: id.recordName)
             finishMistypedRecordRepair(id)
         }
-        for url in pendingAssetFiles {
-            try? FileManager.default.removeItem(at: url)
-        }
-        pendingAssetFiles.removeAll()
         persistCaches()
         // a row a PinnedTabRow replaces is deleted, or its tab's record freed, only now that the new row is in icloud
         if replacedRowsAwaitDelete { reconcile() }
@@ -3407,10 +3498,7 @@ public final class CloudSyncEngine {
     private func clearPendingChanges() {
         transport.remove(pendingRecordZoneChanges: transport.pendingRecordZoneChanges)
         transport.remove(pendingDatabaseChanges: transport.pendingDatabaseChanges)
-        for url in pendingAssetFiles {
-            try? FileManager.default.removeItem(at: url)
-        }
-        pendingAssetFiles.removeAll()
+        discardAllAssets()
     }
 
     private func zoneDeletionCompleted() -> Bool {
@@ -3595,7 +3683,10 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
     // Device-local only: the record cache, the tombstone log and CKSyncEngine's
     // serialised state. Nothing is deleted from iCloud.
     public func clearLocalCaches() {
+        latestSerialization = nil
+        serializationCleared = true
         resetForAccountSwitch()
+        needsInitialCacheWrite = true
         cachePersistTask?.cancel()
         cachePersistTask = nil
         cacheWriter.remove([
@@ -3619,6 +3710,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
         pendingLocalModifiedAt.removeAll()
         pendingDeletes.removeAll()
         sentSaves.removeAll()
+        discardAllAssets()
         fetchBaseline = nil
         replacesLocalOnNextFetch = false
         cacheWriter.remove([zoneResetMarkerURL])
@@ -3713,7 +3805,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
             isWanted: { wanted($0) != nil },
             isUploaded: { name in
                 guard let push = wanted(name), let cached = recordCache[name] else { return false }
-                return cached.recordType == push.recordType && cached.contentHash == Self.contentHash(for: push.payload)
+                return cached.recordType == push.recordType && cached.contentHash == hashMemo.hash(of: push.payload, name: name)
             },
             serverHolds: { recordCache[$0] != nil },
             rank: { name in
@@ -3723,7 +3815,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
         )
         for name in plan.rebuilt {
             if let push = wanted(name) {
-                stagePendingPush(push, name: name, at: ledgerClock(for: name, contentHash: Self.contentHash(for: push.payload)) ?? Date())
+                stagePendingPush(push, name: name, at: ledgerClock(for: name, contentHash: hashMemo.hash(of: push.payload, name: name)) ?? Date())
             }
         }
         if !plan.convertedToDeletes.isEmpty || !plan.dropped.isEmpty {
@@ -3753,10 +3845,18 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
         case remove([URL])
     }
 
-    private let queue = DispatchQueue(label: "com.orbit.sync-cache-writer", qos: .utility)
+    private let queue = DispatchQueue(label: "com.orbit.sync-cache-writer", qos: .default)
     private let lock = NSLock()
     private var pending: [Operation] = []
     private var drainScheduled = false
+    private var failedWrites: Set<URL> = []
+
+    func takeFailedWrites() -> Set<URL> {
+        lock.withLock {
+            defer { failedWrites.removeAll() }
+            return failedWrites
+        }
+    }
 
     static func encode<Value: Encodable>(_ value: Value) -> Data? {
         let encoder = JSONEncoder()
@@ -3766,7 +3866,7 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
     }
 
     /// What `writeIfChanged` last wrote; only the queue touches it.
-    private var lastWritten: [URL: Data] = [:]
+    private var lastWritten: [URL: SHA256.Digest] = [:]
 
     func write(to url: URL, encode: @escaping @Sendable () -> Data?) {
         perform(for: url) {
@@ -3777,8 +3877,19 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
 
     func writeIfChanged(to url: URL, encode: @escaping @Sendable () -> Data?) {
         perform(for: url) { [self] in
-            guard let data = encode(), lastWritten[url] != data || !FileManager.default.fileExists(atPath: url.path) else { return }
-            lastWritten[url] = (try? data.write(to: url, options: .atomic)) == nil ? nil : data
+            guard let data = encode() else {
+                lock.withLock { _ = failedWrites.insert(url) }
+                return
+            }
+            let digest = SHA256.hash(data: data)
+            guard lastWritten[url] != digest || !FileManager.default.fileExists(atPath: url.path) else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+                lastWritten[url] = digest
+            } catch {
+                lastWritten[url] = nil
+                lock.withLock { _ = failedWrites.insert(url) }
+            }
         }
     }
 
@@ -3833,7 +3944,10 @@ nonisolated final class SyncCacheWriter: @unchecked Sendable {
             case .perform(_, let work):
                 work()
             case .remove(let urls):
-                for url in urls { try? FileManager.default.removeItem(at: url) }
+                for url in urls {
+                    lastWritten[url] = nil
+                    try? FileManager.default.removeItem(at: url)
+                }
             }
         }
     }

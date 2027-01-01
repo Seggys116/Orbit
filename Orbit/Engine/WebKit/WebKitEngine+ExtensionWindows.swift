@@ -153,13 +153,14 @@ extension WebKitEngine {
     }
 
     func extensionActiveTab(in window: WebKitExtensionWindow) -> (any WKWebExtensionTab)? {
+        // read first: asking can build the active tab's page, which the list has to include
+        let active = window.environment?.extensionActiveContents
         let tabs = extensionTabs(in: window)
         guard let fallback = tabs.last else {
             window.lastActiveTab = nil
             return nil
         }
-        if let environment = window.environment,
-           let active = environment.extensionActiveContents,
+        if let active,
            tabs.contains(where: { $0 === active }) {
             window.lastActiveTab = active
             return active
@@ -294,6 +295,10 @@ extension WebKitEngine {
             return
         }
         completionHandler(nil)
+    }
+
+    func clearTabQueryConformance() {
+        TabQueryConformance.installed.removeValue(forKey: ObjectIdentifier(self))
     }
 
     /// WebKit's tabs.query ignores currentWindow:false, title globs, groupId and windowType, and

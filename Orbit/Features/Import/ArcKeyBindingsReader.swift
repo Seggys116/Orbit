@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - What comes out
 
-public struct ArcKeyBinding: Sendable, Hashable {
+nonisolated public struct ArcKeyBinding: Sendable, Hashable {
     public var action: String
     /// Lowercased, or one of Orbit's symbolic key names ("left", "return", ...) when the stored character is a function key.
     public var key: String
@@ -23,7 +23,7 @@ public struct ArcKeyBinding: Sendable, Hashable {
     }
 }
 
-public struct ArcKeyBindingImport: Sendable, Hashable {
+nonisolated public struct ArcKeyBindingImport: Sendable, Hashable {
     public var bindings: [ArcKeyBinding]
     /// Named, not counted — a number the user cannot act on is not worth reporting.
     public var unmappedActions: [String]
@@ -46,7 +46,7 @@ public struct ArcKeyBindingImport: Sendable, Hashable {
 
 // MARK: - Reader
 
-public enum ArcKeyBindingsReader {
+nonisolated public enum ArcKeyBindingsReader {
 
     public static func documentURL(homeDirectory: URL) -> URL {
         ArcImportReader.dataDirectory(homeDirectory: homeDirectory)

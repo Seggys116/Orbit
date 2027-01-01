@@ -14,6 +14,7 @@ final class OpenAIRealtimeSpeechEngine: SpeechEngine {
 
     private var session: RealtimeSession?
     private var lastSpeed = 1.0
+    private var unloadCount = 0
 
     func readiness(for language: String?) async -> SpeechEngineReadiness {
         SpeechKeyStore.hasOpenAIKey ? .ready : .needsKey
@@ -28,8 +29,10 @@ final class OpenAIRealtimeSpeechEngine: SpeechEngine {
         lastSpeed = speed
         var faithfulnessFailures = 0
         var reconnects = 0
+        let unloadsAtStart = unloadCount
         while true {
             try Task.checkCancellation()
+            guard unloadCount == unloadsAtStart else { throw CancellationError() }
             let session = try currentSession()
             do {
                 let collected = try await withTaskCancellationHandler {
@@ -44,11 +47,15 @@ final class OpenAIRealtimeSpeechEngine: SpeechEngine {
                 if faithfulnessFailures >= 2 { throw SpeechEngineError.unfaithful }
             } catch SpeechEngineError.network where reconnects < 1 {
                 reconnects += 1
+            } catch {
+                guard unloadCount == unloadsAtStart else { throw CancellationError() }
+                throw error
             }
         }
     }
 
     func unload() async {
+        unloadCount += 1
         let old = session
         session = nil
         await old?.close()
@@ -138,6 +145,7 @@ actor RealtimeSession {
 
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isClosed = false
 
     private var activeID: String?
     private var responseID: String?
@@ -159,6 +167,7 @@ actor RealtimeSession {
 
     /// connects and configures the session unless a live one is already open.
     func open(speed: Double) async throws {
+        try ensureOpen()
         let speed = Self.clamp(speed)
         if let socket, socket.state == .running {
             try await applySpeed(speed)
@@ -210,9 +219,15 @@ actor RealtimeSession {
     }
 
     func close() {
+        isClosed = true
+        busy = false
         teardown()
         for waiter in waiters { waiter.resume() }
         waiters.removeAll()
+    }
+
+    private func ensureOpen() throws {
+        if isClosed { throw SpeechEngineError.network("The connection to OpenAI closed.") }
     }
 
     private func teardown() {
@@ -260,8 +275,10 @@ actor RealtimeSession {
     // MARK: speaking
 
     func speak(_ text: String, speed: Double) async throws -> RealtimeCollected {
+        try ensureOpen()
         await acquire()
         defer { release() }
+        try ensureOpen()
         try Task.checkCancellation()
 
         do {

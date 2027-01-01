@@ -50,6 +50,7 @@ extension AppEnvironment {
               let tab = store.tab(id), tab.section != .archived else { return false }
         // Selecting a favorite whose tab has no page opens the favorite's own address.
         let favorite = store.favorites(for: tab.spaceID).first { $0.liveTabID == id }
+        guard !OrbitScheme.parse(favorite?.url ?? tab.url).isNative else { return false }
         let saved = releasedSessionStates[id]
         materializeWebContents(for: id, url: favorite?.url ?? tab.url, isWake: true, restoresSession: favorite == nil)
         guard let contents = webContents[id] else { return false }
@@ -178,6 +179,7 @@ extension AppEnvironment {
 
     private var activePageHasLoaded: Bool {
         guard let activeTabID else { return true }
+        if let tab = store.tab(activeTabID), OrbitScheme.parse(tab.url).isNative { return true }
         guard webContents[activeTabID] != nil else { return false }
         return navigationBox(for: activeTabID)?.isLoading != true
     }

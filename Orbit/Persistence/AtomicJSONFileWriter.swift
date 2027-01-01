@@ -1,9 +1,41 @@
 import Foundation
+import OSLog
 
-// Must stay @MainActor, not a plain actor: some ModelTypes Codable conformances are main-actor-isolated under this project's build settings.
+private nonisolated final class JSONWriteCoordinator: @unchecked Sendable {
+    static let queue = DispatchQueue(label: "com.orbit.json-writer", qos: .default)
+    private let lock = NSLock()
+    private let fileLock = NSLock()
+    static let logger = Logger(subsystem: "com.orbit.browser", category: "AtomicJSONFileWriter")
+    private var generation: UInt64 = 0
+    private var savedGeneration: UInt64 = 0
+
+    var isDirty: Bool { lock.withLock { generation != savedGeneration } }
+
+    func advance() -> UInt64 {
+        lock.withLock {
+            generation += 1
+            return generation
+        }
+    }
+
+    func write(_ sequence: UInt64, _ body: () throws -> Void) rethrows {
+        try fileLock.withLock {
+            guard lock.withLock({ sequence == generation }) else { return }
+            try body()
+            lock.withLock { savedGeneration = sequence }
+        }
+    }
+
+    func cancel() {
+        fileLock.withLock { _ = advance() }
+    }
+}
+
 @MainActor
 final class AtomicJSONFileWriter<Value: Codable & Sendable> {
 
+    private let coordinator = JSONWriteCoordinator()
+    var isDirty: Bool { pendingValue != nil || coordinator.isDirty }
     private let fileURL: URL
     private let debounceDuration: Duration
     private let maximumSaveDelay: Duration
@@ -64,21 +96,37 @@ final class AtomicJSONFileWriter<Value: Codable & Sendable> {
 
     /// Discards any pending debounced write; this supersedes it.
     func saveNow(_ value: Value) throws {
+        cancelTimer()
+        try coordinator.write(coordinator.advance()) { try Self.write(value, to: fileURL) }
+    }
+
+    func cancelPendingSave() {
+        cancelTimer()
+        coordinator.cancel()
+    }
+
+    private func cancelTimer() {
         debounceTask?.cancel()
         debounceTask = nil
         pendingValue = nil
         pendingDeadline = nil
-        try Self.write(value, to: fileURL)
     }
 
     private func flush() {
         guard let value = pendingValue else { return }
         pendingValue = nil
         pendingDeadline = nil
-        try? Self.write(value, to: fileURL)
+        let sequence = coordinator.advance()
+        JSONWriteCoordinator.queue.async { [coordinator, fileURL] in
+            do {
+                try coordinator.write(sequence) { try Self.write(value, to: fileURL) }
+            } catch {
+                JSONWriteCoordinator.logger.error("debounced file write failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
-    private static func write(_ value: Value, to url: URL) throws {
+    private nonisolated static func write(_ value: Value, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
@@ -87,12 +135,16 @@ final class AtomicJSONFileWriter<Value: Codable & Sendable> {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent)-\(UUID().uuidString).tmp", isDirectory: false)
-        try data.write(to: tempURL, options: .atomic)
-
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
-        } else {
-            try FileManager.default.moveItem(at: tempURL, to: url)
+        try data.write(to: tempURL, options: .withoutOverwriting)
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
+            } else {
+                try FileManager.default.moveItem(at: tempURL, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
         }
     }
 }

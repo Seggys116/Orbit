@@ -16,13 +16,14 @@ final class MobileBoostRuntime {
     }
 
     private var installed: [TabID: Installed] = [:]
-    // every boost a page may still carry a style for, so a deleted one is taken off too.
-    private var styledBoostIDs: Set<UUID> = []
+    private var appliedBoostIDs: [TabID: Set<UUID>] = [:]
+    private var cachedScripts: (revision: Int, enabled: Bool, scripts: [WKUserScript], sources: Set<String>)?
+    private var reinstall: Task<Void, Never>?
 
     func configure(store: BoostStore) {
         guard self.store !== store else { return }
         self.store = store
-        styledBoostIDs = Set(store.boosts.map(\.id))
+        cachedScripts = nil
         observe()
     }
 
@@ -32,6 +33,7 @@ final class MobileBoostRuntime {
 
     func forget(_ id: TabID) {
         installed.removeValue(forKey: id)
+        appliedBoostIDs[id] = nil
     }
 
     // MARK: scripts
@@ -45,10 +47,27 @@ final class MobileBoostRuntime {
         return WKUserScript(source: source, injectionTime: time, forMainFrameOnly: !script.allFrames)
     }
 
+    func prepareForNavigation(_ tab: WebTab) {
+        guard let store, installed[tab.id]?.tab === tab else { return }
+        if reinstall != nil || cachedScripts?.revision != store.revision || cachedScripts?.enabled != BoostsGlobalSettings.isEnabled {
+            install(into: tab)
+        }
+    }
+
+    func pageDidCommit(_ tab: WebTab) {
+        appliedBoostIDs[tab.id] = Set(matchingBoosts(for: tab).map(\.id))
+    }
+
     private func install(into tab: WebTab) {
         let controller = tab.webView.configuration.userContentController
-        let scripts = (store?.allCompiledScripts() ?? []).map(Self.webKitScript)
-        let sources = Set(scripts.map(\.source))
+        let enabled = BoostsGlobalSettings.isEnabled
+        let revision = store?.revision ?? 0
+        if cachedScripts?.revision != revision || cachedScripts?.enabled != enabled {
+            let scripts = (store?.allCompiledScripts() ?? []).map(Self.webKitScript)
+            cachedScripts = (revision, enabled, scripts, Set(scripts.map(\.source)))
+        }
+        guard let cachedScripts else { return }
+        let sources = cachedScripts.sources
         let previous = installed[tab.id]?.sources ?? []
         if previous == sources, installed[tab.id]?.tab === tab { return }
         // the controller can only drop every script at once, so the others go back in.
@@ -57,7 +76,7 @@ final class MobileBoostRuntime {
             controller.removeAllUserScripts()
             for script in others { controller.addUserScript(script) }
         }
-        for script in scripts { controller.addUserScript(script) }
+        for script in cachedScripts.scripts { controller.addUserScript(script) }
         installed[tab.id] = Installed(tab: tab, sources: sources)
     }
 
@@ -79,25 +98,41 @@ final class MobileBoostRuntime {
     func boostsDidChange() {
         for (id, entry) in installed {
             guard let tab = entry.tab else {
-                installed.removeValue(forKey: id)
+                forget(id)
                 continue
             }
-            install(into: tab)
             restyle(tab)
         }
-        styledBoostIDs = Set(store?.boosts.map(\.id) ?? [])
+        reinstall?.cancel()
+        reinstall = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            reinstall = nil
+            for tab in installed.values.compactMap(\.tab) { install(into: tab) }
+        }
+    }
+
+    private func matchingBoosts(for tab: WebTab) -> [Boost] {
+        guard let store, !store.boosts.isEmpty, BoostsGlobalSettings.isEnabled,
+              let host = tab.webView.url?.host() else { return [] }
+        return store.boosts(forHost: host).filter(\.isEnabled)
     }
 
     // swaps each boost's stylesheet in the page for its current css, or removes it where the boost no longer applies.
     func restyle(_ tab: WebTab) {
-        guard let store, let host = tab.webView.url?.host()?.lowercased() else { return }
-        let matching = Set(store.boosts(forHost: host).map(\.id))
-        let ids = styledBoostIDs.union(store.boosts.map(\.id))
+        let matching = matchingBoosts(for: tab)
+        let previous = appliedBoostIDs[tab.id] ?? []
+        guard !matching.isEmpty || !previous.isEmpty else { return }
+        let current = Set(matching.map(\.id))
+        appliedBoostIDs[tab.id] = current
         var replacements: [String] = []
-        for id in ids {
-            let boost = store.boost(id) ?? Boost(id: id, name: "", host: "")
-            let applies = BoostsGlobalSettings.isEnabled && boost.isEnabled && matching.contains(id)
-            let css = applies ? BoostCompiler.compiledCSS(for: boost) : ""
+        for id in previous.subtracting(current) {
+            let boost = Boost(id: id, name: "", host: "")
+            let tag = BoostCompiler.scriptID(for: boost, kind: .stylesheet).uuidString
+            replacements.append(UserScriptSource.liveStylesheetReplacement(tag: tag, css: ""))
+        }
+        for boost in matching {
+            let css = BoostCompiler.compiledCSS(for: boost)
             let tag = BoostCompiler.scriptID(for: boost, kind: .stylesheet).uuidString
             replacements.append(UserScriptSource.liveStylesheetReplacement(tag: tag, css: css))
         }

@@ -129,6 +129,10 @@ struct FavoritesGridView: View {
         .overlay(alignment: .bottom) {
             SidebarToastView(theme: theme, presenter: favoritesToastPresenter)
         }
+        .onDisappear {
+            expansionTask?.cancel()
+            warmTask?.cancel()
+        }
     }
 
     private var populatedGrid: some View {
@@ -336,6 +340,8 @@ private struct FavoriteTile: View, Equatable {
     var onDropPayloads: ([SidebarDragPayload]) -> Bool
     var menuEntries: () -> [OrbitContextMenuEntry]
 
+    @State private var lingersExpanded = false
+
     #if DEBUG
     @Environment(\.orbitScreenshotModeDragDisabled) private var screenshotModeDragDisabled
     #endif
@@ -396,8 +402,10 @@ private struct FavoriteTile: View, Equatable {
             .sidebarPayloadDropDestination { items, _ in onDropPayloads(items) }
     }
 
+    private var mountsExpandedLabel: Bool { isHovered || isExpanded || lingersExpanded }
+
     private var base: some View {
-        let expansion = self.expansion
+        let expansion = mountsExpandedLabel ? self.expansion : nil
         return ZStack {
             shape
                 .fill(theme.readableForeground.opacity(isFlashing ? 0.28 : (isHovered ? 0.16 : 0.09)))
@@ -411,8 +419,19 @@ private struct FavoriteTile: View, Equatable {
         .orbitAnimation(OrbitMotion.quick, value: isFlashing)
         .contentShape(shape)
         .onHover { onHoverChange($0) }
-        .overlay(alignment: expansion.growsTrailing ? .leading : .trailing) {
-            expandedLabel(width: expansion.width)
+        .overlay(alignment: expansion?.growsTrailing == false ? .trailing : .leading) {
+            if let expansion {
+                expandedLabel(width: expansion.width)
+            }
+        }
+        .onChange(of: isExpanded, initial: true) { _, expanded in
+            if expanded { lingersExpanded = true }
+        }
+        .task(id: isExpanded) {
+            guard !isExpanded, lingersExpanded else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            lingersExpanded = false
         }
     }
 

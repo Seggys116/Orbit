@@ -9,22 +9,45 @@ final class LinkHoverStatus {
 
     init() {}
 
-    private var urlByContents: [UUID: URL] = [:]
+    @Observable
+    final class PageLink {
+        var url: URL?
+        var evictions = 0
+    }
 
-    func url(forContents contentsID: UUID) -> URL? { urlByContents[contentsID] }
+    @ObservationIgnored private var links: [UUID: PageLink] = [:]
+    private var linksAdded = 0
+
+    func url(forContents contentsID: UUID) -> URL? {
+        guard let link = links[contentsID] else {
+            _ = linksAdded
+            return nil
+        }
+        _ = link.evictions
+        return link.url
+    }
 
     func report(_ url: URL?, forContents contentsID: UUID) {
-        guard urlByContents[contentsID] != url else { return }
-        if let url {
-            urlByContents[contentsID] = url
-        } else {
-            urlByContents.removeValue(forKey: contentsID)
+        if let link = links[contentsID] {
+            if link.url != url { link.url = url }
+            return
         }
+        guard let url else { return }
+        let link = PageLink()
+        link.url = url
+        links[contentsID] = link
+        linksAdded += 1
     }
 
     func forget(contentsID: UUID) {
-        urlByContents.removeValue(forKey: contentsID)
+        guard let link = links.removeValue(forKey: contentsID) else { return }
+        link.url = nil
+        link.evictions += 1
     }
+
+    #if DEBUG
+    var _test_trackedPages: Int { links.count }
+    #endif
 }
 
 struct LinkHoverStatusView: View {

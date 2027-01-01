@@ -344,11 +344,8 @@ nonisolated enum CommandBarEngine {
         /// The trimmed query, lowercased once.
         var query: FuzzyMatcher.PreparedQuery
         var typedURL: URL?
-        var excludedTabID: TabID?
-        /// The Space the bar acts on. Only its tabs are offered: a tab in any other Space is never a suggestion.
-        var currentSpaceID: SpaceID?
-        /// A copy-on-write handle on the environment's tab table: O(1) to take, filtered by the scoring pass.
-        var tabs: [TabID: Tab]
+        /// the open tabs of the space the bar acts on: a tab in any other space is never a suggestion.
+        var tabs: [Tab]
         /// The current Space's favourites only.
         var favorites: [FavoriteSource]
         /// History in blend order: `historyIndexed` (the store's FTS hits for this query) then `historyCached` (the recency cache).
@@ -425,12 +422,16 @@ nonisolated enum CommandBarEngine {
             FavoriteSource(favorite: $0, liveFaviconURL: liveFaviconURL(for: $0, env: env))
         }
 
+        // only the tabs that can be offered: holding the whole dictionary made the next tab write copy every archived entry
+        let currentSpaceID = activeSpace?.id
+        let candidates = env.state.tabs.values.filter {
+            $0.spaceID == currentSpaceID && $0.section != .archived && $0.id != excludedTabID
+        }
+
         let request = SourceRequest(
             query: FuzzyMatcher.PreparedQuery(trimmed),
             typedURL: typedURL,
-            excludedTabID: excludedTabID,
-            currentSpaceID: activeSpace?.id,
-            tabs: env.state.tabs,
+            tabs: candidates,
             favorites: favorites,
             historyIndexed: historyIndexed,
             historyCached: historyCached,
@@ -446,7 +447,7 @@ nonisolated enum CommandBarEngine {
         var items: [CommandResult] = []
         var claimedDestinations = Set<String>()
 
-        for tab in request.tabs.values where tab.spaceID == request.currentSpaceID && tab.section != .archived && tab.id != request.excludedTabID {
+        for tab in request.tabs {
             if cancellable && Task.isCancelled { return ScoredSources(rows: [], wasCancelled: true) }
             let title = tab.displayTitle
             let fields = preparedFields(title: title, url: tab.url).search

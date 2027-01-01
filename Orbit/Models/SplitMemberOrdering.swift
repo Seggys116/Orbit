@@ -20,6 +20,8 @@ nonisolated public enum SplitMemberOrdering {
 
     /// The same rule over a pinned tree. Each sibling list is gathered on its own: panes in different folders, or one pinned and one in Today, cannot share a cell, so they are left where they are.
     public static func gathered(_ members: [TabID], in nodes: [SidebarNode]) -> [SidebarNode] {
+        var found = 0
+        guard members.count > 1, hasPair(members, in: nodes, found: &found) else { return nodes }
         let memberSet = Set(members)
         let present = members.filter { id in nodes.contains { if case .tab(let tabID) = $0 { return tabID == id }; return false } }
 
@@ -41,6 +43,18 @@ nonisolated public enum SplitMemberOrdering {
             }
         }
         return result
+    }
+    private static func hasPair(_ members: [TabID], in nodes: [SidebarNode], found: inout Int) -> Bool {
+        for node in nodes {
+            switch node {
+            case .tab(let id):
+                if members.contains(id) { found += 1 }
+                if found >= 2 { return true }
+            case .folder(let folder):
+                if hasPair(members, in: folder.children, found: &found) { return true }
+            }
+        }
+        return false
     }
 }
 

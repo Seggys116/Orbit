@@ -45,6 +45,45 @@ final class LibrarySyncEngineTests: XCTestCase {
         return BrowserStore(stateStore: stateStore, autoArchiveInterval: nil).state
     }
 
+    func testPartialSuccessKeepsAnotherRecordsUploadFile() throws {
+        var state = makeFirstRunState()
+        let notes = [Note(title: "First", bodyData: Data([1])), Note(title: "Second", bodyData: Data([2]))]
+        state.notes = notes
+        let engine = makeEngine(LibraryTestSyncableStore(state: state), LibraryTestTransport())
+        engine.reconcile()
+        let records = try notes.map { note in
+            try XCTUnwrap(engine.buildRecordForSave(recordID: CloudSyncEngine.recordID(SyncRecordType.note, name: note.id.uuidString)))
+        }
+        defer { for record in records { removeAsset(of: record) } }
+        let files = try records.map { try XCTUnwrap(SyncRecordMapping.assetFileURL(in: $0)) }
+        engine.notePushSucceeded(savedRecords: [records[0]], deletedRecordIDs: [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[0].path))
+        XCTAssertEqual(try Data(contentsOf: files[1]), notes[1].bodyData)
+        engine.notePushSucceeded(savedRecords: [records[1]], deletedRecordIDs: [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[1].path))
+    }
+
+    func testARebuiltOrFailedSaveLeavesNoUploadFileBehind() throws {
+        var state = OrbitState()
+        let note = Note(title: "x", bodyData: Data([1]))
+        state.notes = [note]
+        let engine = makeEngine(LibraryTestSyncableStore(state: state), LibraryTestTransport())
+        engine.reconcile()
+        let id = CloudSyncEngine.recordID(SyncRecordType.note, name: note.id.uuidString)
+        let first = try XCTUnwrap(engine.buildRecordForSave(recordID: id))
+        defer { removeAsset(of: first) }
+        let firstFile = try XCTUnwrap(SyncRecordMapping.assetFileURL(in: first))
+
+        let second = try XCTUnwrap(engine.buildRecordForSave(recordID: id))
+        defer { removeAsset(of: second) }
+        let secondFile = try XCTUnwrap(SyncRecordMapping.assetFileURL(in: second))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstFile.path), "the replaced file was kept")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondFile.path))
+
+        engine.handleFailedSave(record: second, error: CKError(.networkFailure))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondFile.path), "the failed save's file was kept")
+    }
+
     // MARK: first run
 
     func testLibraryContentLeavesTheFirstRunDefaultUntouched() throws {

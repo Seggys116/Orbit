@@ -295,6 +295,29 @@ final class ReaderRendererPageTests: XCTestCase {
         XCTAssertTrue(bare.contains(#"<p class="empty">No readable text was found on this page.</p>"#))
     }
 
+    func test_publishedDatesMatchAFreshFormatterAsTheLanguageChanges() throws {
+        let gmt = TimeZone(identifier: "GMT")
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.timeZone = gmt
+        parser.dateFormat = "yyyy-MM-dd HH:mm"
+        let instant = try XCTUnwrap(parser.date(from: "2026-03-14 09:30"))
+
+        for language in ["en", "de", "ja", "en", "de"] {
+            for (published, time) in [("2026-03-14T09:30:00Z", DateFormatter.Style.short), ("2026-03-14", .none)] {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: language)
+                formatter.timeZone = gmt
+                formatter.dateStyle = .long
+                formatter.timeStyle = time
+                let expected = formatter.string(from: time == .none ? try XCTUnwrap(parser.date(from: "2026-03-14 00:00")) : instant)
+
+                let html = render(ReaderFixtures.document(published: published, language: language))
+                XCTAssertTrue(html.contains(expected), "\(language) \(published): \(expected) is missing")
+            }
+        }
+    }
+
     func test_publishedDateIsShownInTheDocumentLanguage() {
         let html = render(ReaderFixtures.document(published: "2026-03-14T09:30:00Z", language: "en"))
         XCTAssertTrue(html.contains("March 14, 2026"))

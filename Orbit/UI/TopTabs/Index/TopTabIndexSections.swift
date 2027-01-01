@@ -107,7 +107,7 @@ extension TopTabIndexBody {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Hide Player")
             }
-            SidebarMediaTransportControls(tab: tab, theme: content.space.theme)
+            HStack(spacing: 0) { SidebarMediaTransportControls(tab: tab, theme: content.space.theme) }
         }
         .padding(10)
         .background(ink.soft, in: RoundedRectangle(cornerRadius: 12))
@@ -171,7 +171,7 @@ extension TopTabIndexBody {
     private var todayLines: some View {
         TopTabIndexColumns(layout: layout) {
             ForEach(Array(content.today.enumerated()), id: \.element.id) { index, item in
-                line(item, index: index)
+                TopTabIndexScreenLine(track: todayTrack, layout: layout, index: index) { line(item, index: index) }
                     .accessibilitySortPriority(Double(content.today.count - index))
             }
         }
@@ -226,6 +226,22 @@ extension TopTabIndexBody {
         .foregroundStyle(ink.muted)
         .padding(.horizontal, 9)
         .frame(height: 26)
+    }
+}
+
+private struct TopTabIndexScreenLine<Content: View>: View {
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    let track: TopTabIndexTrack
+    let layout: TopTabIndexLayout
+    let index: Int
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if voiceOver || layout.builds(index, scrolledTo: track.line) {
+            content()
+        } else {
+            Color.clear.frame(height: TopTabIndexLayout.row).accessibilityHidden(true)
+        }
     }
 }
 

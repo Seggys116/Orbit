@@ -4,7 +4,13 @@ public extension BrowserStore {
 
     // MARK: - Queries
 
-    var spaces: [Space] { state.spaces.sorted { $0.order < $1.order } }
+    var spaces: [Space] {
+        access(keyPath: \.state)
+        if let sortedSpaces { return sortedSpaces }
+        let result = state.spaces.sorted { $0.order < $1.order }
+        sortedSpaces = result
+        return result
+    }
 
     var activeSpace: Space? {
         guard let id = state.activeSpaceID else { return spaces.first }
@@ -210,7 +216,7 @@ public extension BrowserStore {
         var newState = state
         newState.spaces.remove(at: index)
 
-        let tabIDsToRemove = newState.tabs.values.filter { $0.spaceID == id }.map(\.id)
+        let tabIDsToRemove = Set(newState.tabs.values.lazy.filter { $0.spaceID == id }.map(\.id))
         var touchedGroups: Set<UUID> = []
         for tabID in tabIDsToRemove {
             if let groupID = newState.tabs[tabID]?.splitGroupID {
@@ -230,7 +236,7 @@ public extension BrowserStore {
             newState.activeSpaceID = remaining.indices.contains(fallbackIndex) ? remaining[fallbackIndex].id : remaining.first?.id
         }
 
-        state = newState
+        mutateState(archiveChanged: true, spacesChanged: true) { $0 = newState }
     }
 
     // MARK: - Ordering
@@ -291,6 +297,7 @@ public extension BrowserStore {
         var newState = state
         let before = newState.spaces[index]
         transform(&newState.spaces[index])
+        guard newState.spaces[index] != before else { return }
         let profileChanged = newState.spaces[index].profileID != before.profileID
 
         if newState.spaces[index].favorites != before.favorites {

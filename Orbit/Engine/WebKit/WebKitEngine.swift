@@ -42,6 +42,9 @@ final class WebKitEngine: NSObject, BrowserEngine {
         injectionTime: .atDocumentStart,
         forMainFrameOnly: false
     )
+    private lazy var clearBootstrapUserScript = WKUserScript(
+        source: "delete window.__orbitPostMessage;", injectionTime: .atDocumentStart, forMainFrameOnly: false
+    )
     private lazy var navigationUserScript = WebKitNavigationEventBridge.userScript
     private lazy var webRequestSocketUserScript = WebKitWebRequestSocketProbe.userScript
     /// Whether the scripts last installed on a tab carried the WebSocket probe, so a change can be detected.
@@ -61,7 +64,15 @@ final class WebKitEngine: NSObject, BrowserEngine {
     private lazy var webStoreUserScripts: [WKUserScript] = [
         WebStorePrivateBridgeScript.userScript,
         WebStoreAddToChromeButtonScript.userScript,
-    ].map { Self.userScript($0, marker: Self.webStoreMarker) }
+    ].map { script in
+        if script.id == WebStorePrivateBridgeScript.scriptID {
+            return Self.userScript(
+                script, marker: Self.webStoreMarker + Self.postMessageSource + "\ntry {\n",
+                suffix: "\n} finally { delete window.__orbitPostMessage; }"
+            )
+        }
+        return Self.userScript(script, marker: Self.webStoreMarker)
+    }
     /// WKProcessPool is deprecated, so it is created and assigned by name. One pool lets WebKit reuse and prewarm
     /// WebContent processes across tabs; a pool per configuration copy gave every tab a cold start.
     private lazy var sharedProcessPool: NSObject? = (NSClassFromString("WKProcessPool") as? NSObject.Type)?.init()
@@ -141,6 +152,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }
 
     private func observeDownloadEvents() {
+        guard downloadObservers.isEmpty else { return }
         let center = NotificationCenter.default
         downloadObservers.append(center.addObserver(forName: .orbitDownloadCreated, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
@@ -213,12 +225,13 @@ final class WebKitEngine: NSObject, BrowserEngine {
     func noteMainFrameNavigationStarted(_ contents: WebKitWebContents, url: URL, navigationType: WKNavigationType, browserInitiated: Bool) {
         guard !contents.isExtensionPage, numericID(for: contents) != nil else { return }
         services.wakeForContentScripts(matching: url)
+        guard services.anyExtensionMayUseWebNavigation else { return }
         services.navigationStarted(contents, url: url, navigationType: navigationType, browserInitiated: browserInitiated)
     }
 
     /// Hook for WebKitWebContents' failed main-frame navigation: webNavigation.onErrorOccurred.
     func noteMainFrameNavigationFailed(_ contents: WebKitWebContents, url: URL, error: Error) {
-        guard !contents.isExtensionPage, numericID(for: contents) != nil else { return }
+        guard services.anyExtensionMayUseWebNavigation, !contents.isExtensionPage, numericID(for: contents) != nil else { return }
         services.navigationFailed(contents, url: url, error: error)
     }
 
@@ -248,7 +261,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
     }
 
     fileprivate func receiveNavigationMessage(_ message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
+        guard services.anyExtensionMayUseWebNavigation, message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any],
               let contents = openTabs.first(where: { $0.webView === message.webView }),
               !contents.isExtensionPage
@@ -259,13 +272,13 @@ final class WebKitEngine: NSObject, BrowserEngine {
     func webAccessibleFile(for url: URL) -> URL? {
         guard url.scheme?.lowercased() == "chrome-extension",
               let host = url.host?.lowercased(),
-              let directory = loaded[host]?.extension.directory
+              let record = loaded[host]
         else { return nil }
         let relative = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
         guard !relative.isEmpty, !relative.contains(".."),
-              Self.resourceIsWebAccessible(relative, directory: directory)
+              record.resources.isListed(relative)
         else { return nil }
-        let file = directory.appendingPathComponent(relative)
+        let file = record.extension.directory.appendingPathComponent(relative)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return nil
@@ -278,35 +291,62 @@ final class WebKitEngine: NSObject, BrowserEngine {
     func extensionResourceFile(for url: URL, initiator: URL?) -> URL? {
         guard url.scheme?.lowercased() == "chrome-extension",
               let host = url.host?.lowercased(),
-              let directory = loaded[host]?.extension.directory
+              let record = loaded[host]
         else { return nil }
         let relative = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
         guard !relative.isEmpty, !relative.contains("..") else { return nil }
-        let file = directory.appendingPathComponent(relative)
+        let file = record.extension.directory.appendingPathComponent(relative)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return nil
         }
         guard let initiator else {
-            return Self.resourceIsWebAccessible(relative, directory: directory) ? file : nil
+            return record.resources.isListed(relative) ? file : nil
         }
         if let record = extensionRecord(for: initiator), record.extension.id == host { return file }
         return permitsWebInitiatedNavigation(to: url, from: initiator) ? file : nil
     }
 
-    private static func resourceIsWebAccessible(_ relative: String, directory: URL) -> Bool {
-        let manifestURL = directory.appendingPathComponent("manifest.json")
-        guard let data = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        let patterns: [String]
-        if let objects = manifest["web_accessible_resources"] as? [[String: Any]] {
-            patterns = objects.flatMap { $0["resources"] as? [String] ?? [] }
-        } else {
-            patterns = manifest["web_accessible_resources"] as? [String] ?? []
+    private struct AccessibleResources {
+        struct Entry {
+            let resources: [String]
+            let matches: [WKWebExtension.MatchPattern]?
         }
-        return patterns.contains { pattern in
-            pattern == relative || (pattern.hasSuffix("/*") && relative.hasPrefix(String(pattern.dropLast(1))))
+
+        let entries: [Entry]
+
+        init(manifest: [String: Any]) {
+            if let objects = manifest["web_accessible_resources"] as? [[String: Any]] {
+                entries = objects.map { object in
+                    Entry(
+                        resources: object["resources"] as? [String] ?? [],
+                        matches: (object["matches"] as? [String] ?? []).compactMap { try? WKWebExtension.MatchPattern(string: $0) }
+                    )
+                }
+            } else {
+                entries = [Entry(resources: manifest["web_accessible_resources"] as? [String] ?? [], matches: nil)]
+            }
+        }
+
+        func isListed(_ relative: String) -> Bool {
+            entries.contains { entry in
+                entry.resources.contains { pattern in
+                    pattern == relative || (pattern.hasSuffix("/*") && relative.hasPrefix(String(pattern.dropLast())))
+                }
+            }
+        }
+
+        func permits(_ relative: String, from source: URL) -> Bool {
+            entries.contains { entry in
+                if let matches = entry.matches, !matches.contains(where: { $0.matches(source) }) { return false }
+                return entry.resources.contains { resource in
+                    let pattern = resource.hasPrefix("/") ? String(resource.dropFirst()) : resource
+                    if pattern == relative { return true }
+                    guard pattern.contains("*") else { return false }
+                    let expression = "^" + NSRegularExpression.escapedPattern(for: pattern).replacingOccurrences(of: "\\*", with: ".*") + "$"
+                    return relative.range(of: expression, options: .regularExpression) != nil
+                }
+            }
         }
     }
 
@@ -321,27 +361,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
         if scheme == "about", source.absoluteString == "about:blank" { return true }
         let relative = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
         guard !relative.isEmpty, !relative.contains("..") else { return false }
-        let manifestURL = record.extension.directory.appendingPathComponent("manifest.json")
-        guard let data = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        func listed(_ resources: [String]) -> Bool {
-            resources.contains { resource in
-                let pattern = resource.hasPrefix("/") ? String(resource.dropFirst()) : resource
-                if pattern == relative { return true }
-                guard pattern.contains("*") else { return false }
-                let expression = "^" + NSRegularExpression.escapedPattern(for: pattern).replacingOccurrences(of: "\\*", with: ".*") + "$"
-                return relative.range(of: expression, options: .regularExpression) != nil
-            }
-        }
-        if let entries = manifest["web_accessible_resources"] as? [[String: Any]] {
-            return entries.contains { entry in
-                guard listed(entry["resources"] as? [String] ?? []) else { return false }
-                let matches = (entry["matches"] as? [String] ?? []).compactMap { try? WKWebExtension.MatchPattern(string: $0) }
-                return matches.contains { $0.matches(source) }
-            }
-        }
-        return listed(manifest["web_accessible_resources"] as? [String] ?? [])
+        return record.resources.permits(relative, from: source)
     }
 
     var isMigratingChromiumSiteData: Bool { chromiumSiteDataMigrationInFlight }
@@ -366,6 +386,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
             }
             scheduleImportedLocalStorageInstall(in: directory)
         }
+        observeDownloadEvents()
         services.startObserving()
         focusExtensionWindow(primaryExtensionWindow())
         ExtensionCommandRegistry.shared.dispatch = { [weak self] extensionID, name in
@@ -548,6 +569,10 @@ final class WebKitEngine: NSObject, BrowserEngine {
             try? extensionController.unload(context)
         }
         for tab in tabs { tab.teardown(notifyExtensionController: false) }
+        for observer in downloadObservers { NotificationCenter.default.removeObserver(observer) }
+        downloadObservers.removeAll()
+        services.stopObserving()
+        clearTabQueryConformance()
         return true
     }
 
@@ -671,6 +696,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
 
     private func neededExtensionPageScripts() -> [WKUserScript] {
         var scripts: [WKUserScript] = []
+        if services.anyExtensionMayUseWebNavigation { scripts.append(navigationUserScript) }
         if services.anyExtensionMayUseCookies { scripts.append(cookieWriteUserScript) }
         if !pageResourceExtensions.isEmpty { scripts.append(extensionResourceUserScript) }
         return scripts
@@ -737,8 +763,10 @@ final class WebKitEngine: NSObject, BrowserEngine {
         contentBlocker?.shouldBlock(url: url, documentURL: documentURL, resourceType: resourceType.rawValue) ?? false
     }
 
-    func cosmeticStyleSheet(for documentURL: String) -> String {
-        contentBlocker?.cosmeticStyleSheet(forDocumentURL: documentURL) ?? ""
+    func cosmeticStyleSheet(for documentURL: String, on controller: WKUserContentController? = nil) -> String {
+        contentBlocker?.cosmeticStyleSheet(
+            forDocumentURL: documentURL, fallback: controller.flatMap { contentBlocking.fallback(for: $0) }
+        ) ?? ""
     }
 
     func loadExtension(at directory: URL, session: EngineSession) async throws -> LoadedExtension {
@@ -812,7 +840,8 @@ final class WebKitEngine: NSObject, BrowserEngine {
             idIsEngineAssigned: true
         )
         loaded[loadedExtension.id] = LoadedExtensionRecord(
-            extension: loadedExtension, context: context, declaredPermissions: declaredPermissions
+            extension: loadedExtension, context: context, declaredPermissions: declaredPermissions,
+            resources: AccessibleResources(manifest: webExtension.manifest)
         )
         extensionLoadOrder.removeAll { $0 == loadedExtension.id }
         extensionLoadOrder.append(loadedExtension.id)
@@ -1004,7 +1033,6 @@ final class WebKitEngine: NSObject, BrowserEngine {
     func installScripts(on content: WKUserContentController, persistentSession: Bool = true) {
         content.removeAllUserScripts()
         content.addUserScript(bootstrapUserScript)
-        content.addUserScript(navigationUserScript)
         // Every frame pays for this script, so it is installed only while an extension could consume its reports.
         webRequestSocketProbeInstalled = services.anyExtensionMayUseWebRequest
         if webRequestSocketProbeInstalled { content.addUserScript(webRequestSocketUserScript) }
@@ -1012,6 +1040,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
         for script in userScripts where script.sessionScope.includes(persistent: persistentSession) {
             content.addUserScript(compiledUserScript(for: script))
         }
+        content.addUserScript(clearBootstrapUserScript)
         SiteDarkModeRuntime.shared.restoreScripts(on: content)
     }
 
@@ -1528,8 +1557,8 @@ final class WebKitEngine: NSObject, BrowserEngine {
         return rep.representation(using: .png, properties: [:])
     }
 
-    private static func userScript(_ script: UserScript, marker: String = "") -> WKUserScript {
-        let source = UserScriptSource.wrapped(script)
+    private static func userScript(_ script: UserScript, marker: String = "", suffix: String = "") -> WKUserScript {
+        let source = UserScriptSource.wrapped(script) + suffix
         let injectionTime: WKUserScriptInjectionTime = script.injectionTime == .documentStart ? .atDocumentStart : .atDocumentEnd
         if let world = script.contentWorld {
             return WKUserScript(
@@ -1589,6 +1618,10 @@ final class WebKitEngine: NSObject, BrowserEngine {
         });
       }
     })();
+    \(postMessageSource)
+    """
+
+    private static let postMessageSource = """
     window.__orbitPostMessage = function(channel, json) {
       try { window.webkit.messageHandlers.orbit.postMessage({channel: channel, json: json}); } catch (e) {}
     };
@@ -1597,6 +1630,10 @@ final class WebKitEngine: NSObject, BrowserEngine {
     /// Tells `chrome.cookies.onChanged` listeners about a page's own `document.cookie` writes.
     private static let cookieWriteSource = """
     (function () {
+      var post = window.__orbitPostMessage;
+      if (typeof post !== "function") {
+        post = function(channel, json) { window.webkit.messageHandlers.orbit.postMessage({channel: channel, json: json}); };
+      }
       var proto = Document.prototype;
       var desc = Object.getOwnPropertyDescriptor(proto, "cookie");
       if (!desc || typeof desc.set !== "function" || desc.set.__orbitWrapped) { return; }
@@ -1604,7 +1641,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
       function set(value) {
         nativeSet.call(this, value);
         try {
-          window.__orbitPostMessage("cookie", JSON.stringify({ cookie: String(value), url: location.href }));
+          post("cookie", JSON.stringify({ cookie: String(value), url: location.href }));
         } catch (e) {}
       }
       set.__orbitWrapped = true;
@@ -1679,6 +1716,7 @@ final class WebKitEngine: NSObject, BrowserEngine {
         var `extension`: LoadedExtension
         var context: WKWebExtensionContext
         var declaredPermissions: Set<String>
+        let resources: AccessibleResources
     }
 }
 
@@ -1853,13 +1891,19 @@ final class WebKitNavigationEventBridge: NSObject, WKScriptMessageHandler {
     (function () {
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName);
       if (!handler) { return; }
+      // an extension enabled again runs this in documents that are still listening from the last time
+      if (window.__orbitNavigationObserved) { return; }
+      Object.defineProperty(window, "__orbitNavigationObserved", { value: true });
       function post(kind, extra) {
         var body = { kind: kind, url: location.href };
         if (extra) { Object.keys(extra).forEach(function (key) { body[key] = extra[key]; }); }
         try { handler.postMessage(body); } catch (e) {}
       }
-      var entries = performance.getEntriesByType ? performance.getEntriesByType("navigation") : [];
-      post("commit", { navigationType: entries.length ? entries[0].type : "navigate" });
+      // run in a document that is already up, there is no commit left to report
+      if (document.readyState === "loading") {
+        var entries = performance.getEntriesByType ? performance.getEntriesByType("navigation") : [];
+        post("commit", { navigationType: entries.length ? entries[0].type : "navigate" });
+      }
       document.addEventListener("DOMContentLoaded", function () { post("domContentLoaded"); }, { once: true });
       window.addEventListener("load", function () { post("load"); }, { once: true });
       window.addEventListener("pageshow", function (event) {
@@ -1878,10 +1922,10 @@ final class WebKitNavigationEventBridge: NSObject, WKScriptMessageHandler {
       }
       if (window.navigation && typeof window.navigation.addEventListener === "function") {
         window.navigation.addEventListener("currententrychange", sameDocument);
-      } else {
-        window.addEventListener("hashchange", sameDocument);
-        window.addEventListener("popstate", sameDocument);
       }
+      // some documents have the navigation api and never fire it
+      window.addEventListener("hashchange", sameDocument);
+      window.addEventListener("popstate", sameDocument);
     })();
     """
 
@@ -1993,14 +2037,16 @@ final class ChromeExtensionPageResourceBridge: NSObject, WKScriptMessageHandlerW
 
 final class ChromeExtensionSchemeHandler: NSObject, WKURLSchemeHandler {
     weak var engine: WebKitEngine?
-    private var stopped: Set<ObjectIdentifier> = []
+    private var active: Set<ObjectIdentifier> = []
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let token = ObjectIdentifier(urlSchemeTask)
+        active.insert(token)
         let requested = urlSchemeTask.request.url
         let initiator = MainActor.assumeIsolated { Self.initiatorURL(of: urlSchemeTask) }
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.stopped.contains(token) else { return }
+            guard let self, self.active.contains(token) else { return }
+            defer { self.active.remove(token) }
             guard let url = requested,
                   let file = self.engine?.extensionResourceFile(for: url, initiator: initiator),
                   let data = try? Data(contentsOf: file)
@@ -2009,22 +2055,22 @@ final class ChromeExtensionSchemeHandler: NSObject, WKURLSchemeHandler {
                 urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
                 return
             }
-            guard !self.stopped.contains(token) else { return }
+            guard self.active.contains(token) else { return }
             let mime = Self.mimeType(for: file)
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
                 "Content-Type": mime,
                 "Access-Control-Allow-Origin": "*",
             ])!
             urlSchemeTask.didReceive(response)
-            guard !self.stopped.contains(token) else { return }
+            guard self.active.contains(token) else { return }
             urlSchemeTask.didReceive(data)
-            guard !self.stopped.contains(token) else { return }
+            guard self.active.contains(token) else { return }
             urlSchemeTask.didFinish()
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
-        stopped.insert(ObjectIdentifier(urlSchemeTask))
+        active.remove(ObjectIdentifier(urlSchemeTask))
     }
 
     private static func mimeType(for file: URL) -> String {
@@ -2198,6 +2244,7 @@ private enum ExtensionPageChrome {
         } catch (e) { finish(); }
       };
       wrappedReload.__orbitPage = true;
+      // stays running: the wrapper redefines reload later, and webkit can swap a collected tabs object for a fresh one
       var timer = setInterval(function () {
         var root = globalThis.chrome;
         var tabs = root && root.tabs;

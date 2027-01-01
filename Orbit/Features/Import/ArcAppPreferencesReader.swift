@@ -5,7 +5,7 @@ import Foundation
 
 // MARK: - Values
 
-public enum ArcAutoArchiveThreshold: String, Sendable, Hashable, CaseIterable {
+nonisolated public enum ArcAutoArchiveThreshold: String, Sendable, Hashable, CaseIterable {
     case never
     case twelveHours
     case twentyFourHours
@@ -24,13 +24,13 @@ public enum ArcAutoArchiveThreshold: String, Sendable, Hashable, CaseIterable {
     }
 }
 
-public enum ArcAppearance: Sendable, Hashable {
+nonisolated public enum ArcAppearance: Sendable, Hashable {
     case light
     case dark
     case system
 }
 
-public struct ArcRoutingRule: Sendable, Hashable {
+nonisolated public struct ArcRoutingRule: Sendable, Hashable {
     public enum Match: Sendable, Hashable {
         case contains(String)
         case equals(String)
@@ -68,7 +68,7 @@ public struct ArcRoutingRule: Sendable, Hashable {
 }
 
 /// Plist/JSON key mapping: showsToolbar=topBarURLEnabled, showsFullURLs=toolbarShowFullURLsEnabledPreference, tidyTabsEnabled=tidyTabsEnabled, instantLinksEnabled=instantLinksEnabled; sidebarWidth/lastFocusedSpaceID from StorableWindows.json; routingRules/defaultRoutingDestination from StorableLinkRouting.json.
-public struct ArcAppPreferences: Sendable, Hashable {
+nonisolated public struct ArcAppPreferences: Sendable, Hashable {
     public var autoArchiveThreshold: ArcAutoArchiveThreshold?
     public var unrecognisedAutoArchiveValue: String?
     public var appearance: ArcAppearance?
@@ -118,7 +118,7 @@ public struct ArcAppPreferences: Sendable, Hashable {
 
 // MARK: - Reader
 
-public enum ArcAppPreferencesReader {
+nonisolated public enum ArcAppPreferencesReader {
 
     public static let preferencesDomain = "company.thebrowser.Browser"
 

@@ -1,6 +1,7 @@
 //  Every store here is backed by a fresh StateStore pointed at a scratch
 //  temp directory, never the real ~/Library/Application Support/Orbit/State/.
 
+import Observation
 import XCTest
 
 @MainActor
@@ -26,6 +27,196 @@ final class StoreTests: XCTestCase {
 
     private func makeStore() -> BrowserStore {
         BrowserStore(stateStore: StateStore(rootDirectory: scratchDirectory), autoArchiveInterval: nil)
+    }
+
+    func testLiveEditsNotifyStateObserversWithoutEvictingTheArchive() throws {
+        let store = makeStore()
+        let space = try XCTUnwrap(store.activeSpace)
+        let url = try XCTUnwrap(URL(string: "https://live.test/"))
+        let archived = store.openTab(url: url, in: space.id)
+        store.archiveTab(archived)
+        let first = store.openTab(url: url, in: space.id)
+        let second = store.openTab(url: url, in: space.id)
+        let group = try XCTUnwrap(store.createSplit(with: [first, second]))
+        XCTAssertEqual(store.archivedTabs().map(\.id), [archived])
+        let revision = store.libraryRevision
+        let changed = expectation(description: "direct state observer")
+        withObservationTracking {
+            _ = store.state
+        } onChange: {
+            changed.fulfill()
+        }
+        store.selectTab(first)
+        wait(for: [changed], timeout: 1)
+        store.renameTab(first, to: "Live")
+        store.setSplitFractions([0.25, 0.75], forGroup: group)
+        XCTAssertEqual(store.archivedTabsCache[nil]?.map(\.id), [archived])
+        XCTAssertEqual(store.libraryRevision, revision)
+        store.state.notes.append(Note(title: "New", bodyData: Data()))
+        XCTAssertEqual(store.libraryRevision, revision + 1)
+        store.state.tabs[archived]?.title = "Changed"
+        XCTAssertEqual(store.archivedTabs().first?.title, "Changed")
+    }
+
+    func testCloseAndFolderBatchesPreserveOrderingAndSplitCleanup() throws {
+        let store = makeStore()
+        let space = try XCTUnwrap(store.activeSpace)
+        let ids = (0..<32).map { index in
+            store.openTab(url: URL(string: "https://batch.test/\(index)")!, in: space.id)
+        }
+        let split = try XCTUnwrap(store.createSplit(with: [ids[0], ids[1]]))
+        let folder = store.createFolder(fromSelection: [ids[0], ids[2], ids[0]], name: "Batch", in: space.id)
+        XCTAssertEqual(store.folder(folder, in: space.id)?.children.flatMap(\.allTabIDs), [ids[2], ids[0]])
+        XCTAssertNil(store.state.splitGroups[split])
+        let today = try XCTUnwrap(store.space(space.id)).today
+        store.closeTabsInSpace(space.id)
+        XCTAssertEqual(store.recentlyClosed.map(\.id), Array(today.suffix(25)))
+        XCTAssertEqual(Set(store.archivedTabs().map(\.id)), Set(today))
+        store.closeTabsInSpace(space.id, section: .pinned)
+        XCTAssertEqual(store.space(space.id)?.today, [ids[2], ids[0]])
+        XCTAssertTrue(try XCTUnwrap(store.folder(folder, in: space.id)).children.isEmpty)
+        store.reopenLastClosedTab()
+        XCTAssertEqual(store.tab(ids[0])?.section, .pinned)
+    }
+
+    func testBackupTimestampsPreserveLegacyMillisecondPrecision() throws {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for milliseconds in [1, 7, 123, 499, 500, 876, 999] {
+            let stamp = String(format: "2026-12-31T23:59:59.%03dZ", milliseconds)
+            let name = "state-" + stamp.replacingOccurrences(of: ":", with: "-") + "-2.json"
+            XCTAssertEqual(StateStore.capturedDate(fromBackupFileName: name), try XCTUnwrap(formatter.date(from: stamp)))
+        }
+    }
+
+    func testOlderScheduledSnapshotCannotOvertakeImmediateSave() async throws {
+        let disk = StateStore(rootDirectory: scratchDirectory, debounceDuration: .zero)
+        let store = BrowserStore(stateStore: disk, autoArchiveInterval: nil)
+        let old = store.state
+        let sequence = disk.reserveSave()
+        let space = try XCTUnwrap(store.activeSpace)
+        store.renameSpace(space.id, to: "Newest")
+        try store.saveNow()
+        await disk.scheduleSave(old, sequence: sequence)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(try disk.load().spaces.first?.name, "Newest")
+    }
+
+    func testConcurrentReservationsCannotSkipImmediateSaves() async throws {
+        let snapshots = (0..<12).map { OrbitState(notes: [Note(title: "Write \($0)")]) }
+        let disk = StateStore(rootDirectory: scratchDirectory, maxBackups: snapshots.count, debounceDuration: .zero)
+        try await withThrowingTaskGroup(of: UInt64.self) { group in
+            for snapshot in snapshots {
+                group.addTask {
+                    let older = disk.reserveSave()
+                    try disk.saveNow(snapshot)
+                    return older
+                }
+            }
+            for try await older in group {
+                await disk.scheduleSave(OrbitState(), sequence: older)
+            }
+        }
+
+        // each immediate save must be on disk, either as the current state or as a backup.
+        let current = try disk.load()
+        let backups = try disk.availableBackups().map { try disk.decodeBackup($0) }
+        XCTAssertEqual(backups.count, snapshots.count - 1)
+        XCTAssertEqual(Set(([current] + backups).compactMap { $0.notes.first?.id }),
+                       Set(snapshots.compactMap { $0.notes.first?.id }))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(try disk.load().notes, current.notes)
+    }
+
+    func testOpeningDeferredNoteRepairsStaleIndex() throws {
+        let stamp = Date(timeIntervalSince1970: 1_000_000)
+        let notes = NoteStore(directory: scratchDirectory, now: { stamp })
+        let original = notes.createNote()
+        try notes.saveNow()
+        var newer = original
+        newer.bodyData = Data([1, 2, 3])
+        newer.updatedAt = stamp.addingTimeInterval(1)
+        let file = scratchDirectory.appendingPathComponent("\(original.id.uuidString).json")
+        try AtomicJSONFileWriter<Note>(fileURL: file).saveNow(newer)
+
+        let reopened = NoteStore(directory: scratchDirectory)
+        XCTAssertEqual(reopened.initialDocuments(matching: [original], editTime: { $0.updatedAt }), [original])
+        let revision = reopened.revision
+        XCTAssertEqual(reopened.note(original.id), newer)
+        XCTAssertEqual(reopened.index.first?.updatedAt, newer.updatedAt)
+        XCTAssertEqual(reopened.revision, revision + 1)
+        try reopened.saveNow()
+        XCTAssertEqual(NoteStore(directory: scratchDirectory).index.first?.updatedAt, newer.updatedAt)
+    }
+
+    func testOpeningDeferredEaselRepairsStaleIndex() throws {
+        let stamp = Date(timeIntervalSince1970: 1_000_000)
+        let easels = EaselStore(directory: scratchDirectory, now: { stamp })
+        let original = easels.createEasel()
+        try easels.saveNow()
+        var newer = original
+        newer.viewportZoom = 1.25
+        newer.updatedAt = stamp.addingTimeInterval(1)
+        let file = scratchDirectory.appendingPathComponent("\(original.id.uuidString).json")
+        try AtomicJSONFileWriter<Easel>(fileURL: file).saveNow(newer)
+
+        let reopened = EaselStore(directory: scratchDirectory)
+        XCTAssertEqual(reopened.initialDocuments(matching: [original], editTime: { $0.updatedAt }), [original])
+        let revision = reopened.revision
+        XCTAssertEqual(reopened.easel(original.id), newer)
+        XCTAssertEqual(reopened.index.first?.updatedAt, newer.updatedAt)
+        XCTAssertEqual(reopened.revision, revision + 1)
+        try reopened.saveNow()
+        XCTAssertEqual(EaselStore(directory: scratchDirectory).index.first?.updatedAt, newer.updatedAt)
+    }
+
+    private func assertDocumentUnchanged<Store>(_ file: URL, during readAndSave: () throws -> Store) throws -> Store {
+        let manager = FileManager.default
+        let sentinel = Date(timeIntervalSince1970: 1_000_000)
+        try manager.setAttributes([.modificationDate: sentinel], ofItemAtPath: file.path)
+        // url resource values can stay cached until the next run loop.
+        let before = try manager.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(before[.modificationDate] as? Date, sentinel)
+        let fileID = try XCTUnwrap(before[.systemFileNumber] as? NSNumber)
+
+        let store = try readAndSave()
+
+        let after = try manager.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(after[.modificationDate] as? Date, sentinel)
+        XCTAssertEqual(after[.systemFileNumber] as? NSNumber, fileID)
+        return store
+    }
+
+    func testReadOnlyLibraryDocumentsAreNotRewrittenBySaveNow() throws {
+        let notes = NoteStore(directory: scratchDirectory)
+        let note = notes.createNote(title: "Read only", bodyData: Data([1, 2, 3]))
+        try notes.saveNow()
+        let file = scratchDirectory.appendingPathComponent("\(note.id.uuidString).json")
+        let reopened = try assertDocumentUnchanged(file) {
+            let reopened = NoteStore(directory: scratchDirectory)
+            XCTAssertEqual(reopened.note(note.id)?.bodyData, note.bodyData)
+            try reopened.saveNow()
+            return reopened
+        }
+        reopened.deleteAllNotes()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertNotNil(NoteStore(directory: scratchDirectory).deletionDate(of: note.id))
+    }
+
+    func testReadOnlyEaselsAreNotRewrittenBySaveNow() throws {
+        let easels = EaselStore(directory: scratchDirectory)
+        let easel = easels.createEasel(title: "Read only")
+        try easels.saveNow()
+        let file = scratchDirectory.appendingPathComponent("\(easel.id.uuidString).json")
+        let reopened = try assertDocumentUnchanged(file) {
+            let reopened = EaselStore(directory: scratchDirectory)
+            XCTAssertEqual(reopened.easel(easel.id)?.title, easel.title)
+            try reopened.saveNow()
+            return reopened
+        }
+        reopened.deleteAllEasels()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertNotNil(EaselStore(directory: scratchDirectory).deletionDate(of: easel.id))
     }
 
     // MARK: - Open / close / pin / unpin / archive / restore

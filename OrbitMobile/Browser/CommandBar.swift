@@ -29,7 +29,8 @@ final class CommandBarModel {
     var text: String
     private(set) var results: [CommandSuggestion] = []
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
-    @ObservationIgnored private unowned let browser: MobileBrowser
+    // a search can outlive the window that started it.
+    @ObservationIgnored private weak var browser: MobileBrowser?
     @ObservationIgnored private let spaceID: SpaceID?
 
     init(browser: MobileBrowser, request: CommandBarRequest) {
@@ -44,7 +45,15 @@ final class CommandBarModel {
     }
 
     private var space: Space? {
-        spaceID.flatMap { browser.store.space($0) }
+        spaceID.flatMap { browser?.store.space($0) }
+    }
+
+    deinit {
+        refreshTask?.cancel()
+    }
+
+    func cancel() {
+        refreshTask?.cancel()
     }
 
     static func typedURL(_ raw: String) -> URL? {
@@ -69,36 +78,38 @@ final class CommandBarModel {
     func submittedURL() -> URL? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return Self.typedURL(trimmed) ?? browser.searchEngine.searchURL(for: trimmed)
+        return Self.typedURL(trimmed) ?? browser?.searchEngine.searchURL(for: trimmed)
     }
 
     func refresh() {
         refreshTask?.cancel()
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        results = localResults(for: query)
+        let local = localResults(for: query)
+        results = local
+        guard let browser else { return }
         guard !query.isEmpty else {
             refreshTask = Task { [weak self] in
-                guard let self, let history = browser.history else { return }
+                guard let history = await self?.browser?.resolveHistory() else { return }
                 let recent = (try? await history.entries(in: Date.distantPast...Date(), limit: 30)) ?? []
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, let self, self.browser != nil else { return }
                 results = recentResults(from: recent)
             }
             return
         }
+        let localKeys = Set(local.compactMap(\.dedupeURL))
         let engine = browser.searchEngine
         let wantsSuggestions = browser.includesSearchSuggestions && !browser.launch.isDemo
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
-            guard let self, !Task.isCancelled else { return }
-            var merged = localResults(for: query)
-            if let history = browser.history, let entries = try? await history.search(query, limit: 12) {
-                merged += historyResults(entries, query: query, excluding: Set(merged.compactMap(\.dedupeURL)))
-            }
             guard !Task.isCancelled else { return }
-            results = Self.ranked(merged)
+            var found: [HistoryEntry] = []
+            if let history = await self?.browser?.resolveHistory() {
+                found = (try? await history.search(query, limit: 12)) ?? []
+            }
+            guard !Task.isCancelled, let merged = self?.publish(local, history: found, query: query, excluding: localKeys) else { return }
             guard wantsSuggestions else { return }
             let suggestions = await SearchSuggestionsClient.shared.suggestions(for: query, engine: engine)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self, self.browser != nil else { return }
             let extra = suggestions
                 .filter { $0.lowercased() != query.lowercased() }
                 .prefix(4)
@@ -110,7 +121,15 @@ final class CommandBarModel {
         }
     }
 
+    private func publish(_ local: [CommandSuggestion], history: [HistoryEntry], query: String, excluding: Set<String>) -> [CommandSuggestion]? {
+        guard browser != nil else { return nil }
+        let merged = local + historyResults(history, query: query, excluding: excluding)
+        results = Self.ranked(merged)
+        return merged
+    }
+
     private func localResults(for query: String) -> [CommandSuggestion] {
+        guard let browser else { return [] }
         guard !query.isEmpty else { return openTabResults(query: "") }
         var out: [CommandSuggestion] = []
         if let url = Self.typedURL(query) {
@@ -137,7 +156,7 @@ final class CommandBarModel {
 
     private func openTabResults(query: String) -> [CommandSuggestion] {
         var out: [CommandSuggestion] = []
-        guard let space else { return [] }
+        guard let space, let browser else { return [] }
         for id in space.pinned.flatMap(\.allTabIDs) + space.today {
             guard let tab = browser.store.tab(id), tab.spaceID == space.id, id != browser.activeTab?.id else { continue }
             let title = browser.pageState(for: id)?.title.isEmpty == false ? browser.pageState(for: id)!.title : tab.displayTitle
@@ -251,9 +270,7 @@ struct CommandBarView: View {
                     // the field sits just above the keyboard where the thumb is, and history, searches and
                     // suggestions fill the space above it, nearest first.
                     VStack(spacing: 8) {
-                        ViewThatFits(in: .vertical) {
-                            CommandSuggestionList(model: model, request: request, anchorsToBottom: true)
-                                .fixedSize(horizontal: false, vertical: true)
+                        HugsContent {
                             CommandSuggestionList(model: model, request: request, anchorsToBottom: true)
                         }
                         .glassEffect(.regular, in: .rect(cornerRadius: 24))
@@ -297,6 +314,7 @@ struct CommandBarView: View {
             created.refresh()
             focused = true
         }
+        .onDisappear { model?.cancel() }
     }
 }
 
@@ -321,9 +339,7 @@ struct InlineCommandBar: View {
     var body: some View {
         VStack(spacing: 10) {
             // the list hugs its rows until there are more than fit, then scrolls in the space above the field.
-            ViewThatFits(in: .vertical) {
-                CommandSuggestionList(model: model, request: request, anchorsToBottom: true)
-                    .fixedSize(horizontal: false, vertical: true)
+            HugsContent {
                 CommandSuggestionList(model: model, request: request, anchorsToBottom: true)
             }
             .glassEffect(.regular, in: .rect(cornerRadius: 26))
@@ -338,6 +354,20 @@ struct InlineCommandBar: View {
             model.refresh()
             focused = true
         }
+        .onDisappear { model.cancel() }
+    }
+}
+
+// as tall as its content, up to the height offered.
+nonisolated private struct HugsContent: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let ideal = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: ideal.width, height: min(ideal.height, proposal.height ?? ideal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -484,26 +514,29 @@ private struct SuggestionRow: View {
 // below it keep the full width.
 struct OcclusionAvoidance: ViewModifier {
     @Environment(\.screenGeometry) private var screen
-    @State private var frame: CGRect = .zero
+    // the answer rather than the frame is kept, so scrolling redraws a row only when its insets change.
+    @State private var insets = CutoutInsets.zero
 
-    private static let margin: CGFloat = 8
+    nonisolated private static let margin: CGFloat = 8
 
     func body(content: Content) -> some View {
-        let insets = Self.insets(for: frame, in: screen)
+        let cutouts = Self.cutOuts(in: screen)
         content
             .padding(.leading, insets.leading)
             .padding(.trailing, insets.trailing)
             // the width offered, whatever the padding: a frame that grew with it would ask for more padding every pass.
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .onGeometryChange(for: CutoutInsets.self) { proxy in
+                cutouts.isEmpty ? .zero : Self.insets(for: proxy.frame(in: .global), avoiding: cutouts)
+            } action: { insets = $0 }
     }
 
-    static func insets(for frame: CGRect, in screen: ScreenGeometry) -> (leading: CGFloat, trailing: CGFloat) {
-        guard frame.width > 0 else { return (0, 0) }
-        let beside = cutOuts(in: screen)
+    nonisolated static func insets(for frame: CGRect, avoiding cutouts: [CGRect]) -> CutoutInsets {
+        guard frame.width > 0 else { return .zero }
+        let beside = cutouts
             .filter { $0.maxY + margin > frame.minY && $0.minY - margin < frame.maxY && $0.maxX + margin > frame.minX && $0.minX - margin < frame.maxX }
             .sorted { $0.minX < $1.minX }
-        guard !beside.isEmpty else { return (0, 0) }
+        guard !beside.isEmpty else { return .zero }
         var widest = (start: frame.minX, end: frame.minX)
         var start = frame.minX
         for rect in beside {
@@ -513,8 +546,8 @@ struct OcclusionAvoidance: ViewModifier {
         }
         if frame.maxX - start > widest.end - widest.start { widest = (start, frame.maxX) }
         // cut-outs across the whole row leave nowhere to step to.
-        guard widest.end > widest.start else { return (0, 0) }
-        return (widest.start - frame.minX, frame.maxX - widest.end)
+        guard widest.end > widest.start else { return .zero }
+        return CutoutInsets(leading: widest.start - frame.minX, trailing: frame.maxX - widest.end)
     }
 
     // before ios 27.1 the os does not report the island; a phone in landscape has it mid-edge on its cut-out side.

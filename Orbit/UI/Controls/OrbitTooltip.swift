@@ -7,6 +7,10 @@ final class OrbitTooltipBackingView: NSView, NSViewToolTipOwner {
     // NSHostingView IS the contentView, AppKit's own auto-derived rect resolves empty.
     private(set) var tooltipText: String?
 
+    private var registeredText: String?
+    private var registeredBounds: NSRect = .zero
+    private weak var registeredWindow: NSWindow?
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -28,6 +32,10 @@ final class OrbitTooltipBackingView: NSView, NSViewToolTipOwner {
     }
 
     private func refreshTooltipRect() {
+        guard tooltipText != registeredText || bounds != registeredBounds || window !== registeredWindow else { return }
+        registeredText = tooltipText
+        registeredBounds = bounds
+        registeredWindow = window
         removeAllToolTips()
         guard tooltipText != nil, !bounds.isEmpty else { return }
         addToolTip(bounds, owner: self, userData: nil)

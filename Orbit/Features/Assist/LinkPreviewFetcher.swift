@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Errors
 
-enum LinkPreviewFetchError: LocalizedError, Equatable, Sendable {
+nonisolated enum LinkPreviewFetchError: LocalizedError, Equatable, Sendable {
     case unsupportedScheme
     case transport(String)
     case http(status: Int)
@@ -82,9 +82,10 @@ enum LinkPreviewFetcher {
         }
 
         let finalURL = response.url ?? url
-        let imageURL = extractImageURL(fromHTML: html, pageURL: finalURL)
-        let title = extractTitle(fromHTML: html)
-        let description = extractDescription(fromHTML: html)
+        let meta = metaEntries(in: html)
+        let imageURL = previewImageURL(from: meta, pageURL: finalURL)
+        let title = previewTitle(from: meta, html: html)
+        let description = metaContent(properties: ["og:description"], from: meta)
         let readable = readableText(fromHTML: html)
         let (truncatedText, totalCharacters) = truncate(readable, budget: textCharacterBudget)
 
@@ -104,7 +105,7 @@ enum LinkPreviewFetcher {
     }
 
     @discardableResult
-    static func validateResponse(_ response: URLResponse) throws -> HTTPURLResponse {
+    nonisolated static func validateResponse(_ response: URLResponse) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else {
             throw LinkPreviewFetchError.transport("not an HTTP response")
         }
@@ -119,39 +120,139 @@ enum LinkPreviewFetcher {
     }
 
     private static func boundedBody(for request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {
-        let (byteStream, response) = try await session.bytes(for: request)
-        try validateResponse(response)
-
-        var data = Data()
-        data.reserveCapacity(min(maxBytes, 64 * 1_024))
-        for try await byte in byteStream {
-            data.append(byte)
-            if data.count >= maxBytes { break }
+        let task = session.dataTask(with: request)
+        let collector = BoundedBodyCollector(limit: maxBytes)
+        task.delegate = collector
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                collector.attach(continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
         }
-        return (data, response)
+    }
+
+    nonisolated private final class BoundedBodyCollector: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        typealias Outcome = Result<(Data, URLResponse), any Error>
+
+        private let limit: Int
+        // body, response and the two flags belong to the session's serial delegate queue
+        private var body = Data()
+        private var response: URLResponse?
+        private var rejection: (any Error)?
+        private var reachedLimit = false
+
+        // the continuation and an early outcome can meet from either side
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(Data, URLResponse), any Error>?
+        private var outcome: Outcome?
+
+        init(limit: Int) {
+            self.limit = limit
+            super.init()
+            body.reserveCapacity(min(limit, 64 * 1_024))
+        }
+
+        func attach(_ continuation: CheckedContinuation<(Data, URLResponse), any Error>) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let outcome {
+                continuation.resume(with: outcome)
+            } else {
+                self.continuation = continuation
+            }
+        }
+
+        private func complete(_ result: Outcome) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(with: result)
+            } else {
+                outcome = result
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            do {
+                try LinkPreviewFetcher.validateResponse(response)
+                self.response = response
+                completionHandler(.allow)
+            } catch {
+                rejection = error
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !reachedLimit else { return }
+            body.append(data.prefix(limit - body.count))
+            guard body.count >= limit else { return }
+            reachedLimit = true
+            dataTask.cancel()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            if let rejection {
+                complete(.failure(rejection))
+            } else if let response, error == nil || reachedLimit {
+                complete(.success((body, response)))
+            } else {
+                complete(.failure(error ?? URLError(.badServerResponse)))
+            }
+        }
     }
 
     // MARK: - `<meta>` extraction
 
+    typealias MetaEntry = (key: String, content: String)
+
     /// Falls back to a favicon or placeholder never — `nil` means the page declared no image.
     static func extractImageURL(fromHTML html: String, pageURL: URL) -> URL? {
-        let raw = metaContent(properties: ["og:image", "og:image:url"], in: html)
-            ?? metaContent(properties: ["twitter:image", "twitter:image:src"], in: html)
+        previewImageURL(from: metaEntries(in: html), pageURL: pageURL)
+    }
+
+    private static func previewImageURL(from meta: [MetaEntry], pageURL: URL) -> URL? {
+        let raw = metaContent(properties: ["og:image", "og:image:url"], from: meta)
+            ?? metaContent(properties: ["twitter:image", "twitter:image:src"], from: meta)
         guard let raw, !raw.isEmpty else { return nil }
         return URL(string: raw, relativeTo: pageURL)?.absoluteURL
     }
 
     static func extractTitle(fromHTML html: String) -> String? {
-        metaContent(properties: ["og:title"], in: html) ?? extractDocumentTitle(fromHTML: html)
+        previewTitle(from: metaEntries(in: html), html: html)
+    }
+
+    private static func previewTitle(from meta: [MetaEntry], html: String) -> String? {
+        metaContent(properties: ["og:title"], from: meta) ?? extractDocumentTitle(fromHTML: html)
     }
 
     static func extractDescription(fromHTML html: String) -> String? {
         metaContent(properties: ["og:description"], in: html)
     }
 
+    private static let documentTitleExpression = expression(#"<title[^>]*>([\s\S]*?)</title>"#)
+    private static let metaTagExpression = expression(#"<meta\b[^>]*>"#)
+    private static let attributeExpressions = Dictionary(
+        uniqueKeysWithValues: ["property", "name", "content"].map { ($0, expression(attributePattern($0))) }
+    )
+
+    private static func expression(_ pattern: String, options: NSRegularExpression.Options = [.caseInsensitive]) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: pattern, options: options)
+    }
+
+    private static func attributePattern(_ name: String) -> String {
+        let escapedName = NSRegularExpression.escapedPattern(for: name)
+        return #"\#(escapedName)\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+    }
+
     static func extractDocumentTitle(fromHTML html: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"<title[^>]*>([\s\S]*?)</title>"#, options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        guard let match = documentTitleExpression?.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
               let range = Range(match.range(at: 1), in: html)
         else { return nil }
         let decoded = decodeHTMLEntities(String(html[range])).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,26 +260,32 @@ enum LinkPreviewFetcher {
     }
 
     static func metaContent(properties: [String], in html: String) -> String? {
-        let wanted = Set(properties.map { $0.lowercased() })
-        for tag in metaTags(in: html) {
+        metaContent(properties: properties, from: metaEntries(in: html))
+    }
+
+    // one pass over the tags serves every property asked for afterwards
+    private static func metaEntries(in html: String) -> [MetaEntry] {
+        metaTags(in: html).compactMap { tag in
             let key = (attributeValue("property", in: tag) ?? attributeValue("name", in: tag))?.lowercased()
-            guard let key, wanted.contains(key) else { continue }
-            guard let content = attributeValue("content", in: tag), !content.isEmpty else { continue }
-            return decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let key, let content = attributeValue("content", in: tag), !content.isEmpty else { return nil }
+            return (key, content)
         }
-        return nil
+    }
+
+    private static func metaContent(properties: [String], from meta: [MetaEntry]) -> String? {
+        let wanted = Set(properties.map { $0.lowercased() })
+        guard let entry = meta.first(where: { wanted.contains($0.key) }) else { return nil }
+        return decodeHTMLEntities(entry.content).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func metaTags(in html: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: [.caseInsensitive]) else { return [] }
+        guard let regex = metaTagExpression else { return [] }
         let ns = html as NSString
         return regex.matches(in: html, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) }
     }
 
     static func attributeValue(_ name: String, in tag: String) -> String? {
-        let escapedName = NSRegularExpression.escapedPattern(for: name)
-        let pattern = #"\#(escapedName)\s*=\s*(?:"([^"]*)"|'([^']*)')"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        guard let regex = attributeExpressions[name] ?? expression(attributePattern(name)),
               let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag))
         else { return nil }
         for groupIndex in [1, 2] {
@@ -191,23 +298,28 @@ enum LinkPreviewFetcher {
 
     // MARK: - Readable text
 
+    private static let hiddenElementExpressions = ["script", "style", "noscript", "svg"].compactMap { tag in
+        expression("<\(tag)\\b[^>]*>[\\s\\S]*?</\(tag)\\s*>")
+    }
+    private static let commentExpression = expression(#"<!--[\s\S]*?-->"#, options: [])
+    private static let tagExpression = expression(#"<[^>]+>"#, options: [])
+
+    private static func blanking(_ regex: NSRegularExpression?, in text: String) -> String {
+        guard let regex else { return text }
+        return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+    }
+
     /// `<script>`/`<style>`/`<noscript>`/`<svg>` removed with their contents — a `<script>` body left in could smuggle instructions to the model.
     static func readableText(fromHTML html: String) -> String {
         var text = html
-        for tag in ["script", "style", "noscript", "svg"] {
-            text = stripElementAndContents(tag, from: text)
+        for element in hiddenElementExpressions {
+            text = blanking(element, in: text)
         }
-        text = text.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        text = blanking(commentExpression, in: text)
+        text = blanking(tagExpression, in: text)
         text = decodeHTMLEntities(text)
         text = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func stripElementAndContents(_ tagName: String, from html: String) -> String {
-        let escaped = NSRegularExpression.escapedPattern(for: tagName)
-        let pattern = "<\(escaped)\\b[^>]*>[\\s\\S]*?</\(escaped)\\s*>"
-        return html.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
     }
 
     static func truncate(_ text: String, budget: Int) -> (text: String, totalCharacters: Int) {
@@ -227,8 +339,10 @@ enum LinkPreviewFetcher {
         return result
     }
 
+    private static let numericEntityExpression = expression(#"&#x?[0-9A-Fa-f]+;"#)
+
     private static func decodeNumericEntities(_ string: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"&#x?[0-9A-Fa-f]+;"#, options: [.caseInsensitive]) else { return string }
+        guard let regex = numericEntityExpression else { return string }
         let ns = string as NSString
         var result = ""
         var lastEnd = 0

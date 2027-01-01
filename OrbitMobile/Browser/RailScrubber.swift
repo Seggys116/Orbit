@@ -360,7 +360,7 @@ struct RailScrubber: View {
                     return
                 }
             }
-            browser.store.selectTab(id)
+            browser.selectWithoutAnimation(id)
         }
     }
 }

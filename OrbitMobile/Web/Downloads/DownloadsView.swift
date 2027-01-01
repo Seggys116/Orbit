@@ -74,6 +74,7 @@ struct DownloadsView: View {
                 }
             }
         }
+        .onAppear { manager.refreshFiles() }
         .sheet(item: $preview) { target in
             DownloadQuickLookPreview(url: target.url) { preview = nil }
                 .ignoresSafeArea()

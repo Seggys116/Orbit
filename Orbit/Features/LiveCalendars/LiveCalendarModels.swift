@@ -1,6 +1,6 @@
 import Foundation
 
-struct LiveCalendarEvent: Equatable, Identifiable, Sendable {
+nonisolated struct LiveCalendarEvent: Equatable, Identifiable, Sendable {
     var id: String
     var title: String
     var startDate: Date
@@ -13,7 +13,9 @@ struct LiveCalendarEvent: Equatable, Identifiable, Sendable {
     func secondsUntilStart(from now: Date) -> TimeInterval { startDate.timeIntervalSince(now) }
 }
 
-enum MeetingLinkDetector {
+nonisolated enum MeetingLinkDetector {
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
     static let meetingHosts: [String] = [
         "meet.google.com",
@@ -46,9 +48,7 @@ enum MeetingLinkDetector {
     }
 
     static func scan(_ text: String) -> URL? {
-        guard !text.isEmpty,
-              let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        else { return nil }
+        guard !text.isEmpty, let detector = linkDetector else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var found: URL?
         detector.enumerateMatches(in: text, range: range) { match, _, stop in
@@ -81,11 +81,9 @@ enum LiveCalendarCountdown {
 
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
            calendar.isDate(event.startDate, inSameDayAs: tomorrow) {
-            let formatter = DateFormatter()
-            formatter.calendar = calendar
-            formatter.timeStyle = .short
-            formatter.dateStyle = .none
-            return "Event tomorrow at \(formatter.string(from: event.startDate))"
+            if tomorrowFormatter.calendar != calendar { tomorrowFormatter.calendar = calendar }
+            if tomorrowFormatter.timeZone != NSTimeZone.default { tomorrowFormatter.timeZone = NSTimeZone.default }
+            return "Event tomorrow at \(tomorrowFormatter.string(from: event.startDate))"
         }
 
         let days = Int((seconds / 86_400).rounded(.up))
@@ -93,6 +91,14 @@ enum LiveCalendarCountdown {
     }
 
     static let refreshInterval: TimeInterval = 30
+
+    private static let tomorrowFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return formatter
+    }()
 }
 
 enum LiveCalendarLeadTime: String, CaseIterable, Sendable {

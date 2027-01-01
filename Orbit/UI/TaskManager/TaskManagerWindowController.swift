@@ -29,6 +29,9 @@ final class TaskManagerModel {
     private var baseline = OrbitProcessMonitor.Baseline.none
     private var timer: Timer?
     private(set) var isSampling = false
+    private var sampleGeneration: UInt64 = 0
+    private var inFlightGeneration: UInt64?
+    private var pendingRelease: Task<Void, Never>?
 
     // Read fresh on every use: a web view's process can change between a refresh and a click.
     private let attributionProvider: @MainActor () -> WebKitProcessAttribution
@@ -53,13 +56,14 @@ final class TaskManagerModel {
     var canEndSelectedProcess: Bool { selectedProcess != nil && endProcessRefusal == nil }
 
     func start() {
+        if pendingRelease != nil { releaseRetainedSample() }
         isSampling = true
-        refresh()
+        refreshInBackground()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isSampling else { return }
-                self.refresh()
+                self.refreshInBackground()
             }
         }
         timer?.tolerance = Self.refreshInterval * 0.1
@@ -72,6 +76,7 @@ final class TaskManagerModel {
 
     func stop() {
         isSampling = false
+        sampleGeneration &+= 1
         timer?.invalidate()
         timer = nil
     }
@@ -80,15 +85,46 @@ final class TaskManagerModel {
     // does not paint an empty table, and the next open measures a new interval instead of the
     // whole time the window was closed.
     func releaseRetainedSample() {
+        pendingRelease?.cancel()
+        pendingRelease = nil
+        sampleGeneration &+= 1
         processes = []
         baseline = .none
         hasMeasuredCPU = false
         endProcessRefusal = .notAnOrbitProcess
     }
 
+    // the window is still on screen while it is closing, so the rows are dropped a turn later
+    func releaseRetainedSampleAfterClose() {
+        pendingRelease?.cancel()
+        pendingRelease = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.releaseRetainedSample()
+        }
+    }
+
     func refresh() {
+        sampleGeneration &+= 1
         let hadBaseline = !baseline.isEmpty
-        let sample = OrbitProcessMonitor.sample(against: baseline, attribution: attributionProvider())
+        apply(OrbitProcessMonitor.sample(against: baseline, attribution: attributionProvider()), hadBaseline: hadBaseline)
+    }
+
+    private func refreshInBackground() {
+        guard inFlightGeneration != sampleGeneration else { return }
+        let generation = sampleGeneration
+        inFlightGeneration = generation
+        let previous = baseline
+        let attribution = attributionProvider()
+        Task { [weak self] in
+            let sample = await OrbitProcessMonitor.sampleConcurrently(against: previous, attribution: attribution)
+            guard let self else { return }
+            if inFlightGeneration == generation { inFlightGeneration = nil }
+            guard sampleGeneration == generation else { return }
+            apply(sample, hadBaseline: !previous.isEmpty)
+        }
+    }
+
+    private func apply(_ sample: OrbitProcessMonitor.Sample, hadBaseline: Bool) {
         baseline = sample.baseline
         if processes != sample.processes {
             processes = sample.processes
@@ -168,9 +204,6 @@ final class TaskManagerWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         model.stop()
-    }
-
-    func windowDidClose(_ notification: Notification) {
-        model.releaseRetainedSample()
+        model.releaseRetainedSampleAfterClose()
     }
 }

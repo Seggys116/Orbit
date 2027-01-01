@@ -112,12 +112,23 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
                 feedback.impactOccurred()
                 let goesBack = (swipeDirection > 0) == isLeftToRight()
                 let token = swipeToken
-                webTab?.releaseHistorySwipe(committed: true, duration: 0.22)
+                guard let swipingTab = webTab else { return }
+                swipingTab.releaseHistorySwipe(committed: true, duration: 0.22)
                 UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
                     webView.transform = CGAffineTransform(translationX: self.swipeDirection * self.bounds.width, y: 0)
                     self.backdrop.alpha = 0
                 } completion: { _ in
-                    self.webTab?.landHistorySwipe(committed: true, token: token)
+                    guard self.current === webView, webView.superview === self, self.window != nil,
+                          swipingTab.isLive, swipingTab.registry?.isOnScreen(swipingTab.id) == true else {
+                        // a view reparented into the floating player owns its own scale transform
+                        if webView.superview === self || webView.superview == nil {
+                            webView.transform = .identity
+                        }
+                        swipingTab.landHistorySwipe(committed: false, token: token)
+                        self.backdrop.removeFromSuperview()
+                        return
+                    }
+                    swipingTab.landHistorySwipe(committed: true, token: token)
                     if goesBack { webView.goBack() } else { webView.goForward() }
                     webView.alpha = 0
                     webView.transform = .identity
@@ -178,8 +189,8 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
         }
         guard let webTab, webTab.webView.superview === self else { return }
         if window == nil {
-            webTab.state.needsRepaint = true
-        } else {
+            webTab.state.needsRepaint = webTab.state.hasDrawnFirstFrame
+        } else if webTab.state.hasDrawnFirstFrame {
             webTab.awaitRepaint()
         }
     }
@@ -197,6 +208,7 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
     private func adopt(_ webView: WKWebView) {
         let staysInWindow = webView.window != nil && webView.window === window
         if let id = webTab?.id { PageParking.shared.didUnpark(id) }
+        webView.transform = .identity
         webView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(webView)
         standIn?.removeFromSuperview()
@@ -207,17 +219,17 @@ final class WebContainerView: UIView, UIGestureRecognizerDelegate {
             webView.topAnchor.constraint(equalTo: topAnchor),
             webView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        if !staysInWindow, window != nil {
-            webTab?.state.needsRepaint = true
-            webTab?.awaitRepaint()
+        if !staysInWindow, window != nil, let webTab {
+            webTab.state.needsRepaint = webTab.state.hasDrawnFirstFrame
+            if webTab.state.hasDrawnFirstFrame { webTab.awaitRepaint() }
         }
     }
 }
 
 extension WebTab {
-    // three animation frames inside the page: webkit has painted it and handed the layers over for display.
+    // two animation frames inside the page: layout and composite have committed for display.
     private static let repaintScript = """
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())));
     """
 
     func awaitRepaint() {

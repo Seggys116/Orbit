@@ -43,7 +43,7 @@ final class LinkPreviewController {
         recentPages: RecentPagesSource = .unavailable,
         recentPagesQuery: RecentPagesQuery = RecentPagesQuery()
     ) {
-        anchor = point
+        if anchor != point { anchor = point }
 
         guard AssistSettings.isFiveSecondPreviewsEnabled,
               isSessionPersistent,
@@ -51,9 +51,7 @@ final class LinkPreviewController {
               let url,
               url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https"
         else {
-            cancelInFlight()
-            previewedURL = nil
-            phase = .idle
+            dismiss()
             return
         }
 
@@ -103,9 +101,10 @@ final class LinkPreviewController {
     }
 
     func dismiss() {
+        guard phase != .idle || previewedURL != nil || runningTask != nil else { return }
         cancelInFlight()
-        previewedURL = nil
-        phase = .idle
+        if previewedURL != nil { previewedURL = nil }
+        if phase != .idle { phase = .idle }
     }
 
     // MARK: - Private

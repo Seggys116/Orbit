@@ -54,6 +54,9 @@ final class MobileDownloadManager: NSObject {
 
     private(set) var records: [MobileDownloadRecord] = []
     var isPresented = false
+    private var existingFiles: Set<UUID> = []
+    @ObservationIgnored private var fileRefresh: Task<Void, Never>?
+    @ObservationIgnored private var lastProgressSave = ContinuousClock.now
 
     @ObservationIgnored private let writer: AtomicJSONFileWriter<MobileDownloadsFile>
     @ObservationIgnored private let resumeDirectory: URL
@@ -76,6 +79,9 @@ final class MobileDownloadManager: NSObject {
 
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var backgroundObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var foregroundObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var memoryObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var pausing: Set<UUID> = []
 
     private nonisolated struct ProgressSample: Sendable {
         var received: Int64
@@ -95,9 +101,28 @@ final class MobileDownloadManager: NSObject {
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
         downloadsDirectory = documents.appendingPathComponent("Downloads", isDirectory: true)
         super.init()
-        records = Self.restored(writer.loadNow(default: MobileDownloadsFile()).records, in: downloadsDirectory, resumeDirectory: resumeDirectory)
-        persist()
-        endActivitiesFromEarlierLaunches()
+        let saved = writer.loadNow(default: MobileDownloadsFile()).records
+        records = Self.restored(saved, in: downloadsDirectory, resumeDirectory: resumeDirectory)
+        existingFiles = Set(records.lazy.filter { $0.item.state == .completed }.map(\.id))
+        if records != saved { persist() }
+        Task.detached(priority: .utility) { [weak self] in
+            let activities = Activity<DownloadActivityAttributes>.activities
+            guard !activities.isEmpty, let self else { return }
+            let current = await self.currentActivityIDs
+            for activity in activities where !current.contains(activity.id) {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshFiles() }
+        }
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.releaseIdleRetryWebViews() }
+        }
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
@@ -130,14 +155,8 @@ final class MobileDownloadManager: NSObject {
         }
     }
 
-    private func endActivitiesFromEarlierLaunches() {
-        let stale = Activity<DownloadActivityAttributes>.activities
-        guard !stale.isEmpty else { return }
-        Task {
-            for activity in stale {
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
-        }
+    private var currentActivityIDs: Set<String> {
+        Set(activities.values.map(\.id))
     }
 
     // MARK: reading
@@ -161,8 +180,29 @@ final class MobileDownloadManager: NSObject {
     }
 
     func fileExists(_ id: UUID) -> Bool {
-        guard let record = self.record(id), record.item.state == .completed else { return false }
-        return FileManager.default.fileExists(atPath: record.item.destinationURL.path)
+        existingFiles.contains(id)
+    }
+
+    func refreshFiles() {
+        fileRefresh?.cancel()
+        let candidates = records.compactMap { record -> (UUID, URL)? in
+            guard record.item.state == .completed else { return nil }
+            return (record.id, record.item.destinationURL)
+        }
+        fileRefresh = Task.detached(priority: .utility) { [weak self] in
+            var found: Set<UUID> = []
+            for (id, url) in candidates {
+                guard !Task.isCancelled else { return }
+                if FileManager.default.fileExists(atPath: url.path) { found.insert(id) }
+            }
+            await self?.didRefreshFiles(found)
+        }
+    }
+
+    private func didRefreshFiles(_ found: Set<UUID>) {
+        guard !Task.isCancelled else { return }
+        if existingFiles != found { existingFiles = found }
+        fileRefresh = nil
     }
 
     // MARK: taking downloads from pages
@@ -200,7 +240,7 @@ final class MobileDownloadManager: NSObject {
     // MARK: actions
 
     func cancel(_ id: UUID) {
-        guard let download = liveDownloads[id] else { return }
+        guard let download = liveDownloads[id], !pausing.contains(id) else { return }
         download.cancel { [weak self] data in
             Task { @MainActor in self?.storeResumeData(data, for: id) }
         }
@@ -215,9 +255,14 @@ final class MobileDownloadManager: NSObject {
         records[index].failureReason = nil
         persist()
         let webView = retryWebView(for: record)
+        originWebViews[id] = WeakWebView(webView)
         if record.hasResumeData, let data = try? Data(contentsOf: Self.resumeFile(for: id, in: resumeDirectory)) {
             resumedFromData.insert(id)
             webView.resumeDownload(fromResumeData: data) { download in
+                guard self.record(id)?.isActive == true else {
+                    download.cancel { _ in }
+                    return
+                }
                 self.attach(download, as: id, webView: webView)
                 self.beginTransfer(id)
             }
@@ -233,6 +278,10 @@ final class MobileDownloadManager: NSObject {
         }
         // attached inside the callback: webkit cancels a download that has no delegate when the response arrives
         webView.startDownload(using: URLRequest(url: url)) { download in
+            guard self.record(id)?.isActive == true else {
+                download.cancel { _ in }
+                return
+            }
             self.attach(download, as: id, webView: webView)
         }
     }
@@ -240,8 +289,12 @@ final class MobileDownloadManager: NSObject {
     // deletes the file (finished or partial) and forgets the download.
     func delete(_ id: UUID) {
         if let download = liveDownloads[id] {
-            download.cancel { _ in }
+            if !pausing.contains(id) { download.cancel { _ in } }
             finish(id, as: .cancelled, reason: nil)
+        } else {
+            originWebViews[id] = nil
+            resumedFromData.remove(id)
+            releaseIdleRetryWebViews()
         }
         endActivity(id, phase: .cancelled, dismissal: .immediate)
         if let record = self.record(id) {
@@ -249,6 +302,8 @@ final class MobileDownloadManager: NSObject {
         }
         discardResumeData(for: id)
         records.removeAll { $0.id == id }
+        existingFiles.remove(id)
+        refreshFiles()
         persist()
     }
 
@@ -258,6 +313,8 @@ final class MobileDownloadManager: NSObject {
         for record in cleared { discardResumeData(for: record.id) }
         let clearedIDs = Set(cleared.map(\.id))
         records.removeAll { clearedIDs.contains($0.id) }
+        existingFiles.subtract(clearedIDs)
+        refreshFiles()
         persist()
     }
 
@@ -309,7 +366,10 @@ final class MobileDownloadManager: NSObject {
               records[index].item.state == .inProgress else { return }
         records[index].item.receivedBytes = max(sample.received, 0)
         if sample.total > 0 { records[index].item.totalBytes = sample.total }
-        persist()
+        if lastProgressSave.duration(to: .now) >= .seconds(5) {
+            lastProgressSave = .now
+            persist()
+        }
         scheduleActivityUpdate(for: records[index])
     }
 
@@ -317,6 +377,7 @@ final class MobileDownloadManager: NSObject {
         guard let download = liveDownloads.removeValue(forKey: id) else { return }
         idsByDownload[ObjectIdentifier(download)] = nil
         originWebViews[id] = nil
+        releaseIdleRetryWebViews()
         progressObservations.removeValue(forKey: id)?.invalidate()
         progressFlushTasks.removeValue(forKey: id)?.cancel()
         latestSamples[id] = nil
@@ -333,8 +394,10 @@ final class MobileDownloadManager: NSObject {
                 records[index].item.totalBytes = written
                 records[index].hasResumeData = false
                 discardResumeData(for: id)
+                if size != nil { existingFiles.insert(id) }
+                refreshFiles()
             }
-            saveNow()
+            if !pausing.contains(id) || state != .paused { saveNow() }
             let record = records[index]
             switch state {
             case .completed:
@@ -423,6 +486,13 @@ final class MobileDownloadManager: NSObject {
 
     // MARK: web views for retry
 
+    private func releaseIdleRetryWebViews() {
+        guard !retryWebViews.isEmpty else { return }
+        retryWebViews = retryWebViews.filter { _, view in
+            originWebViews.values.contains { $0.webView === view }
+        }
+    }
+
     private func retryWebView(for record: MobileDownloadRecord) -> WKWebView {
         if let origin = originWebViews[record.id]?.webView { return origin }
         let key = record.websiteDataStoreID?.uuidString ?? (record.websiteDataIsPersistent ? "default" : "ephemeral")
@@ -463,23 +533,72 @@ final class MobileDownloadManager: NSObject {
     }
 
     private func endBackgroundTimeIfIdle() {
-        guard liveDownloads.isEmpty, backgroundTask != .invalid else { return }
+        guard pausing.isEmpty, liveDownloads.isEmpty, backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
     }
 
+    private func pauseForBackground(_ download: WKDownload, id: UUID) -> AsyncStream<Void> {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        download.cancel { [weak self, weak download] data in
+            // data that arrives after the wait gave up still belongs to the paused record
+            if let self, self.liveDownloads[id].map({ $0 === download }) ?? (self.record(id)?.item.state == .paused) {
+                self.storeResumeData(data, for: id)
+            }
+            continuation.yield(())
+            continuation.finish()
+        }
+        return stream
+    }
+
     // pauses with resume data rather than letting ios suspend the transfer mid-write.
     private func backgroundTimeExpired() {
-        for (id, download) in liveDownloads {
-            download.cancel { [weak self] data in
-                Task { @MainActor in self?.storeResumeData(data, for: id) }
-            }
-            finish(id, as: .paused, reason: "Paused while Orbit was in the background.")
+        guard pausing.isEmpty, backgroundTask != .invalid else { return }
+        guard !liveDownloads.isEmpty else {
+            saveNow()
+            endBackgroundTimeIfIdle()
+            return
         }
-        saveNow()
-        if backgroundTask != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTask)
-            backgroundTask = .invalid
+        let downloads = liveDownloads
+        // ios kills an app that still holds the task when its time runs out
+        let allowance = min(max(UIApplication.shared.backgroundTimeRemaining - 0.5, 0), 1)
+        pausing = Set(downloads.keys)
+        let callbacks = downloads.map { ($0.key, pauseForBackground($0.value, id: $0.key)) }
+        Task {
+            await withTaskGroup(of: UUID?.self) { group in
+                // a cancelled stream wakes its waiter even if webkit never calls back
+                for (id, stream) in callbacks {
+                    group.addTask {
+                        for await _ in stream { return id }
+                        return nil
+                    }
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(allowance))
+                    return nil
+                }
+                for await result in group {
+                    guard let id = result else { break }
+                    if let download = downloads[id], liveDownloads[id] === download {
+                        finish(id, as: .paused, reason: "Paused while Orbit was in the background.")
+                    }
+                    pausing.remove(id)
+                    if pausing.isEmpty { break }
+                }
+                group.cancelAll()
+            }
+            for id in pausing {
+                guard let download = downloads[id], liveDownloads[id] === download else { continue }
+                Self.logger.error("download \(id.uuidString, privacy: .public) timed out waiting for resume data")
+                finish(id, as: .paused, reason: "Paused while Orbit was in the background.")
+            }
+            pausing.removeAll()
+            saveNow()
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+            if !liveDownloads.isEmpty { beginBackgroundTimeIfNeeded() }
         }
     }
 
@@ -593,6 +712,10 @@ extension MobileDownloadManager: WKDownloadDelegate {
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
         guard let id = downloadID(for: download) else { return }
         Self.logger.error("download \(id.uuidString, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        if pausing.contains(id) {
+            storeResumeData(resumeData, for: id)
+            return
+        }
         // resume data that no longer applies (the server changed the file, say) falls back to a fresh start once.
         if resumedFromData.contains(id), let record = self.record(id) {
             let webView = retryWebView(for: record)

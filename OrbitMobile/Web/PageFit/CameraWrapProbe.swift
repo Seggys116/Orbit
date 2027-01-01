@@ -117,11 +117,10 @@ enum CameraWrapProbe {
             ["i": Double(index), "x": rect.minX, "y": rect.minY, "w": rect.width, "h": rect.height]
         }
         let width = max(Double(webView.bounds.width), 1)
-        let value = try await webView.callAsyncJavaScript(
-            prelude + probeScript,
+        let value = try await call(
+            "return window.__orbitCameraWrapLib.probe(cams, viewWidth);",
             arguments: ["cams": cams, "viewWidth": width],
-            in: nil,
-            contentWorld: world
+            in: webView
         )
         guard let json = value as? String, let data = json.data(using: .utf8) else {
             throw PageFitError.probeFailed
@@ -151,11 +150,10 @@ enum CameraWrapProbe {
         let cams: [[String: Any]] = spots.map {
             ["i": $0.i, "x": $0.cam.x, "y": $0.cam.y, "w": $0.cam.w, "h": $0.cam.h, "view": $0.view ?? false]
         }
-        let value = try await webView.callAsyncJavaScript(
-            prelude + applyScript,
+        let value = try await call(
+            "return window.__orbitCameraWrapLib.apply(items, cams, measuredScrollY);",
             arguments: ["items": items, "cams": cams, "measuredScrollY": result.scrollY ?? 0],
-            in: nil,
-            contentWorld: world
+            in: webView
         )
         let applied = (value as? [Any] ?? []).compactMap { item -> CameraWrapElementID? in
             guard let pair = item as? [Any], pair.count == 2,
@@ -166,16 +164,53 @@ enum CameraWrapProbe {
     }
 
     static func remove(in webView: WKWebView) async throws {
-        _ = try await webView.callAsyncJavaScript(prelude + "clearEdits(); state.cams = []; return true;", arguments: [:], in: nil, contentWorld: world)
+        _ = try await call("return window.__orbitCameraWrapLib.remove();", arguments: [:], in: webView)
     }
 
-    // shared by every call; state lives on the isolated world's window, so it survives until the page navigates.
+    // the library is sent only to a document that does not hold it yet, as after each navigation.
+    private static func call(_ entry: String, arguments: [String: Any], in webView: WKWebView) async throws -> Any? {
+        let missing = "orbit-camera-wrap-missing"
+        let guarded = "if (!window.__orbitCameraWrapLib) return '\(missing)';\n" + entry
+        let value = try await webView.callAsyncJavaScript(guarded, arguments: arguments, in: nil, contentWorld: world)
+        guard value as? String == missing else { return value }
+        return try await webView.callAsyncJavaScript(library + entry, arguments: arguments, in: nil, contentWorld: world)
+    }
+
+    private static let library = "if (!window.__orbitCameraWrapLib) window.__orbitCameraWrapLib = (() => {\n"
+        + prelude
+        + "\nfunction probe(cams, viewWidth) {\n" + probeScript + "\n}\n"
+        + "function apply(items, cams, measuredScrollY) {\n" + applyScript + "\n}\n"
+        + exports
+        + "\n})();\n"
+
+    private static let exports = #"""
+    return {
+      probe: (cams, viewWidth) => { begin(); return probe(cams, viewWidth); },
+      apply: (items, cams, measuredScrollY) => { begin(); return apply(items, cams, measuredScrollY); },
+      remove: () => { begin(); clearEdits(); state.cams = []; return true; }
+    };
+    """#
+
+    // installed once in a document; state lives on the isolated world's window, so it survives until the page navigates.
     private static let prelude = #"""
-    const root = document.documentElement;
-    const body = document.body;
+    let root, body, styles;
+    // a pass reads the document as it is now and asks for each element's style once; the declarations stay live.
+    function begin() {
+      root = document.documentElement;
+      body = document.body;
+      styles = new WeakMap();
+    }
+    function styleOf(el) {
+      let cs = styles.get(el);
+      if (!cs) styles.set(el, cs = getComputedStyle(el));
+      return cs;
+    }
     const state = window.__orbitCameraWrap || (window.__orbitCameraWrap = {
-      edits: [], observer: null, pageObserver: null, timer: 0, quiet: 0, cams: [], print: ''
+      edits: [], observer: null, pageObserver: null, timer: 0, quiet: 0, cams: [], print: '',
+      touched: new Set(), added: new Set(), removed: false
     });
+    const TOUCHED_LIMIT = 40;
+    const SUBTREE_LIMIT = 200;
     const CONTROLS = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=search],[role=tab],[tabindex]';
     // rows that lay controls out across the page: flex and grid, and the tables older sites build headers from
     // (padding moves a table's or cell's contents in; a table row ignores padding).
@@ -189,7 +224,7 @@ enum CameraWrapProbe {
 
     function pinnedAncestor(el) {
       for (let n = el; n && n.nodeType === 1 && n !== root; n = n.parentElement) {
-        if (pinnedStyle(getComputedStyle(n))) return n;
+        if (pinnedStyle(styleOf(n))) return n;
       }
       return null;
     }
@@ -205,7 +240,7 @@ enum CameraWrapProbe {
         if (c.nodeType === 3) {
           text += c.textContent.trim().length;
         } else if (c.nodeType === 1 && !c.hasAttribute(SPACER)) {
-          const d = getComputedStyle(c).display;
+          const d = styleOf(c).display;
           if (d === 'inline' || d === 'inline-block') text += (c.textContent || '').trim().length;
         }
         if (text >= 20) return true;
@@ -221,7 +256,7 @@ enum CameraWrapProbe {
         for (let i = node.children.length - 1; i >= 0; i--) {
           const k = node.children[i];
           if (k.hasAttribute(SPACER)) continue;
-          const cs = getComputedStyle(k);
+          const cs = styleOf(k);
           if (cs.display === 'none' || cs.visibility === 'hidden' || pinnedStyle(cs)) continue;
           const r = k.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
@@ -249,7 +284,7 @@ enum CameraWrapProbe {
       let firstBlock = null;
       for (let n = el; n && n.nodeType === 1 && n !== body && n !== root; n = n.parentElement) {
         if (n.hasAttribute(SPACER)) return null;
-        const cs = getComputedStyle(n);
+        const cs = styleOf(n);
         const r = n.getBoundingClientRect();
         if (ROW.test(cs.display) && r.width >= vw * 0.4 && r.height <= Math.max(160, vh * 0.3) && hasControls(n)) return n;
         const pinned = pinnedStyle(cs);
@@ -301,7 +336,7 @@ enum CameraWrapProbe {
     }
 
     function describe(el, k, viewCam, side, view) {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const pinned = !!pinnedAncestor(el);
       const cam = camIn(el, viewCam, view);
       const box = boxOf(el, pinned);
@@ -352,7 +387,7 @@ enum CameraWrapProbe {
       const r = el.getBoundingClientRect();
       if (r.width <= 1 || r.height <= 1) return false;
       for (let n = el, depth = 0; n && n.nodeType === 1 && n !== body && depth < 12; n = n.parentElement, depth++) {
-        const cs = getComputedStyle(n);
+        const cs = styleOf(n);
         if (cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
         if (cs.clip && cs.clip.startsWith('rect(0') && cs.position === 'absolute') return false;
       }
@@ -377,7 +412,7 @@ enum CameraWrapProbe {
           if (x >= r.left + ox - 2 && x <= r.right + ox + 2 && y >= r.top + oy - 2 && y <= r.bottom + oy + 2) return true;
         }
       }
-      const cs = getComputedStyle(hit);
+      const cs = styleOf(hit);
       return cs.backgroundImage !== 'none' && hit.getBoundingClientRect().width < root.clientWidth * 0.5;
     }
 
@@ -457,6 +492,9 @@ enum CameraWrapProbe {
       state.edits = [];
       clearTimeout(state.timer);
       clearTimeout(state.quiet);
+      state.touched.clear();
+      state.added.clear();
+      state.removed = false;
     }
 
     function intact() {
@@ -482,6 +520,36 @@ enum CameraWrapProbe {
       return out;
     }
 
+    // false only when nothing was taken out and every changed element, and all that was added inside it, lies wholly
+    // below the cameras, where it cannot move what is under them. a changed element without a box, or too many to
+    // measure, counts as reaching them.
+    function reachesCameras(touched, added, removed) {
+      if (removed || touched.size > TOUCHED_LIMIT) return true;
+      let bottom = 0;
+      for (const cam of state.cams) bottom = Math.max(bottom, cam.y + cam.h);
+      for (const el of touched) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.top < bottom) return true;
+      }
+      for (const el of added) {
+        if (escapes(el, bottom)) return true;
+      }
+      return false;
+    }
+
+    // whether something inside an added element can sit away from it: pinned, placed or pulled up to the cameras,
+    // or hidden in a shadow tree where it cannot be seen from here.
+    function escapes(el, bottom) {
+      const inner = el.getElementsByTagName('*');
+      if (inner.length > SUBTREE_LIMIT || el.shadowRoot) return true;
+      for (const d of inner) {
+        if (d.shadowRoot || pinnedStyle(styleOf(d))) return true;
+        const r = d.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.top < bottom) return true;
+      }
+      return false;
+    }
+
     // the page replacing or restyling an adjusted element, or changing what lies under a camera, asks orbit to
     // look again once the page has been still for a moment.
     function watch() {
@@ -494,10 +562,27 @@ enum CameraWrapProbe {
         });
       }
       if (!state.pageObserver) {
-        state.pageObserver = new MutationObserver(() => {
+        state.pageObserver = new MutationObserver(records => {
+          for (const r of records) {
+            // a banner can leave from a container far below the cameras, and has no box left to measure.
+            for (const n of r.removedNodes) if (n.nodeType === 1) state.removed = true;
+            if (state.touched.size > TOUCHED_LIMIT) continue;
+            state.touched.add(r.target);
+            for (const n of r.addedNodes) {
+              if (n.nodeType !== 1) continue;
+              state.touched.add(n);
+              state.added.add(n);
+            }
+          }
           clearTimeout(state.quiet);
           state.quiet = setTimeout(() => {
+            const { touched, added, removed } = state;
+            state.touched = new Set();
+            state.added = new Set();
+            state.removed = false;
             if (!state.cams.length) return;
+            begin();
+            if (!reachesCameras(touched, added, removed)) return;
             const print = fingerprint();
             if (print !== state.print) notify();
           }, 700);
@@ -546,7 +631,7 @@ enum CameraWrapProbe {
 
     function wrap(el, f, cam, side, gap) {
       if (f.pinned || !f.flows) return false;
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const r = el.getBoundingClientRect();
       const top = r.top + scrollY + px(cs.borderTopWidth) + px(cs.paddingTop);
       const left = r.left + scrollX + px(cs.borderLeftWidth) + px(cs.paddingLeft);
@@ -609,7 +694,7 @@ enum CameraWrapProbe {
     // makes `el` a strip that scrolls sideways and ends `reserve` px short of the camera. the room is a transparent
     // border, so the element's own background still runs under the camera while scrolled content stops before it.
     function strip(el, side, reserve, shrink, keep) {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const props = [];
       const already = cs.overflowX === 'auto' || cs.overflowX === 'scroll';
       if (reserve > 0) {
@@ -666,7 +751,7 @@ enum CameraWrapProbe {
     // how far a box's laid-out children reach past its content edges, in px. dropdowns and other absolutely
     // positioned pieces are left out: they overflow on purpose and are not part of the row.
     function spill(el) {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const r = el.getBoundingClientRect();
       const innerLeft = r.left + px(cs.borderLeftWidth);
       const contentLeft = innerLeft + px(cs.paddingLeft);
@@ -675,7 +760,7 @@ enum CameraWrapProbe {
       for (const c of el.children) {
         if (++n > 200) break;
         if (c.hasAttribute(SPACER)) continue;
-        const k = getComputedStyle(c);
+        const k = styleOf(c);
         if (k.display === 'none' || placedStyle(k)) continue;
         const b = c.getBoundingClientRect();
         if (b.width <= 0) continue;
@@ -694,7 +779,7 @@ enum CameraWrapProbe {
     function clipped(control, row, side) {
       const r = control.getBoundingClientRect();
       for (let n = control.parentElement; n && n !== root; n = n.parentElement) {
-        const cs = getComputedStyle(n);
+        const cs = styleOf(n);
         if (cs.overflowX !== 'visible') {
           const a = n.getBoundingClientRect();
           if (r.left < a.left - 1 || r.right > a.right + 1) return true;
@@ -744,7 +829,7 @@ enum CameraWrapProbe {
     // the row's layout.
     function floatsFree(d, row) {
       for (let n = d; n && n !== row; n = n.parentElement) {
-        if (placedStyle(getComputedStyle(n))) return true;
+        if (placedStyle(styleOf(n))) return true;
       }
       return false;
     }
@@ -777,8 +862,8 @@ enum CameraWrapProbe {
       const edits = [];
       const held = new Set();
       for (const n of chain) {
-        const cs = getComputedStyle(n);
-        const ps = getComputedStyle(n.parentElement);
+        const cs = styleOf(n);
+        const ps = styleOf(n.parentElement);
         const inRow = FLEX.test(ps.display) && !ps.flexDirection.startsWith('column');
         const props = [];
         if (cs.minWidth !== '0px') props.push({ prop: 'min-width', applied: '0px' });
@@ -789,7 +874,7 @@ enum CameraWrapProbe {
         for (const sibling of n.parentElement.children) {
           if (chain.has(sibling) || held.has(sibling) || sibling.hasAttribute(SPACER)) continue;
           held.add(sibling);
-          const ss = getComputedStyle(sibling);
+          const ss = styleOf(sibling);
           if (ss.display === 'none' || placedStyle(ss) || px(ss.flexShrink) === 0) continue;
           // only an item already squeezed below its own content (a logo spilling out of its box) is held; rows and
           // scrollers beside the field keep their own way of fitting.
@@ -802,7 +887,7 @@ enum CameraWrapProbe {
 
     // rows inside `el` beside the camera that its new padding left too narrow become strips of their own.
     function stripCrowdedRows(el, cam, side) {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const r = el.getBoundingClientRect();
       const limit = side === 'left'
         ? r.left + px(cs.borderLeftWidth) + px(cs.paddingLeft) - 4
@@ -810,7 +895,7 @@ enum CameraWrapProbe {
       let n = 0;
       for (const d of el.querySelectorAll('*')) {
         if (++n > 600) break;
-        const ds = getComputedStyle(d);
+        const ds = styleOf(d);
         if (!FLEX.test(ds.display) || ds.flexDirection.startsWith('column') || ds.overflowX !== 'visible') continue;
         if (!drawn(d) || floatsFree(d, el)) continue;
         const dr = d.getBoundingClientRect();
@@ -827,7 +912,7 @@ enum CameraWrapProbe {
     // `mayScroll` false leaves a row that cannot fit as it was rather than turning it into a strip.
     function pad(el, f, cam, side, gap, mayScroll = true) {
       if (!f.controls || !(ROW.test(f.display) || f.pinned)) return false;
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const box = boxOf(el, f.pinned);
       const prop = side === 'left' ? 'padding-left' : 'padding-right';
       const needed = needFor(el, cs, box, cam, side, gap);
@@ -873,7 +958,7 @@ enum CameraWrapProbe {
     // `canDrop` false keeps the strip as the last resort, where the page cannot simply move below the camera.
     function scrollRow(el, f, cam, side, gap, canDrop = false) {
       if (!f.controls || !ROW.test(f.display)) return false;
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       const needed = needFor(el, cs, boxOf(el, f.pinned), cam, side, gap);
       if (needed <= 0) return true;
       if (needed > el.getBoundingClientRect().width * 0.6) return false;
@@ -903,7 +988,7 @@ enum CameraWrapProbe {
     // moves a small floating control out from under the camera, sideways when there is room, else below it, but
     // never onto the page's other content; a control with nowhere clear to go is left for the page's inset.
     function shift(el, f, cam, side, gap) {
-      const cs = getComputedStyle(el);
+      const cs = styleOf(el);
       if (!placedStyle(cs)) return false;
       const box = boxOf(el, f.pinned);
       const delta = side === 'right' ? box.right - (cam.x - gap) : cam.x + cam.w + gap - box.left;
@@ -931,7 +1016,9 @@ enum CameraWrapProbe {
 
     private static let probeScript = #"""
     const wasIntact = intact();
-    lift();
+    // with no edits there is nothing to take out, and the observers can stay as they are.
+    const lifted = state.edits.length > 0;
+    if (lifted) lift();
     try {
       const vv = window.visualViewport;
       const scale = (vv ? vv.width : innerWidth) / viewWidth;
@@ -961,7 +1048,7 @@ enum CameraWrapProbe {
         viewportWidth: vw, viewportHeight: innerHeight, spots: spots, intact: wasIntact, scrollY: Math.round(scrollY)
       });
     } finally {
-      unlift();
+      if (lifted) unlift();
     }
     """#
 

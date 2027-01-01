@@ -36,6 +36,8 @@ public final class NoteStore {
     private let deletionsWriter: AtomicJSONFileWriter<LibraryDeletionLog>
     private var deletions: LibraryDeletionLog
     private var documentWriters: [UUID: AtomicJSONFileWriter<Note>] = [:]
+    @ObservationIgnored private var dirtyDocumentIDs: Set<UUID> = []
+    @ObservationIgnored private var deferredCopies: [UUID: Note] = [:]
     private var loadedDocuments: [UUID: Note] = [:]
 
     public init(directory: URL = NoteStore.defaultDirectory, now: @escaping () -> Date = Date.init) {
@@ -67,10 +69,29 @@ public final class NoteStore {
 
     public func note(_ id: UUID) -> Note? {
         if let loaded = loadedDocuments[id] { return loaded }
-        guard index.contains(where: { $0.id == id }), !unreadableNoteIDs.contains(id) else { return nil }
+        guard let position = index.firstIndex(where: { $0.id == id }) else { return nil }
+        return readIndexedDocument(at: position)
+    }
+
+    private func readIndexedDocument(at position: Int) -> Note? {
+        let id = index[position].id
+        if let loaded = loadedDocuments[id] { return loaded }
+        guard !unreadableNoteIDs.contains(id) else { return nil }
+        let deferred = deferredCopies.removeValue(forKey: id)
         switch writer(for: id).load() {
         case .loaded(let loaded):
+            if let deferred, loaded != deferred, loaded.updatedAt <= deferred.updatedAt {
+                loadedDocuments[id] = deferred
+                persistDocument(deferred)
+                return deferred
+            }
             loadedDocuments[id] = loaded
+            let entry = NoteIndexEntry(id: id, title: loaded.title, updatedAt: loaded.updatedAt)
+            if loaded.id == id, index[position] != entry {
+                revision &+= 1
+                index[position] = entry
+                persistIndex()
+            }
             return loaded
         case .missing:
             LibraryStoreLog.logger.error("note \(id.uuidString, privacy: .public) is in the index but its document is missing")
@@ -79,6 +100,12 @@ public final class NoteStore {
         }
         unreadableNoteIDs.insert(id)
         revision &+= 1
+        if let deferred {
+            setAsideUnreadableDocument(id)
+            loadedDocuments[id] = deferred
+            persistDocument(deferred)
+            return deferred
+        }
         return nil
     }
 
@@ -125,11 +152,32 @@ public final class NoteStore {
     }
 
     public func deleteAllNotes() {
-        for id in index.map(\.id) { deleteNote(id) }
+        guard !index.isEmpty else { return }
+        let ids = index.map(\.id)
+        for id in ids { deletions.record(id, at: now()) }
+        saveDeletionsNow()
+        index.removeAll()
+        saveIndexNow()
+        for id in ids { discardDocument(id) }
     }
 
     public func allNotes() -> [Note] {
-        index.compactMap { note($0.id) }
+        index.indices.compactMap { readIndexedDocument(at: $0) }
+    }
+
+    // defer opening matching files until the first read. a missing or corrupt file still recovers from its synced copy.
+    func initialDocuments(matching state: [Note], editTime: (Note) -> Date) -> [Note] {
+        let copies = Dictionary(state.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return index.indices.compactMap { position in
+            let entry = index[position]
+            let id = entry.id
+            if let loaded = loadedDocuments[id] { return loaded }
+            guard let copy = copies[id], !unreadableNoteIDs.contains(id),
+                  entry.title == copy.title, entry.updatedAt == copy.updatedAt,
+                  editTime(copy) >= entry.updatedAt else { return readIndexedDocument(at: position) }
+            deferredCopies[id] = copy
+            return copy
+        }
     }
 
     // MARK: - Changes from the synced document
@@ -140,6 +188,7 @@ public final class NoteStore {
 
     // takes a synced copy as it is, updatedAt included, so a copy from another device is not stamped as a new edit
     public func applySynced(_ incoming: Note) {
+        defer { deferredCopies.removeValue(forKey: incoming.id) }
         removedBySync.removeValue(forKey: incoming.id)
         if deletions.forget(incoming.id) { saveDeletionsNow() }
         if unreadableNoteIDs.contains(incoming.id) { setAsideUnreadableDocument(incoming.id) }
@@ -168,18 +217,26 @@ public final class NoteStore {
     public func saveNow() throws {
         try indexWriter.saveNow(index)
         try deletionsWriter.saveNow(deletions)
-        for (id, document) in loadedDocuments {
-            try writer(for: id).saveNow(document)
+        for id in dirtyDocumentIDs {
+            guard let document = loadedDocuments[id], let writer = documentWriters[id] else { continue }
+            if writer.isDirty { try writer.saveNow(document) }
+            dirtyDocumentIDs.remove(id)
         }
     }
 
     private func removeDocument(_ id: UUID) {
-        revision &+= 1
-        loadedDocuments.removeValue(forKey: id)
-        documentWriters.removeValue(forKey: id)
-        unreadableNoteIDs.remove(id)
         index.removeAll { $0.id == id }
         saveIndexNow()
+        discardDocument(id)
+    }
+
+    private func discardDocument(_ id: UUID) {
+        revision &+= 1
+        dirtyDocumentIDs.remove(id)
+        deferredCopies.removeValue(forKey: id)
+        loadedDocuments.removeValue(forKey: id)
+        documentWriters.removeValue(forKey: id)?.cancelPendingSave()
+        unreadableNoteIDs.remove(id)
         try? FileManager.default.removeItem(at: documentURL(for: id))
     }
 
@@ -209,6 +266,7 @@ public final class NoteStore {
 
     private func persistDocument(_ note: Note) {
         revision &+= 1
+        dirtyDocumentIDs.insert(note.id)
         writer(for: note.id).scheduleSave(note)
     }
 

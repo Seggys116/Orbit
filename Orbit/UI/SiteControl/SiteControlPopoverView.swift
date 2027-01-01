@@ -448,6 +448,7 @@ struct SiteControlPopoverView: View {
     }
 
     private func reloadExtensionActionEntries() {
+        env.materializeDeferredNativePage(tab.id)
         extensionActionEntries = Self.extensionActionEntries(
             engine: env.engine,
             session: env.webContents[tab.id]?.session,

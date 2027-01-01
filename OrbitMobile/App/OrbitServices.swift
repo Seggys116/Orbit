@@ -9,11 +9,12 @@ import WebKit
 @MainActor
 @Observable
 final class OrbitServices {
-    private static let logger = Logger(subsystem: "com.orbit.browser", category: "OrbitServices")
+    private nonisolated static let logger = Logger(subsystem: "com.orbit.browser", category: "OrbitServices")
 
     let store: BrowserStore
     let sync: CloudSyncEngine?
-    let history: HistoryStore?
+    private(set) var history: HistoryStore?
+    private let openingHistory: Task<HistoryStore?, Never>
     let pages: WebTabRegistry
     let launch: MobileLaunchOptions
     let toasts = MobileToastCenter.shared
@@ -30,7 +31,8 @@ final class OrbitServices {
     @ObservationIgnored private var hasAppliedDemoScene = false
     @ObservationIgnored private var dialogHostByDialog: (dialog: UUID, window: UUID)?
     @ObservationIgnored var pendingTypedVisit: (url: URL, spaceID: SpaceID, profileID: ProfileID)?
-    @ObservationIgnored private var libraryBridge: LibraryStateBridge?
+    @ObservationIgnored var pendingSnapshots: [TabID: Task<Void, Never>] = [:]
+    private let libraryBridge: LibraryStateBridge
 
     init(launch: MobileLaunchOptions) {
         self.launch = launch
@@ -50,17 +52,34 @@ final class OrbitServices {
                 Self.logger.error("demo fixture write failed: \(error.localizedDescription, privacy: .public)")
             }
             store = BrowserStore(stateStore: stateStore, autoArchiveInterval: nil)
-            history = try? HistoryStore(databaseURL: root.url.appendingPathComponent("History/History.sqlite"))
-            ScreenGeometryProbeView.demoCutouts = launch.cutouts
-            if let history, launch.historyCount > 0, let profileID = store.state.spaces.first?.profileID {
-                let count = launch.historyCount
-                Task {
-                    for index in 0..<count {
-                        guard let url = URL(string: "https://zebra\(index).example.com/") else { continue }
-                        _ = try? await history.record(visit: HistoryVisit(url: url, title: "Zebra \(index)", profileID: profileID, visitedAt: Date(timeIntervalSinceNow: Double(-index) * 60)))
-                    }
+            let url = root.url.appendingPathComponent("History/History.sqlite")
+            let profileID = store.state.spaces.first?.profileID
+            let count = launch.historyCount
+            // built here, where the initializer is isolated, so seeding does not hop back for every visit.
+            var visits: [HistoryVisit] = []
+            if count > 0, let profileID {
+                let now = Date()
+                visits.reserveCapacity(count)
+                for index in 0..<count {
+                    guard let url = URL(string: "https://zebra\(index).example.com/") else { continue }
+                    visits.append(HistoryVisit(
+                        url: url, title: "Zebra \(index)", profileID: profileID,
+                        visitedAt: now.addingTimeInterval(Double(-index) * 60)
+                    ))
                 }
             }
+            openingHistory = Task.detached(priority: .userInitiated) { [visits] in
+                guard let opened = try? HistoryStore(databaseURL: url) else { return nil }
+                if !visits.isEmpty {
+                    do {
+                        _ = try await opened.record(visits: visits)
+                    } catch {
+                        Self.logger.error("demo history seed failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                return opened
+            }
+            ScreenGeometryProbeView.demoCutouts = launch.cutouts
             sync = nil
             // filter lists are not user data, but the demo keeps its settings and downloads to itself like the rest.
             contentBlocking = MobileContentBlocking(directory: root.contentBlocking)
@@ -73,7 +92,7 @@ final class OrbitServices {
             tabHistory = TabHistoryStore(directory: URL.applicationSupportDirectory.appendingPathComponent("TabHistory"))
             StateStore.shared.temporaryTabRetention = TemporaryTabRetention.current.interval
             store = BrowserStore()
-            history = try? HistoryStore()
+            openingHistory = Task.detached(priority: .userInitiated) { try? HistoryStore() }
             sync = CloudSyncEngine(store: nil)
             contentBlocking = MobileContentBlocking()
             pages = WebTabRegistry(persistentWebsiteData: true, contentBlocking: contentBlocking, history: tabHistory)
@@ -81,11 +100,9 @@ final class OrbitServices {
             noteStore = NoteStore()
             easelStore = EaselStore()
         }
-        let bridge = LibraryStateBridge(
+        libraryBridge = LibraryStateBridge(
             store: store, boosts: boostStore, notes: noteStore, easels: easelStore, deletionSource: sync
         )
-        bridge.start()
-        libraryBridge = bridge
         MobileBoostRuntime.shared.configure(store: boostStore)
         contentBlocking.start()
         TabSnapshots.shared.configure(directory: snapshotFolder, liveTabs: Set(store.state.tabs.keys))
@@ -97,7 +114,14 @@ final class OrbitServices {
             sync.onTemporarySpaceMoved = { [pages] in pages.moveCookies(from: $0, to: $1) }
             sync.easelImages = easelStore
             sync.attach(store: store)
-            if OrbitRuntimeScope.current.isProduction { sync.start() }
+        }
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            self?.startLibraryAndSync()
+        }
+        Task { @MainActor [weak self, openingHistory] in
+            let opened = await openingHistory.value
+            self?.history = opened
         }
         if launch.posesCameraControl { CameraControlSettings.shared.poseForDemo() }
         if launch.isDemo {
@@ -109,6 +133,20 @@ final class OrbitServices {
             applyTemporarySpacePreference(atLaunch: true)
             applyTemporaryTabRetention()
         }
+    }
+
+    func cancelSnapshot(for id: TabID) {
+        pendingSnapshots.removeValue(forKey: id)?.cancel()
+    }
+
+    func resolveHistory() async -> HistoryStore? {
+        if let history { return history }
+        return await openingHistory.value
+    }
+
+    private func startLibraryAndSync() {
+        libraryBridge.start()
+        if OrbitRuntimeScope.current.isProduction { sync?.start() }
     }
 
     // MARK: windows
@@ -124,12 +162,14 @@ final class OrbitServices {
     func register(_ browser: MobileBrowser) {
         windows = windows.filter { $0.value.browser != nil }
         windows[browser.id] = WeakWindow(browser: browser)
+        if let scale = browser.windowScene?.screen.scale { TabSnapshots.shared.updateDisplayScale(scale) }
         if pages.browser == nil { pages.browser = browser }
         if frontWindowID == nil { frontWindowID = browser.id }
         if launch.isDemo, !hasAppliedDemoScene, browser.followsSharedSelection {
             hasAppliedDemoScene = true
             launch.applyDemoScene(to: browser)
         }
+        browser.ensureActivePage()
     }
 
     func unregister(_ browser: MobileBrowser) {
@@ -165,6 +205,23 @@ final class OrbitServices {
         candidate.adoptSharedSelection()
     }
 
+    func deleteSpace(_ spaceID: SpaceID) {
+        guard let space = store.space(spaceID), SpaceDeletionRule.canDelete(space, among: store.spaces) else { return }
+        let fallback = store.spaces.first { $0.id != spaceID }
+        leaveSpace(spaceID, for: fallback)
+        store.deleteSpace(spaceID)
+    }
+
+    private func leaveSpace(_ spaceID: SpaceID, for fallback: Space?) {
+        for window in liveWindows { window.leaveSpace(spaceID, for: fallback?.id) }
+        if store.state.activeSpaceID == spaceID, let fallback { store.switchToSpace(fallback.id) }
+        for tab in store.state.tabs.values where tab.spaceID == spaceID {
+            pages.discard(tab.id, keepsHistory: false)
+            TabSnapshots.shared.forget(tab.id)
+            webViews.forget(tab.id)
+        }
+    }
+
     // MARK: temporary space
 
     var temporarySpace: Space? { store.temporarySpace }
@@ -182,13 +239,7 @@ final class OrbitServices {
         }
         guard let temporary = store.temporarySpace else { return }
         let fallback = store.spaces.first { !$0.isTemporary }
-        for window in liveWindows { window.leaveSpace(temporary.id, for: fallback?.id) }
-        if store.state.activeSpaceID == temporary.id, let fallback { store.switchToSpace(fallback.id) }
-        for tabID in store.state.tabs.values.filter({ $0.spaceID == temporary.id }).map(\.id) {
-            pages.discard(tabID)
-            TabSnapshots.shared.forget(tabID)
-            webViews.forget(tabID)
-        }
+        leaveSpace(temporary.id, for: fallback)
         store.removeTemporarySpace()
     }
 
@@ -232,6 +283,8 @@ final class OrbitServices {
 
     // ios may end a backgrounded app without warning, so the debounced save and sync caches are written now.
     func flushForBackground() {
+        PageParking.shared.releaseAll()
+        startLibraryAndSync()
         pages.saveAllHistory()
         do {
             try store.saveNow()

@@ -174,6 +174,51 @@ final class ContentBlockingCosmeticCacheTests: XCTestCase {
         XCTAssertEqual(setA.cosmeticSelectors(forHost: host), ["#ad-a"])
     }
 
+    func testStandaloneAddsRefreshSharedAndHostSpecificSelectorsAcrossEviction() {
+        var set = makeRuleSet("##.first")
+        let snapshot = set
+        XCTAssertEqual(set.cosmeticSelectors(forHost: "plain.example"), [".first"])
+        set.add(listText: "##.second\n##.first\nexample##.specific\nx.example#@#.first", listID: "two")
+        for i in 0..<100 {
+            XCTAssertEqual(set.cosmeticSelectors(forHost: "host\(i).example"), [".first", ".second", ".specific"])
+            XCTAssertEqual(set.cosmeticSelectors(forHost: "host\(i).x.example"), [".second", ".specific"])
+        }
+        XCTAssertEqual(set.cosmeticSelectors(forHost: "host0.example"), [".first", ".second", ".specific"])
+        XCTAssertEqual(snapshot.cosmeticSelectors(forHost: "plain.example"), [".first"])
+    }
+
+    func testCosmeticFallbackPreservesExceptionsAllowlistAndRevision() throws {
+        let blocker = makeBlocker("""
+        ##.translated
+        example.com##.fallback
+        skip.example.com#@#.fallback
+        @@||bare.example.com^$elemhide
+        @@||generic.example.com^$generichide
+        @@||specific.example.com^$specifichide
+        """)
+        let rules = blocker.currentRuleSet
+        let fallback = try XCTUnwrap(rules.cosmeticFallback(indices: [1]))
+        XCTAssertNil(rules.cosmeticFallback(indices: [2]))
+        XCTAssertNil(rules.cosmeticFallback(indices: [-1]))
+        XCTAssertNil(rules.cosmeticFallback(indices: [3]))
+        func sheet(_ host: String) -> String {
+            blocker.cosmeticStyleSheet(forDocumentURL: "https://\(host)/", fallback: fallback)
+        }
+        XCTAssertTrue(blocker.cosmeticStyleSheet(forHost: "example.com").contains(".translated"))
+        XCTAssertFalse(sheet("example.com").contains(".translated"))
+        XCTAssertTrue(sheet("generic.example.com").contains(".fallback"))
+        for host in ["other.example", "skip.example.com", "sub.skip.example.com", "bare.example.com", "specific.example.com"] {
+            XCTAssertEqual(sheet(host), "")
+        }
+        blocker.setAllowlist(["example.com"])
+        XCTAssertEqual(sheet("sub.example.com"), "")
+        blocker.setAllowlist([])
+        blocker.setRuleSet(makeRuleSet("##.replacement"))
+        XCTAssertTrue(sheet("example.com").contains(".replacement"))
+        blocker.isEnabled = false
+        XCTAssertEqual(sheet("example.com"), "")
+    }
+
     // MARK: - Concurrency
 
     func testConcurrentReadsAcrossMultipleHostsAllReturnCorrectAnswers() {

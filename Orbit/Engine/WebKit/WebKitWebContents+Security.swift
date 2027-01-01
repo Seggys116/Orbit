@@ -38,8 +38,7 @@ extension WebKitWebContents {
         )
     }
 
-    /// Same common-name walk as `distinguishedName`: CN OID, the "CN" label, then a localized "Common Name".
-    private static func commonName(_ entry: Any?) -> String? {
+    nonisolated static func commonName(_ entry: Any?) -> String? {
         guard let entry = entry as? [String: Any],
               let parts = entry[kSecPropertyKeyValue as String] as? [[String: Any]]
         else { return nil }
@@ -52,8 +51,7 @@ extension WebKitWebContents {
         return nil
     }
 
-    /// Same date walk as the certificate-problem path: a Date, a reference-date interval, or a number.
-    private static func certificateDate(_ entry: Any?) -> Date? {
+    nonisolated static func certificateDate(_ entry: Any?) -> Date? {
         guard let entry = entry as? [String: Any] else { return nil }
         let value = entry[kSecPropertyKeyValue as String]
         if let date = value as? Date { return date }
@@ -100,7 +98,11 @@ extension WebKitWebContents {
     /// `problem` is what the exception overlooked, nil when the certificate needed none.
     func noteConnectionOpened(to space: URLProtectionSpace, trust: SecTrust, problem: CertificateProblem?) {
         let site = Self.trustDecisionKey(host: space.host, port: space.port)
-        webKitSession.openedOnException[site, default: OpenedOnException()].certificate = problem.map { ($0, trust) }
+        if let problem {
+            webKitSession.openedOnException[site, default: OpenedOnException()].certificate = (problem, trust)
+        } else {
+            webKitSession.openedOnException.removeValue(forKey: site)
+        }
     }
 
     /// Leaves the page before it in place, unless what is still on screen came from the refused site.
@@ -118,22 +120,21 @@ extension WebKitWebContents {
 
     /// WebKit asks about a certificate only as a connection opens, so a page can arrive over one whose exception is gone.
     func arrivedOnRemovedException(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https", let space = Self.trustSpace(of: url),
-              let opened = webKitSession.openedOnException[Self.trustDecisionKey(host: space.host, port: space.port)]
-        else { return false }
+        guard url.scheme?.lowercased() == "https", let space = Self.trustSpace(of: url) else { return false }
+        let site = Self.trustDecisionKey(host: space.host, port: space.port)
         let profile = webKitSession.identifier
-        if opened.usedOutdatedEncryption,
+        if webKitSession.openedWithOutdatedEncryption.contains(site),
            !certificateExceptions.isOutdatedEncryptionApproved(host: space.host, port: space.port, profile: profile) { return true }
-        guard let certificate = opened.certificate else { return false }
+        guard let certificate = webKitSession.openedOnException[site]?.certificate else { return false }
         return !certificateExceptions.isApproved(trust: certificate.trust, host: space.host, port: space.port, profile: profile)
     }
 
     func acceptsRemovedException(for url: URL) async -> Bool {
-        guard let space = Self.trustSpace(of: url),
-              let opened = webKitSession.openedOnException[Self.trustDecisionKey(host: space.host, port: space.port)]
-        else { return true }
-        if opened.usedOutdatedEncryption, !(await acceptsOutdatedEncryption(space: space, isMainDocument: true)) { return false }
-        guard let certificate = opened.certificate else { return true }
+        guard let space = Self.trustSpace(of: url) else { return true }
+        let site = Self.trustDecisionKey(host: space.host, port: space.port)
+        if webKitSession.openedWithOutdatedEncryption.contains(site),
+           !(await acceptsOutdatedEncryption(space: space, isMainDocument: true)) { return false }
+        guard let certificate = webKitSession.openedOnException[site]?.certificate else { return true }
         return await acceptsCertificate(certificate.trust, space: space, problem: certificate.problem)
     }
 
@@ -158,7 +159,7 @@ extension WebKitWebContents {
             let isAccepted = await self.acceptsOutdatedEncryption(space: space, isMainDocument: isMainDocument)
             if isAccepted {
                 let site = Self.trustDecisionKey(host: space.host, port: space.port)
-                self.webKitSession.openedOnException[site, default: OpenedOnException()].usedOutdatedEncryption = true
+                self.webKitSession.openedWithOutdatedEncryption.insert(site)
             }
             decisionHandler(isAccepted)
         }
@@ -235,7 +236,6 @@ extension WebKitWebContents {
 
 struct OpenedOnException {
     var certificate: (problem: CertificateProblem, trust: SecTrust)?
-    var usedOutdatedEncryption = false
 }
 
 struct TrustDecision {

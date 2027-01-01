@@ -29,6 +29,26 @@ final class HistoryStoreWALTests: XCTestCase {
         directory.appendingPathComponent("history.sqlite3-wal", isDirectory: false)
     }
 
+    func testBatchPreservesNewerTitleAndEscapesLiteralHostCharacters() async throws {
+        let store = try HistoryStore(databaseURL: databaseURL)
+        let now = Date()
+        let url = try XCTUnwrap(URL(string: "https://www.a_b.test/path"))
+        let other = try XCTUnwrap(URL(string: "https://www.axb.test/path"))
+        let count = try await store.record(visits: [
+            HistoryVisit(url: url, title: "New", profileID: profile, wasTyped: false, visitedAt: now),
+            HistoryVisit(url: url, title: "Old", profileID: profile, wasTyped: true, visitedAt: now.addingTimeInterval(-1)),
+            HistoryVisit(url: other, title: "Other", profileID: profile, wasTyped: false, visitedAt: now)
+        ])
+        XCTAssertEqual(count, 3)
+        let rows = try await store.search("")
+        XCTAssertEqual(rows.first { $0.url == url }?.title, "New")
+        XCTAssertEqual(rows.first { $0.url == url }?.visitCount, 2)
+        let removed = try await store.deleteEntries(forHost: "a_b.test")
+        XCTAssertEqual(removed, 1)
+        let remaining = try await store.search("")
+        XCTAssertEqual(remaining.map(\.url), [other])
+    }
+
     func test_manyRevisitsToAKnownURLDoNotGrowTheWALWithoutBound() async throws {
         let store = try HistoryStore(databaseURL: databaseURL)
 

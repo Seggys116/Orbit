@@ -120,6 +120,26 @@ struct CommandBarView: View {
 
     private var embedding: Embedding?
 
+    struct OpeningState {
+        var engine: SiteSearchEngine?
+        var query: String
+        var results: [CommandResult]
+    }
+
+    // the overlay re-creates this view on every resize, so the opening list is scored once per presentation
+    final class OpeningSeed {
+        private var cached: (serial: Int, state: OpeningState)?
+
+        func state(for serial: Int, make: () -> OpeningState) -> OpeningState {
+            if let cached, cached.serial == serial { return cached.state }
+            let state = make()
+            cached = (serial, state)
+            return state
+        }
+    }
+
+    @State private var seededSerial: Int?
+
     @Environment(\.colorScheme) private var colorScheme
 
     // seededFrom resolves opening state before first layout so the panel never lays out once at 52pt and then springs to full height once the first result set lands.
@@ -127,13 +147,17 @@ struct CommandBarView: View {
         width: CGFloat = OrbitMetrics.commandBarWidth,
         initialSiteSearchScope: InitialSiteSearchScope? = nil,
         seededFrom env: AppEnvironment? = nil,
+        seed: OpeningSeed? = nil,
         embedding: Embedding? = nil
     ) {
         self.width = width
         self.initialSiteSearchScope = initialSiteSearchScope
         self.embedding = embedding
         guard let env else { return }
-        let opening = Self.openingState(env: env, scope: initialSiteSearchScope)
+        let serial = env.commandBarPresentationSerial
+        let make = { Self.openingState(env: env, scope: initialSiteSearchScope) }
+        let opening = seed?.state(for: serial, make: make) ?? make()
+        _seededSerial = State(initialValue: serial)
         _activeSiteEngine = State(initialValue: opening.engine)
         _query = State(initialValue: opening.query)
         _results = State(initialValue: opening.results)
@@ -142,7 +166,7 @@ struct CommandBarView: View {
     private static func openingState(
         env: AppEnvironment,
         scope: InitialSiteSearchScope?
-    ) -> (engine: SiteSearchEngine?, query: String, results: [CommandResult]) {
+    ) -> OpeningState {
         let chatGPTAvailable = isChatGPTCommandBarAvailable(env)
         let engine = scope?.engine
             ?? (env.commandBarMode == .chatGPT && chatGPTAvailable ? ChatGPTCommandBar.virtualEngine() : nil)
@@ -154,7 +178,7 @@ struct CommandBarView: View {
             isChatGPTCommandBarAvailable: chatGPTAvailable,
             isInstantLinksEnabled: AssistSettings.isInstantLinksEnabled
         )
-        return (engine, query, results)
+        return OpeningState(engine: engine, query: query, results: results)
     }
 
     #if DEBUG
@@ -206,6 +230,9 @@ struct CommandBarView: View {
             .onDisappear {
                 focusClaim?.cancel()
                 focusClaim = nil
+                scoringTask?.cancel()
+                historySearchTask?.cancel()
+                suggestionsTask?.cancel()
             }
     }
 
@@ -431,10 +458,15 @@ struct CommandBarView: View {
         var seeding = Transaction()
         seeding.disablesAnimations = true
         withTransaction(seeding) {
-            activeSiteEngine = initialSiteSearchScope?.engine
+            let engine = initialSiteSearchScope?.engine
                 ?? (mode == .chatGPT && isChatGPTCommandBarAvailable ? ChatGPTCommandBar.virtualEngine() : nil)
-            query = initialSiteSearchScope?.query ?? embedding?.seedQuery ?? mode.initialQuery
-            refreshResults(for: query, fetchSuggestions: mode.ranksOpenTabsFirst && !query.isEmpty, synchronously: true)
+            let text = initialSiteSearchScope?.query ?? embedding?.seedQuery ?? mode.initialQuery
+            let isSeeded = embedding == nil && seededSerial == env.commandBarPresentationSerial
+                && text == query && engine?.id == activeSiteEngine?.id
+            seededSerial = nil
+            activeSiteEngine = engine
+            query = text
+            refreshResults(for: text, fetchSuggestions: mode.ranksOpenTabsFirst && !text.isEmpty, synchronously: true, seeded: isSeeded)
         }
 
         #if DEBUG
@@ -447,7 +479,7 @@ struct CommandBarView: View {
     }
 
     // synchronously: scores on the main actor and publishes before returning. Only for seeding the bar as it opens, where the first list must be in place before layout; every keystroke goes through the background path.
-    private func refreshResults(for text: String, fetchSuggestions: Bool = true, synchronously: Bool = false) {
+    private func refreshResults(for text: String, fetchSuggestions: Bool = true, synchronously: Bool = false, seeded: Bool = false) {
         let token = generation.begin()
         let siteSearch = siteSearchState
         let chatGPTAvailable = isChatGPTCommandBarAvailable
@@ -487,7 +519,7 @@ struct CommandBarView: View {
                 await scoreAndPublish(plan, token: token, text: text)
             }
         } else {
-            publish(CommandBarEngine.results(
+            publish(seeded ? results : CommandBarEngine.results(
                 query: text, mode: mode, env: env, suggestions: suggestions,
                 searchEngine: engine, siteSearch: siteSearch,
                 isChatGPTCommandBarAvailable: chatGPTAvailable, isInstantLinksEnabled: instantLinksEnabled

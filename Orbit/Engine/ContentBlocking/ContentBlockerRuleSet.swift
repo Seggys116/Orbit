@@ -27,7 +27,7 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
     private var cosmeticExceptionsByDomain: [String: [CosmeticFilterRule]] = [:]
     private var genericCosmeticExclusions: [(selector: String, domains: [String])] = []
 
-    private var genericCosmeticDefault: [String] = []
+    var cacheSource: (directory: URL, signature: String)?
     private var cosmeticCache = CosmeticSelectorCache()
     private var parsedCosmeticRules: [CosmeticFilterRule] = []
 
@@ -45,7 +45,14 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
         add(parsed: FilterListParser.parse(listText, listID: listID), listID: listID)
     }
 
+    mutating func reserveCapacity(blocking: Int, exceptions: Int, cosmetic: Int) {
+        self.blocking.reserveCapacity(blocking)
+        self.exceptions.reserveCapacity(exceptions)
+        parsedCosmeticRules.reserveCapacity(cosmetic)
+    }
+
     mutating func add(parsed: FilterListParser.Output, listID: String) {
+        cacheSource = nil
         stats = stats + parsed.stats
         revision = UUID()
         parsedCosmeticRules.append(contentsOf: parsed.cosmetic)
@@ -99,31 +106,38 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
             }
         }
 
-        for rule in parsed.cosmetic {
-            if rule.isException {
-                for domain in rule.includedDomains {
-                    cosmeticExceptionsByDomain[domain, default: []].append(rule)
-                }
-            } else if rule.includedDomains.isEmpty {
-                if rule.excludedDomains.isEmpty {
-                    genericCosmetic.append(rule.selector)
-                } else {
-                    genericCosmeticExclusions.append((rule.selector, rule.excludedDomains))
-                }
+        cosmeticCache = CosmeticSelectorCache()
+        for rule in parsed.cosmetic { indexCosmetic(rule) }
+    }
+
+    private mutating func indexCosmetic(_ rule: CosmeticFilterRule) {
+        if rule.isException {
+            for domain in rule.includedDomains {
+                cosmeticExceptionsByDomain[domain, default: []].append(rule)
+            }
+        } else if rule.includedDomains.isEmpty {
+            if rule.excludedDomains.isEmpty {
+                genericCosmetic.append(rule.selector)
             } else {
-                for domain in rule.includedDomains {
-                    cosmeticByDomain[domain, default: []].append(rule)
-                }
+                genericCosmeticExclusions.append((rule.selector, rule.excludedDomains))
+            }
+        } else {
+            for domain in rule.includedDomains {
+                cosmeticByDomain[domain, default: []].append(rule)
             }
         }
+    }
 
-        genericCosmeticDefault = Self.computeGenericSelectors(
-            generic: genericCosmetic,
-            exclusions: genericCosmeticExclusions,
-            exempted: [],
-            suffixes: []
-        )
-        cosmeticCache = CosmeticSelectorCache()
+    func cosmeticFallback(indices: [Int]) -> ContentBlockerRuleSet? {
+        var fallback = ContentBlockerRuleSet()
+        fallback.revision = revision
+        fallback.cosmeticUnblockRules = cosmeticUnblockRules
+        fallback.cosmeticExceptionsByDomain = cosmeticExceptionsByDomain
+        for index in indices {
+            guard parsedCosmeticRules.indices.contains(index), !parsedCosmeticRules[index].isException else { return nil }
+            fallback.indexCosmetic(parsedCosmeticRules[index])
+        }
+        return fallback
     }
 
     // MARK: - Introspection
@@ -332,29 +346,30 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
 
     public func cosmeticSelectors(forDocumentURL documentURLString: String) -> [String] {
         guard let context = cosmeticContext(forDocumentURL: documentURLString) else { return [] }
-        return cachedSelectors(for: context)
+        return cachedSelectors(for: context, key: cacheKey(for: context))
     }
 
     public func cosmeticStyleSheet(forDocumentURL documentURLString: String) -> String {
         guard let context = cosmeticContext(forDocumentURL: documentURLString) else { return "" }
-        if context.cacheable, let cached = cosmeticCache.styleSheet(forHost: context.host) {
-            return cached
-        }
-        let css = Self.chunkedCSS(cachedSelectors(for: context))
-        if context.cacheable {
-            cosmeticCache.storeStyleSheet(css, forHost: context.host)
-        }
+        let key = cacheKey(for: context)
+        if let key, let cached = cosmeticCache.entry(for: key)?.css { return cached }
+        let css = Self.chunkedCSS(cachedSelectors(for: context, key: key))
+        if let key { cosmeticCache.update(key) { $0.css = css } }
         return css
     }
 
-    private func cachedSelectors(for context: CosmeticContext) -> [String] {
-        if context.cacheable, let cached = cosmeticCache.selectors(forHost: context.host) {
-            return cached
+    private func cacheKey(for context: CosmeticContext) -> String? {
+        guard context.cacheable else { return nil }
+        if context.suffixes.contains(where: { cosmeticByDomain[$0] != nil }) || hasGenericChanges(context) {
+            return context.host
         }
+        return ""
+    }
+
+    private func cachedSelectors(for context: CosmeticContext, key: String?) -> [String] {
+        if let key, let cached = cosmeticCache.entry(for: key)?.selectors { return cached }
         let computed = selectors(for: context)
-        if context.cacheable {
-            cosmeticCache.storeSelectors(computed, forHost: context.host)
-        }
+        if let key { cosmeticCache.update(key) { $0.selectors = computed } }
         return computed
     }
 
@@ -396,43 +411,37 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
     }
 
     private func selectors(for context: CosmeticContext) -> [String] {
-        var selectors: [String] = []
-        var seen = Set<String>()
-
-        if !context.skipGeneric {
-            for selector in genericSelectors(for: context) {
-                if seen.insert(selector).inserted { selectors.append(selector) }
-            }
+        var selectors = context.skipGeneric ? [] : genericSelectors(for: context)
+        guard !context.skipSpecific, context.suffixes.contains(where: { cosmeticByDomain[$0] != nil }) else {
+            return selectors
         }
-        if !context.skipSpecific {
-            for suffix in context.suffixes {
-                for rule in cosmeticByDomain[suffix] ?? [] {
-                    if context.exempted.contains(rule.selector) { continue }
-                    if rule.excludedDomains.contains(where: { context.suffixes.contains($0) }) { continue }
-                    if seen.insert(rule.selector).inserted { selectors.append(rule.selector) }
-                }
+        var seen = Set(selectors)
+        for suffix in context.suffixes {
+            for rule in cosmeticByDomain[suffix] ?? [] {
+                if context.exempted.contains(rule.selector) { continue }
+                if rule.excludedDomains.contains(where: { context.suffixes.contains($0) }) { continue }
+                if seen.insert(rule.selector).inserted { selectors.append(rule.selector) }
             }
         }
         return selectors
     }
 
-    private func genericSelectors(for context: CosmeticContext) -> [String] {
-        let matchesException = !context.exempted.isEmpty
-        let matchesExclusion = genericCosmeticExclusions.contains { entry in
+    private func hasGenericChanges(_ context: CosmeticContext) -> Bool {
+        !context.exempted.isEmpty || genericCosmeticExclusions.contains { entry in
             entry.domains.contains { context.suffixes.contains($0) }
         }
-        guard matchesException || matchesExclusion else { return genericCosmeticDefault }
+    }
 
-        if let cached = cosmeticCache.genericSelectors(forHost: context.host) {
-            return cached
-        }
+    private func genericSelectors(for context: CosmeticContext) -> [String] {
+        let key = hasGenericChanges(context) ? context.host : ""
+        if let cached = cosmeticCache.entry(for: key)?.generic { return cached }
         let computed = Self.computeGenericSelectors(
             generic: genericCosmetic,
             exclusions: genericCosmeticExclusions,
             exempted: context.exempted,
             suffixes: context.suffixes
         )
-        cosmeticCache.storeGenericSelectors(computed, forHost: context.host)
+        cosmeticCache.update(key) { $0.generic = computed }
         return computed
     }
 
@@ -443,7 +452,8 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
         suffixes: [String]
     ) -> [String] {
         var result: [String] = []
-        var seen = Set<String>()
+        result.reserveCapacity(generic.count + exclusions.count)
+        var seen = Set<String>(minimumCapacity: generic.count + exclusions.count)
         for selector in generic where !exempted.contains(selector) {
             if seen.insert(selector).inserted { result.append(selector) }
         }
@@ -472,44 +482,32 @@ nonisolated public struct ContentBlockerRuleSet: Sendable {
     // (the engine's IO thread, or the main actor) asks about a host first.
     private final class CosmeticSelectorCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var genericSelectorsByHost: [String: [String]] = [:]
-        private var selectorsByHost: [String: [String]] = [:]
-        private var styleSheetByHost: [String: String] = [:]
-
-        func genericSelectors(forHost host: String) -> [String]? {
-            lock.lock()
-            defer { lock.unlock() }
-            return genericSelectorsByHost[host]
+        struct Entry {
+            var generic: [String]?
+            var selectors: [String]?
+            var css: String?
         }
 
-        func storeGenericSelectors(_ selectors: [String], forHost host: String) {
-            lock.lock()
-            genericSelectorsByHost[host] = selectors
-            lock.unlock()
+        private var shared = Entry()
+        private var hosts: [String: Entry] = [:]
+        private var order: [String] = []
+
+        func entry(for key: String) -> Entry? {
+            lock.withLock { key.isEmpty ? shared : hosts[key] }
         }
 
-        func selectors(forHost host: String) -> [String]? {
-            lock.lock()
-            defer { lock.unlock() }
-            return selectorsByHost[host]
-        }
-
-        func storeSelectors(_ selectors: [String], forHost host: String) {
-            lock.lock()
-            selectorsByHost[host] = selectors
-            lock.unlock()
-        }
-
-        func styleSheet(forHost host: String) -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            return styleSheetByHost[host]
-        }
-
-        func storeStyleSheet(_ css: String, forHost host: String) {
-            lock.lock()
-            styleSheetByHost[host] = css
-            lock.unlock()
+        func update(_ key: String, _ change: (inout Entry) -> Void) {
+            lock.withLock {
+                if key.isEmpty {
+                    change(&shared)
+                    return
+                }
+                if hosts[key] == nil {
+                    if order.count == 64 { hosts.removeValue(forKey: order.removeFirst()) }
+                    order.append(key)
+                }
+                change(&hosts[key, default: Entry()])
+            }
         }
     }
 

@@ -1880,15 +1880,10 @@ enum ChromeAPIWrapperScript {
             deliver(message, normalized, sendResponse);
           }
           if (tabNumberByID[webKitId] != null) {
-            var mapped = tabNumberByID[webKitId];
-            if (!tab.url) { finish(mapped); return true; }
-            numberForURL(tab.url, webKitId).then(finish, function () { finish(mapped); });
+            finish(tabNumberByID[webKitId]);
             return true;
           }
-          tabNumberFor(webKitId, 0, true).then(function (number) {
-            if (!tab.url) { finish(number); return; }
-            numberForURL(tab.url, webKitId).then(finish, function () { finish(number); });
-          }, function () { deliver(message, normalized, sendResponse); });
+          tabNumberFor(webKitId, 0, true).then(finish, function () { deliver(message, normalized, sendResponse); });
           return true;
         }
         rt.onMessage.addListener = function (listener) {

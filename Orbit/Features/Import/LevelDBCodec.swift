@@ -2,7 +2,7 @@
 
 import Foundation
 
-enum LevelDBFormat {
+nonisolated enum LevelDBFormat {
     static let tableMagic: UInt64 = 0xdb47_7524_8b80_fb57
     static let footerLength = 48
     static let blockTrailerLength = 5
@@ -30,7 +30,7 @@ enum LevelDBFormat {
     }
 }
 
-struct RawCursor {
+nonisolated struct RawCursor {
     let buffer: UnsafeRawBufferPointer
     var offset: Int
     let end: Int
@@ -95,7 +95,7 @@ struct RawCursor {
     }
 }
 
-enum Varint {
+nonisolated enum Varint {
     static func append(_ value: UInt64, to bytes: inout [UInt8]) {
         var remaining = value
         while remaining >= 0x80 {
@@ -112,7 +112,7 @@ enum Varint {
 }
 
 /// Castagnoli CRC, masked the way LevelDB masks it in a record header.
-enum CRC32C {
+nonisolated enum CRC32C {
     private static let table: [UInt32] = {
         var table = [UInt32](repeating: 0, count: 256)
         for index in 0..<256 {
@@ -139,7 +139,7 @@ enum CRC32C {
 }
 
 /// Decompressor only: nothing Orbit writes is compressed.
-enum Snappy {
+nonisolated enum Snappy {
 
     static func decompress(_ buffer: UnsafeRawBufferPointer, range: Range<Int>) -> [UInt8]? {
         var cursor = RawCursor(buffer, offset: range.lowerBound, end: range.upperBound)

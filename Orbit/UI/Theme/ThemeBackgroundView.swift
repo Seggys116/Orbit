@@ -79,12 +79,24 @@ struct ThemeBackgroundView: View {
     private func layer(for theme: SpaceTheme) -> some View {
         ZStack {
             ThemePaintView(theme: theme, colorScheme: colorScheme)
-                .blur(radius: CGFloat(blur * 46))
+                .modifier(ThemeSoftening(blur: blur))
             GrainOverlay(
                 opacity: theme.grain,
                 isDarkSurface: theme.isDarkSurface(for: colorScheme),
                 isOverOpaqueSurface: theme.paintsOpaqueSurface(blur: blur)
             )
+        }
+    }
+}
+
+private struct ThemeSoftening: ViewModifier {
+    var blur: Double
+
+    func body(content: Content) -> some View {
+        if blur > 0.001 {
+            content.blur(radius: CGFloat(blur * 46))
+        } else {
+            content
         }
     }
 }

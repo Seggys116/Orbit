@@ -2,7 +2,7 @@ import Foundation
 
 // Filter-list regex bodies are third-party downloads, so a hostile list could ship a
 // catastrophic-backtracking pattern. Rejects those shapes before NSRegularExpression.
-enum FilterRegexBounds {
+nonisolated enum FilterRegexBounds {
     static let maxPatternLength = 2048
     static let maxGroupDepth = 32
     static let maxExplicitRepetition = 1000

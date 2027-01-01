@@ -126,6 +126,7 @@ enum AppJourneyProbe {
             var loading = false
             let full = WindowPixelCapture.image(of: window)
             for id in visibleTabs() {
+                if let tab = host.tab(id), OrbitScheme.parse(tab.url).isNative { continue }
                 guard let contents = host.webContents[id] else { found.append("a shown tab has no page"); continue }
                 if contents.navigationState.isLoading { loading = true; continue }
                 let view = contents.view

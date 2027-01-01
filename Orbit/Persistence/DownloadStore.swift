@@ -81,7 +81,22 @@ nonisolated public struct DownloadActivity: Equatable, Sendable {
 @Observable
 public final class DownloadStore {
 
-    public private(set) var downloads: [DownloadItem] = []
+    public private(set) var downloads: [DownloadItem] = [] {
+        didSet { mergedDownloads = nil }
+    }
+
+    private nonisolated struct Destination: Hashable, Sendable {
+        let id: UUID
+        let url: URL
+
+        init(_ item: DownloadItem) {
+            id = item.id
+            url = item.destinationURL
+        }
+    }
+
+    @ObservationIgnored private var paths: [Destination: String] = [:]
+    @ObservationIgnored private var mergedDownloads: (revision: Int, items: [DownloadItem])?
 
     /// Updated only when it changes, so a view reading it is not redrawn for every byte of a download.
     public private(set) var activity = DownloadActivity()
@@ -120,32 +135,56 @@ public final class DownloadStore {
         if !backfillAPIIDsOnLoad(), file.isLegacyShape {
             saveNowIgnoringFailure()
         }
-        verifyFilesExistOnLoad()
-        reindex()
+        reindex(resolvingPaths: false)
         refreshActivity()
+        let indexed = folderIndex != nil
+        if !downloads.isEmpty, indexed || downloads.contains(where: { $0.state == .completed }) {
+            let verification = Task { [weak self, downloads] in
+                let result = await Self.verifyFilesExistOnLoad(downloads, indexed: indexed)
+                guard let self else { return }
+                for (key, path) in result.paths where self.paths[key] == nil {
+                    guard let index = self.indexByID[key.id], self.downloads[index].destinationURL == key.url else { continue }
+                    self.paths[key] = path
+                }
+                self.applyMissingFiles(result.missing)
+            }
+            folderIndex?.initialPathResolution = verification
+        }
     }
 
     public nonisolated static var defaultFileURL: URL { OrbitDataRoot.processDefault.downloadsFile }
 
     // Scanned files are already symlink-resolved; a tracked destination may not be, so it is resolved here and then standardized the same way.
-    private static func canonicalPath(_ url: URL) -> String {
-        guard let resolved = realpath(url.path, nil) else { return url.standardizedFileURL.path }
+    private nonisolated static func canonicalPath(_ url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else {
+            return url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).standardizedFileURL.path
+        }
         defer { free(resolved) }
         return URL(fileURLWithPath: String(cString: resolved)).standardizedFileURL.path
     }
 
     public var allDownloads: [DownloadItem] {
         guard let folderIndex, !folderIndex.items.isEmpty else { return downloads }
-        let trackedPaths = Set(downloads.map { Self.canonicalPath($0.destinationURL) })
+        access(keyPath: \.downloads)
+        if let mergedDownloads, mergedDownloads.revision == folderIndex.revision { return mergedDownloads.items }
+        let trackedPaths = Set(downloads.map { item in
+            if let cached = paths[Destination(item)] { return cached }
+            return item.destinationURL.standardizedFileURL.path
+        })
         let folderOnly = folderIndex.items.filter { !trackedPaths.contains($0.destinationURL.standardizedFileURL.path) }
-        guard !folderOnly.isEmpty else { return downloads }
-        return (downloads + folderOnly)
+        guard !folderOnly.isEmpty else {
+            mergedDownloads = (folderIndex.revision, downloads)
+            return downloads
+        }
+        let result = (downloads + folderOnly)
             .enumerated()
             .sorted { lhs, rhs in
                 if lhs.element.startedAt != rhs.element.startedAt { return lhs.element.startedAt > rhs.element.startedAt }
                 return lhs.offset < rhs.offset
             }
             .map(\.element)
+        mergedDownloads = (folderIndex.revision, result)
+        return result
     }
 
     public func item(id: UUID) -> DownloadItem? {
@@ -317,6 +356,7 @@ public final class DownloadStore {
         guard !downloads.isEmpty else { return }
         downloads.removeAll()
         indexByID.removeAll()
+        paths.removeAll()
         refreshActivity()
         persist()
     }
@@ -343,7 +383,9 @@ public final class DownloadStore {
         } catch {
             return nil
         }
+        paths[Destination(downloads[index])] = nil
         downloads[index].destinationURL = target
+        if folderIndex != nil { paths[Destination(downloads[index])] = Self.canonicalPath(target) }
         persist()
         return target
     }
@@ -430,22 +472,43 @@ public final class DownloadStore {
     }
 
     /// First match wins, matching `firstIndex`.
-    private func reindex() {
+    private func reindex(resolvingPaths: Bool = true) {
         var index: [UUID: Int] = [:]
         index.reserveCapacity(downloads.count)
         for (offset, item) in downloads.enumerated() where index[item.id] == nil {
             index[item.id] = offset
         }
         indexByID = index
+        guard resolvingPaths, folderIndex != nil else { return }
+        var current: [Destination: String] = [:]
+        current.reserveCapacity(downloads.count)
+        for item in downloads {
+            let key = Destination(item)
+            current[key] = paths[key] ?? Self.canonicalPath(item.destinationURL)
+        }
+        paths = current
     }
 
-    private func verifyFilesExistOnLoad() {
-        var changed = false
-        for index in downloads.indices where downloads[index].state == .completed {
-            if !FileManager.default.fileExists(atPath: downloads[index].destinationURL.path) {
-                downloads[index].state = .interrupted
-                changed = true
+    @concurrent private nonisolated static func verifyFilesExistOnLoad(
+        _ downloads: [DownloadItem], indexed: Bool
+    ) async -> (missing: [DownloadItem], paths: [Destination: String]) {
+        var missing: [DownloadItem] = []
+        var paths: [Destination: String] = [:]
+        for item in downloads {
+            if indexed { paths[Destination(item)] = canonicalPath(item.destinationURL) }
+            if item.state == .completed, !FileManager.default.fileExists(atPath: item.destinationURL.path) {
+                missing.append(item)
             }
+        }
+        return (missing, paths)
+    }
+
+    private func applyMissingFiles(_ missing: [DownloadItem]) {
+        var changed = false
+        for item in missing {
+            guard let index = indexOfDownload(item.id), downloads[index] == item else { continue }
+            downloads[index].state = .interrupted
+            changed = true
         }
         if changed { persist() }
     }

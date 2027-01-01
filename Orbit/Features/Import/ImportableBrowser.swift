@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Which browsers Orbit can read
 
-public enum ImportableBrowser: String, CaseIterable, Identifiable, Sendable {
+nonisolated public enum ImportableBrowser: String, CaseIterable, Identifiable, Sendable {
     case safari
     case chrome
     case brave
@@ -103,7 +103,7 @@ public enum ImportableBrowser: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - What comes out
 
-public struct ImportedBookmark: Sendable, Hashable {
+nonisolated public struct ImportedBookmark: Sendable, Hashable {
     public var title: String
     public var url: URL
 
@@ -113,7 +113,7 @@ public struct ImportedBookmark: Sendable, Hashable {
     }
 }
 
-public struct ImportedBookmarkFolder: Sendable, Hashable {
+nonisolated public struct ImportedBookmarkFolder: Sendable, Hashable {
     public var name: String
     public var bookmarks: [ImportedBookmark]
     public var subfolders: [ImportedBookmarkFolder]
@@ -149,7 +149,7 @@ public struct ImportedBookmarkFolder: Sendable, Hashable {
     }
 }
 
-public struct ImportedVisit: Sendable, Hashable {
+nonisolated public struct ImportedVisit: Sendable, Hashable {
     public var url: URL
     public var title: String
     public var visitedAt: Date
@@ -165,7 +165,7 @@ public struct ImportedVisit: Sendable, Hashable {
     }
 }
 
-public struct BrowserImportPayload: Sendable {
+nonisolated public struct BrowserImportPayload: Sendable {
     public var browser: ImportableBrowser
     public var bookmarkRoot: ImportedBookmarkFolder
     public var visits: [ImportedVisit]
@@ -186,7 +186,7 @@ public struct BrowserImportPayload: Sendable {
 
 // MARK: - Errors
 
-public enum BrowserImportError: Error, LocalizedError, Sendable {
+nonisolated public enum BrowserImportError: Error, LocalizedError, Sendable {
     case notInstalled(ImportableBrowser)
     case permissionDenied(ImportableBrowser, path: String)
     case unreadable(ImportableBrowser, reason: String)

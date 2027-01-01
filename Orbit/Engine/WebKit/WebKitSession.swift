@@ -13,6 +13,7 @@ final class WebKitSession: EngineSession {
     private let attachedViews = NSHashTable<WKWebView>.weakObjects()
     /// Sites with connections a certificate exception let WebKit open. It may hold one open and never ask about it again.
     var openedOnException: [String: OpenedOnException] = [:]
+    var openedWithOutdatedEncryption = Set<String>()
 
     // nil for a non-persistent session: its decisions live and die in memory.
     let contentSettingsFileURL: URL?
@@ -69,7 +70,35 @@ final class WebKitSession: EngineSession {
 
     /// document.cookie changes the store without going through chrome.cookies.set.
     var onCookieChanged: (@MainActor (HTTPCookie, Bool) -> Void)?
-    private var knownCookies: [String: HTTPCookie] = [:]
+    private struct CookieSnapshot {
+        let cookie: HTTPCookie
+        let value: String
+        let expiry: Date?
+        let secure: Bool
+        let httpOnly: Bool
+        let sessionOnly: Bool
+        let sameSite: HTTPCookieStringPolicy?
+
+        init(_ cookie: HTTPCookie) {
+            self.cookie = cookie
+            value = cookie.value
+            expiry = cookie.expiresDate
+            secure = cookie.isSecure
+            httpOnly = cookie.isHTTPOnly
+            sessionOnly = cookie.isSessionOnly
+            sameSite = cookie.sameSitePolicy
+        }
+
+        func matches(_ other: CookieSnapshot) -> Bool {
+            value == other.value && expiry == other.expiry && secure == other.secure &&
+                httpOnly == other.httpOnly && sessionOnly == other.sessionOnly && sameSite == other.sameSite
+        }
+    }
+
+    private var knownCookies: [String: [CookieSnapshot]] = [:]
+    /// The page's script and the store sweep both see a `document.cookie` write; whichever comes second is dropped.
+    private var unpairedCookieReports: [String: (fromPage: Bool, at: ContinuousClock.Instant)] = [:]
+    private static let cookieEchoWindow: Duration = .seconds(2)
     private var cookieObserver: CookieStoreObserver?
     private var cookieWatchStarted = false
     private var cookieWatchGeneration = 0
@@ -86,7 +115,7 @@ final class WebKitSession: EngineSession {
         store.getAllCookies { [weak self] cookies in
             Task { @MainActor in
                 guard let self, self.cookieWatchGeneration == generation, self.cookieWatchStarted else { return }
-                self.knownCookies = Self.indexCookies(cookies)
+                self.knownCookies = Self.snapshots(cookies)
                 let observer = CookieStoreObserver(session: self)
                 self.cookieObserver = observer
                 store.add(observer)
@@ -103,9 +132,10 @@ final class WebKitSession: EngineSession {
         if let observer = cookieObserver { dataStore.httpCookieStore.remove(observer) }
         cookieObserver = nil
         knownCookies = [:]
+        unpairedCookieReports = [:]
     }
 
-    // one store read at a time, repeated while reads still find changes, so a burst costs a few reads, not one per change
+    // only notifications received during a read or its cooldown require another sweep
     fileprivate func cookiesMayHaveChanged() {
         guard cookieWatchStarted else { return }
         guard !cookieFetchInFlight else {
@@ -117,11 +147,11 @@ final class WebKitSession: EngineSession {
         dataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             Task { @MainActor in
                 guard let self, self.cookieWatchGeneration == generation else { return }
-                let changed = self.noteCookies(cookies)
+                self.noteCookies(cookies)
                 try? await Task.sleep(for: Self.cookieReadSpacing)
                 guard self.cookieWatchGeneration == generation else { return }
                 self.cookieFetchInFlight = false
-                if self.cookieFetchDirty || changed {
+                if self.cookieFetchDirty {
                     self.cookieFetchDirty = false
                     self.cookiesMayHaveChanged()
                 }
@@ -134,21 +164,57 @@ final class WebKitSession: EngineSession {
     @discardableResult
     fileprivate func noteCookies(_ cookies: [HTTPCookie]) -> Bool {
         var changed = false
-        var next: [String: HTTPCookie] = [:]
-        for cookie in cookies {
-            let key = Self.cookieKey(cookie)
-            next[key] = cookie
-            if knownCookies[key] == nil {
+        let next = Self.snapshots(cookies)
+        for (key, held) in next {
+            let known = knownCookies[key] ?? []
+            for snapshot in held where !known.contains(where: snapshot.matches) {
                 changed = true
-                onCookieChanged?(cookie, false)
+                reportCookie(snapshot.cookie, removed: false, fromPage: false)
             }
         }
-        for (key, cookie) in knownCookies where next[key] == nil {
+        for (key, held) in knownCookies where next[key] == nil {
+            guard let gone = held.last else { continue }
             changed = true
-            onCookieChanged?(cookie, true)
+            reportCookie(gone.cookie, removed: true, fromPage: false)
         }
         knownCookies = next
         return changed
+    }
+
+    // one key can hold several cookies and the store lists them in no fixed order, so each is compared with all of them
+    private static func snapshots(_ cookies: [HTTPCookie]) -> [String: [CookieSnapshot]] {
+        groupCookies(cookies).mapValues { $0.map(CookieSnapshot.init) }
+    }
+
+    private static func groupCookies(_ cookies: [HTTPCookie]) -> [String: [HTTPCookie]] {
+        var result = [String: [HTTPCookie]](minimumCapacity: cookies.count)
+        for cookie in cookies { result[cookieKey(cookie), default: []].append(cookie) }
+        return result
+    }
+
+    /// A `document.cookie` write, as the page's own script saw it.
+    func notePageCookieWrite(_ cookie: HTTPCookie) {
+        // an expiry in the past is a removal, which only the sweep can tell
+        if cookieWatchStarted, let expires = cookie.expiresDate, expires <= Date() { return }
+        reportCookie(cookie, removed: false, fromPage: true)
+    }
+
+    private func reportCookie(_ cookie: HTTPCookie, removed: Bool, fromPage: Bool) {
+        if !removed {
+            let now = ContinuousClock.now
+            // the script and the store disagree on the leading dot and the default path
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let key = "\(cookie.name)|\(domain)|\(cookie.value)"
+            if let earlier = unpairedCookieReports[key], earlier.fromPage != fromPage, now - earlier.at < Self.cookieEchoWindow {
+                unpairedCookieReports[key] = nil
+                return
+            }
+            if unpairedCookieReports.count >= 512 {
+                unpairedCookieReports = unpairedCookieReports.filter { now - $0.value.at < Self.cookieEchoWindow }
+            }
+            unpairedCookieReports[key] = (fromPage, now)
+        }
+        onCookieChanged?(cookie, removed)
     }
 
     private static func cookieKey(_ cookie: HTTPCookie) -> String {
@@ -160,7 +226,7 @@ final class WebKitSession: EngineSession {
     /// ordinary data. This once used `Dictionary(uniqueKeysWithValues:)`, which traps on a repeated key and
     /// crashed the app at launch for any profile whose store held such a pair.
     static func indexCookies(_ cookies: [HTTPCookie]) -> [String: HTTPCookie] {
-        Dictionary(cookies.map { (cookieKey($0), $0) }, uniquingKeysWith: { _, latest in latest })
+        groupCookies(cookies).compactMapValues(\.last)
     }
 
     func cookies(for url: URL) async -> [HTTPCookie] {

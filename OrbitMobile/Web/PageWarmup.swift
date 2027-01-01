@@ -7,10 +7,26 @@ import WebKit
 final class PageWarmup {
     private weak var registry: WebTabRegistry?
     private var run: Task<Void, Never>?
-    private var warmed = 0
+    private var warmedTabIDs: Set<TabID> = []
+    private var recentStarts: [ContinuousClock.Instant] = []
     private static let settle: Duration = .milliseconds(900)
     private static let perPage: Duration = .seconds(10)
-    private static let sessionLimit = 12
+    private static let warmLimit = 12
+    private static let rateWindow: Duration = .seconds(300)
+    private static var latestPath: NWPath?
+    private static var waitingForPath: [CheckedContinuation<NWPath, Never>] = []
+    private static let monitor: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            Task { @MainActor in
+                latestPath = path
+                for waiter in waitingForPath { waiter.resume(returning: path) }
+                waitingForPath.removeAll()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "orbit.warmup-path", qos: .utility))
+        return monitor
+    }()
 
     init(registry: WebTabRegistry) {
         self.registry = registry
@@ -18,20 +34,29 @@ final class PageWarmup {
 
     // restarts after every page the person opens; one still running gives way to the newer choice.
     func scheduleAround(_ browser: MobileBrowser) {
-        guard warmed < Self.sessionLimit else { return }
         run?.cancel()
+        guard hasBudget else { return }
         run = Task { [weak self, weak browser] in
             try? await Task.sleep(for: Self.settle, tolerance: .milliseconds(300))
             guard !Task.isCancelled, let self, let browser, let reach = await Self.reach() else { return }
-            for candidate in browser.likelyNextTabs(limit: reach).map(\.id) {
-                guard !Task.isCancelled, UIApplication.shared.applicationState == .active, warmed < Self.sessionLimit else { return }
+            for (index, candidate) in browser.likelyNextTabs(limit: reach).map(\.id).enumerated() {
+                guard !Task.isCancelled, UIApplication.shared.applicationState == .active, hasBudget,
+                      let currentReach = await Self.reach(), index < currentReach, !Task.isCancelled else { return }
                 // each page takes a while, so the tab may have closed since the list was made.
                 guard let tab = browser.store.tab(candidate), tab.section != .archived,
                       registry?.existing(candidate) == nil, let live = browser.warmPage(tab) else { continue }
-                warmed += 1
+                warmedTabIDs.insert(candidate)
+                recentStarts.append(.now)
                 await finish(live)
             }
         }
+    }
+
+    private var hasBudget: Bool {
+        warmedTabIDs = warmedTabIDs.filter { registry?.existing($0)?.isWarming == true }
+        let cutoff = ContinuousClock.now - Self.rateWindow
+        recentStarts.removeAll { $0 < cutoff }
+        return warmedTabIDs.count < Self.warmLimit && recentStarts.count < Self.warmLimit
     }
 
     func stop() {
@@ -56,16 +81,8 @@ final class PageWarmup {
     }
 
     private static func currentPath() async -> NWPath {
-        let monitor = NWPathMonitor()
-        defer { monitor.cancel() }
-        return await withCheckedContinuation { continuation in
-            nonisolated(unsafe) var answered = false
-            monitor.pathUpdateHandler = { path in
-                guard !answered else { return }
-                answered = true
-                continuation.resume(returning: path)
-            }
-            monitor.start(queue: DispatchQueue(label: "orbit.warmup-path"))
-        }
+        if let latestPath { return latestPath }
+        _ = monitor
+        return await withCheckedContinuation { waitingForPath.append($0) }
     }
 }

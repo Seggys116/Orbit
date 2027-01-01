@@ -845,10 +845,19 @@ public enum SyncRecordMapping {
     }
 
     public static func easelRecord(from easel: Easel, images: [String: Data] = [:], existing: CKRecord?) -> CKRecord? {
-        let (legacyItems, omitted) = legacyItems(of: easel.items)
+        let itemsData: Data
+        let omitted: [UUID]
+        if let encoded = try? JSONEncoder.orbitSync.encode(easel.items), encoded.count <= easelLegacyItemsLimit {
+            itemsData = encoded
+            omitted = []
+        } else {
+            let legacy = limitedItems(easel.items)
+            guard let encoded = try? JSONEncoder.orbitSync.encode(legacy.items) else { return nil }
+            itemsData = encoded
+            omitted = legacy.omitted
+        }
         let document = EaselSyncDocument(easel: easel, images: images, legacyOmittedIDs: omitted)
-        guard let itemsData = try? JSONEncoder.orbitSync.encode(legacyItems),
-              let documentData = try? JSONEncoder.orbitSync.encode(document),
+        guard let documentData = try? JSONEncoder.orbitSync.encode(document),
               let assetURL = try? writeAssetFile(documentData, prefix: "easel-\(easel.id.uuidString)")
         else { return nil }
         let record = existing ?? CKRecord(recordType: SyncRecordType.easel, recordID: CloudSyncEngine.recordID(SyncRecordType.easel, name: easel.id.uuidString))
@@ -866,6 +875,13 @@ public enum SyncRecordMapping {
 
     // the items an older build can read inline, in order, while they fit one record
     static func legacyItems(of items: [EaselItem]) -> (items: [EaselItem], omitted: [UUID]) {
+        if let encoded = try? JSONEncoder.orbitSync.encode(items), encoded.count <= easelLegacyItemsLimit {
+            return (items, [])
+        }
+        return limitedItems(items)
+    }
+
+    private static func limitedItems(_ items: [EaselItem]) -> (items: [EaselItem], omitted: [UUID]) {
         var kept: [EaselItem] = []
         var omitted: [UUID] = []
         var size = 2

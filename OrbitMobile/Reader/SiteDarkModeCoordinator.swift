@@ -24,13 +24,30 @@ final class SiteDarkModeCoordinator {
 
     private static let frameMessageName = "orbitDarkModeFrame"
     private static let maximumFrames = 64
-    // each frame reports itself at document start, so a live change can reach it too.
-    private static let frameScript = "(function(){try{window.webkit.messageHandlers.\(frameMessageName).postMessage({type:'frame'})}catch(e){}})();"
+    // each frame reports itself so a live change can reach it too: a web frame at document start, a blank or generated
+    // one once something is put in it, so the empty ones pages create by the dozen send nothing.
+    private static let frameScript = """
+    (function(){
+    if(window===window.top)return;
+    var id=window.__orbitFrameID||(window.__orbitFrameID=Math.random().toString(36).slice(2));
+    function report(){try{window.webkit.messageHandlers.\(frameMessageName).postMessage({type:'frame',id:id})}catch(e){}}
+    if(/^https?:$/.test(location.protocol)){report();return}
+    function filled(){return !!(document.body&&document.body.firstChild)}
+    if(filled()){report();return}
+    var watcher=new MutationObserver(function(){if(filled()){watcher.disconnect();report()}});
+    watcher.observe(document,{childList:true,subtree:true});
+    })();
+    """
+
+    private struct Frame {
+        let id: String
+        let info: WKFrameInfo
+    }
 
     weak var registry: WebTabRegistry?
     private var installed: [TabID: Installed] = [:]
     private var tracking: [TabID: FrameTracking] = [:]
-    private var frames: [TabID: [WKFrameInfo]] = [:]
+    private var frames: [TabID: [Frame]] = [:]
     private var fixupTasks: [TabID: Task<Void, Never>] = [:]
     private var observer: (any NSObjectProtocol)?
 
@@ -80,11 +97,12 @@ final class SiteDarkModeCoordinator {
         tracking[tabID] = FrameTracking(controller: controller, handler: handler)
     }
 
-    fileprivate func noteFrame(_ info: WKFrameInfo, tabID: TabID) {
+    fileprivate func noteFrame(_ info: WKFrameInfo, id: String, tabID: TabID) {
         guard !info.isMainFrame else { return }
         var known = frames[tabID] ?? []
+        known.removeAll { $0.id == id }
         if known.count >= Self.maximumFrames { known.removeFirst() }
-        known.append(info)
+        known.append(Frame(id: id, info: info))
         frames[tabID] = known
     }
 
@@ -207,7 +225,7 @@ final class SiteDarkModeCoordinator {
             tab.webView.evaluateJavaScript(script, in: nil, in: Self.world) { _ in }
         }
         for frame in frames[tab.id] ?? [] {
-            tab.webView.evaluateJavaScript(script, in: frame, in: Self.world) { _ in }
+            tab.webView.evaluateJavaScript(script, in: frame.info, in: Self.world) { _ in }
         }
     }
 
@@ -237,7 +255,8 @@ final class DarkModeFrameHandler: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard (message.body as? [String: Any])?["type"] as? String == "frame" else { return }
-        coordinator?.noteFrame(message.frameInfo, tabID: tabID)
+        guard let body = message.body as? [String: Any], body["type"] as? String == "frame",
+              let id = body["id"] as? String else { return }
+        coordinator?.noteFrame(message.frameInfo, id: id, tabID: tabID)
     }
 }

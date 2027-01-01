@@ -64,6 +64,26 @@ final class WebKitExtensionStorageAreasLiveTests: XCTestCase {
             });
             return true;
           }
+          if (message === 'stalled-read') {
+            chrome.storage.local.set({ orbitStalledMarker: 'orbit-stalled-value' }, function () {
+              setTimeout(function () {
+                chrome.storage.local.get(['orbitStalledMarker'], function (result) {
+                  globalThis.stalledAnswer = result.orbitStalledMarker || 'missing';
+                  chrome.storage.local.set({ orbitFromCallback: 'written' }, function () {
+                    chrome.storage.local.get(['orbitFromCallback'], function (next) {
+                      globalThis.stalledAnswer += ',' + (next.orbitFromCallback || 'missing');
+                    });
+                  });
+                });
+              }, 1500);
+              sendResponse('armed');
+            });
+            return true;
+          }
+          if (message === 'stalled-result') {
+            setTimeout(function () { sendResponse(String(globalThis.stalledAnswer)); }, 500);
+            return true;
+          }
           if (message === 'sync-read-local') {
             chrome.storage.local.get(['orbitSyncMarker'], function (result) {
               done(sendResponse)(result.orbitSyncMarker || 'missing');
@@ -180,5 +200,24 @@ final class WebKitExtensionStorageAreasLiveTests: XCTestCase {
                 "a chrome.storage.sync value did not survive the extension being unloaded and reloaded -- the area is not persistent"
             )
         }
+    }
+
+    func testAReadMadeWhileTheAppIsStalledStillAnswersWithWhatWasSaved() throws {
+        try WebKitLiveEngineHost.runLive {
+            let engine = await WebKitLiveEngineHost.sharedEngine()
+            let directory = try self.writeStorageAreasExtension(named: "Orbit Storage Stalled Read Test")
+            let loaded = try await engine.loadExtension(at: directory, session: engine.defaultSession)
+            defer { engine.unloadExtension(id: loaded.id, session: engine.defaultSession) }
+
+            let armed = try await self.ask("stalled-read", extensionID: loaded.id, engine: engine)
+            XCTAssertEqual(armed.answer, "armed")
+            Self.stallMainThread(seconds: 4)
+            let result = try await self.ask("stalled-result", extensionID: loaded.id, engine: engine)
+            XCTAssertEqual(result.answer, "orbit-stalled-value,written")
+        }
+    }
+
+    private static func stallMainThread(seconds: TimeInterval) {
+        Thread.sleep(forTimeInterval: seconds)
     }
 }

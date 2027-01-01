@@ -116,11 +116,17 @@ final class LibraryStateBridge {
             lastPassResolvedKinds += 1
         }
         if force || seenStateNotes != state.notes || seenNoteRevision != notes.revision {
+            let editTime: (Note) -> Date = {
+                source?.libraryEditTime(forRecordName: $0.id.uuidString, claimed: $0.updatedAt) ?? $0.updatedAt
+            }
+            let documents = agreedNotes == nil && !force
+                ? notes.initialDocuments(matching: state.notes, editTime: editTime)
+                : notes.allNotes()
             let result = Self.resolve(
-                state: state.notes, store: notes.allNotes(), agreed: agreedNotes, unreadable: notes.unreadableNoteIDs,
+                state: state.notes, store: documents, agreed: agreedNotes, unreadable: notes.unreadableNoteIDs,
                 storeDeletion: notes.deletionDate(of:), stateDeletion: deletion,
                 contentHash: CloudSyncEngine.libraryContentHash(of:),
-                stateEditTime: { source?.libraryEditTime(forRecordName: $0.id.uuidString, claimed: $0.updatedAt) ?? $0.updatedAt },
+                stateEditTime: editTime,
                 updatedAt: \.updatedAt
             )
             for change in result.storeChanges {
@@ -135,11 +141,17 @@ final class LibraryStateBridge {
             lastPassResolvedKinds += 1
         }
         if force || seenStateEasels != state.easels || seenEaselRevision != easels.revision {
+            let editTime: (Easel) -> Date = {
+                source?.libraryEditTime(forRecordName: $0.id.uuidString, claimed: $0.updatedAt) ?? $0.updatedAt
+            }
+            let documents = agreedEasels == nil && !force
+                ? easels.initialDocuments(matching: state.easels, editTime: editTime)
+                : easels.allEasels()
             let result = Self.resolve(
-                state: state.easels, store: easels.allEasels(), agreed: agreedEasels, unreadable: easels.unreadableEaselIDs,
+                state: state.easels, store: documents, agreed: agreedEasels, unreadable: easels.unreadableEaselIDs,
                 storeDeletion: easels.deletionDate(of:), stateDeletion: deletion,
                 contentHash: CloudSyncEngine.libraryContentHash(of:),
-                stateEditTime: { source?.libraryEditTime(forRecordName: $0.id.uuidString, claimed: $0.updatedAt) ?? $0.updatedAt },
+                stateEditTime: editTime,
                 updatedAt: \.updatedAt
             )
             for change in result.storeChanges {
@@ -306,7 +318,7 @@ final class LibraryStateBridge {
 
     private func observeState() {
         withObservationTracking {
-            _ = store.state
+            _ = store.libraryRevision
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }

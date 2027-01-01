@@ -16,9 +16,9 @@ final class CameraControlSettings {
 
     private(set) var isEnabled: Bool
     private(set) var isDenied = false
-    private(set) var isSupported: Bool
+    private(set) var isSupported = false
     // how many controls the system's chooser takes; a device without the button reports none.
-    let controlLimit: Int
+    private(set) var controlLimit = 4
     @ObservationIgnored private var isPosed = false
 
     var configuration: CameraControlConfiguration {
@@ -33,14 +33,30 @@ final class CameraControlSettings {
     }
 
     private init() {
-        let session = AVCaptureSession()
-        isSupported = session.supportsControls
-        controlLimit = session.maxControlsCount > 0 ? session.maxControlsCount : 4
         isEnabled = OrbitDefaults.standard.bool(forKey: Key.isEnabled)
         configuration = OrbitDefaults.standard.data(forKey: Key.configuration)
             .flatMap { try? JSONDecoder().decode(CameraControlConfiguration.self, from: $0) } ?? CameraControlConfiguration()
         lastAction = OrbitDefaults.standard.string(forKey: Key.lastAction).flatMap(CameraControlAction.init(rawValue:))
         refreshPermission()
+        if isEnabled {
+            apply(Self.probe())
+        } else {
+            let probe = Task.detached(priority: .utility) { Self.probe() }
+            Task { [weak self] in
+                let result = await probe.value
+                self?.apply(result)
+            }
+        }
+    }
+
+    private nonisolated static func probe() -> (supported: Bool, limit: Int) {
+        let session = AVCaptureSession()
+        return (session.supportsControls, session.maxControlsCount)
+    }
+
+    private func apply(_ result: (supported: Bool, limit: Int)) {
+        controlLimit = result.limit > 0 ? result.limit : 4
+        if !isPosed { isSupported = result.supported }
     }
 
     func refreshPermission() {
@@ -60,6 +76,7 @@ final class CameraControlSettings {
 
     // `-OrbitCameraControl YES` in the demo build: the simulator has neither the button nor a camera. nothing is saved.
     func poseForDemo() {
+        apply(Self.probe())
         isPosed = true
         isSupported = true
         isEnabled = true

@@ -20,7 +20,7 @@ import Foundation
 
 // MARK: - Payload
 
-public struct ArcImportPayload: Sendable {
+nonisolated public struct ArcImportPayload: Sendable {
     public var sidebar: ArcSidebarDocument
     public var archived: [ArcArchivedTab]
     public var visits: [ImportedVisit]
@@ -60,7 +60,7 @@ public struct ArcImportPayload: Sendable {
 
 // MARK: - Reader
 
-public enum ArcImportReader {
+nonisolated public enum ArcImportReader {
 
     public static func dataDirectory(homeDirectory: URL) -> URL {
         homeDirectory.appendingPathComponent("Library/Application Support/Arc", isDirectory: true)

@@ -59,7 +59,7 @@ struct SpacesSettingsView: View {
             presenting: spacePendingDeletion
         ) { space in
             Button("Delete Space", role: .destructive) {
-                browser.store.deleteSpace(space.id)
+                browser.services.deleteSpace(space.id)
             }
         } message: { _ in
             Text(SpaceDeletionRule.consequence)

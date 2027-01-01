@@ -36,7 +36,17 @@ public extension BrowserStore {
     }
 
     func archivedTabs(in spaceID: SpaceID? = nil) -> [Tab] {
-        if let cached = archivedTabsCache[spaceID] { return cached }
+        access(keyPath: \.state)
+        if let cached = archivedTabsCache[spaceID] {
+            // a replacement can also be a web view updating one live title. validate only on the next archive read.
+            guard archiveChecks.remove(spaceID) != nil else { return cached }
+            let tabs = state.tabs
+            var count = 0
+            for tab in tabs.values where tab.section == .archived && (spaceID == nil || tab.spaceID == spaceID) {
+                count += 1
+            }
+            if cached.count == count, cached.allSatisfy({ tabs[$0.id] == $0 }) { return cached }
+        }
         let result = state.tabs.values
             .filter { $0.section == .archived && (spaceID == nil || $0.spaceID == spaceID) }
             .sorted { ($0.archivedAt ?? .distantPast) > ($1.archivedAt ?? .distantPast) }
@@ -48,42 +58,42 @@ public extension BrowserStore {
 
     @discardableResult
     func openTab(url: URL, in spaceID: SpaceID, section requestedSection: TabSection = .today, at index: Int? = nil, activate: Bool = true, openedFrom openerID: TabID? = nil) -> TabID {
-        var newState = state
         let section: TabSection = state.spaces.first { $0.id == spaceID }?.isTemporary == true ? .today : requestedSection
         let tab = Tab(spaceID: spaceID, section: section, url: url, pinnedURL: section == .pinned ? url : nil)
-        newState.tabs[tab.id] = tab
+        mutateState(archiveChanged: section == .archived, spacesChanged: true) { newState in
+            newState.tabs[tab.id] = tab
 
-        if let spaceIndex = newState.spaces.firstIndex(where: { $0.id == spaceID }) {
-            switch section {
-            case .today:
-                var today = newState.spaces[spaceIndex].today
-                // After the active tab, or after the last pane of its split: a tab slotted between two panes tears the split's one sidebar row in two.
-                let afterActive: Int? = activate ? newState.activeTabBySpace[spaceID].flatMap { activeID in
-                    let members = newState.tabs[activeID]?.splitGroupID.flatMap { newState.splitGroups[$0]?.tabIDs } ?? [activeID]
-                    return members.compactMap { today.firstIndex(of: $0) }.max().map { $0 + 1 }
-                } : nil
-                let afterOpener: Int? = openerID.flatMap { insertionIndexAfter(opener: $0, in: spaceID, today: today, state: newState) }
-                let clamped = (index ?? afterOpener ?? afterActive).map { max(0, min($0, today.count)) } ?? today.count
-                today.insert(tab.id, at: clamped)
-                newState.spaces[spaceIndex].today = today
-            case .pinned:
-                let insertIndex = index ?? newState.spaces[spaceIndex].pinned.count
-                newState.spaces[spaceIndex].pinned = PinnedNodeTree.inserting(
-                    .tab(tab.id), parentFolderID: nil, at: insertIndex, into: newState.spaces[spaceIndex].pinned
-                )
-            case .favorite, .archived:
-                break
+            if let spaceIndex = newState.spaces.firstIndex(where: { $0.id == spaceID }) {
+                switch section {
+                case .today:
+                    var today = newState.spaces[spaceIndex].today
+                    // After the active tab, or after the last pane of its split: a tab slotted between two panes tears the split's one sidebar row in two.
+                    let afterActive: Int? = activate ? newState.activeTabBySpace[spaceID].flatMap { activeID in
+                        let members = newState.tabs[activeID]?.splitGroupID.flatMap { newState.splitGroups[$0]?.tabIDs } ?? [activeID]
+                        return members.compactMap { today.firstIndex(of: $0) }.max().map { $0 + 1 }
+                    } : nil
+                    let afterOpener: Int? = openerID.flatMap { insertionIndexAfter(opener: $0, in: spaceID, today: today, state: newState) }
+                    let clamped = (index ?? afterOpener ?? afterActive).map { max(0, min($0, today.count)) } ?? today.count
+                    today.insert(tab.id, at: clamped)
+                    newState.spaces[spaceIndex].today = today
+                case .pinned:
+                    let insertIndex = index ?? newState.spaces[spaceIndex].pinned.count
+                    newState.spaces[spaceIndex].pinned = PinnedNodeTree.inserting(
+                        .tab(tab.id), parentFolderID: nil, at: insertIndex, into: newState.spaces[spaceIndex].pinned
+                    )
+                case .favorite, .archived:
+                    break
+                }
             }
-        }
 
-        if activate {
-            newState.activeTabBySpace[spaceID] = tab.id
-            newState.activeSpaceID = spaceID
-        } else if let openerID, section == .today {
-            lastBackgroundTabOpenedFrom[openerID] = tab.id
-        }
+            if activate {
+                newState.activeTabBySpace[spaceID] = tab.id
+                newState.activeSpaceID = spaceID
+            } else if let openerID, section == .today {
+                lastBackgroundTabOpenedFrom[openerID] = tab.id
+            }
 
-        state = newState
+        }
         return tab.id
     }
 
@@ -108,12 +118,12 @@ public extension BrowserStore {
         // Without this the pane shows an archived page the sidebar has no row for — and that pairing persists across a relaunch.
         if state.tabs[id]?.section == .archived { restoreFromArchive(id, to: .today) }
         guard var tab = state.tabs[id] else { return }
-        var newState = state
         tab.lastAccessedAt = Date()
-        newState.tabs[id] = tab
-        if updatingActiveTab { newState.activeTabBySpace[tab.spaceID] = id }
-        if updatingActiveSpace { newState.activeSpaceID = tab.spaceID }
-        state = newState
+        mutateState { state in
+            state.tabs[id] = tab
+            if updatingActiveTab { state.activeTabBySpace[tab.spaceID] = id }
+            if updatingActiveSpace { state.activeSpaceID = tab.spaceID }
+        }
     }
 
     /// Selecting a tab was the only thing that ever moved `lastAccessedAt`, so a tab navigated in all day still read as idle to the archive sweep the moment it stopped being active.
@@ -121,7 +131,7 @@ public extension BrowserStore {
         guard let tab = state.tabs[id],
               date.timeIntervalSince(tab.lastAccessedAt) >= Self.tabAccessedStampInterval
         else { return }
-        state.tabs[id]?.lastAccessedAt = date
+        mutateState(archiveChanged: tab.section == .archived) { $0.tabs[id]?.lastAccessedAt = date }
     }
 
     /// Every navigation commit used to stamp the tab, and each stamp is a whole-state write that reschedules
@@ -144,7 +154,7 @@ public extension BrowserStore {
             unpin(id)
             if wasActive,
                let successor = fallbackActiveTab(excluding: id, in: tab.spaceID, previousState: previousState, newState: state) {
-                state.activeTabBySpace[tab.spaceID] = successor
+                mutateState { $0.activeTabBySpace[tab.spaceID] = successor }
             }
             pushRecentlyClosed(
                 ClosedTabRecord(
@@ -168,7 +178,7 @@ public extension BrowserStore {
         if newState.activeTabBySpace[tab.spaceID] == id {
             newState.activeTabBySpace[tab.spaceID] = fallbackActiveTab(excluding: id, in: tab.spaceID, previousState: state, newState: newState)
         }
-        state = newState
+        mutateState(archiveChanged: tab.section == .archived, spacesChanged: true) { $0 = newState }
     }
 
     // MARK: - Bookmarked (pinned) rows that are also open tabs
@@ -177,16 +187,16 @@ public extension BrowserStore {
     // A successor here materialises folder siblings, which was the reported bug.
     func closeTabKeepingPin(_ id: TabID) {
         guard let tab = state.tabs[id], tab.section == .pinned else { return }
-        var newState = state
-        newState.tabs[id]?.isUnloaded = true
-        if let origin = tab.pinnedURL, tab.hasNavigatedAwayFromPinnedURL {
-            newState.tabs[id]?.url = origin
-            newState.tabs[id]?.title = tab.pinnedTitle ?? ""
+        mutateState { newState in
+            newState.tabs[id]?.isUnloaded = true
+            if let origin = tab.pinnedURL, tab.hasNavigatedAwayFromPinnedURL {
+                newState.tabs[id]?.url = origin
+                newState.tabs[id]?.title = tab.pinnedTitle ?? ""
+            }
+            if newState.activeTabBySpace[tab.spaceID] == id {
+                newState.activeTabBySpace[tab.spaceID] = nil
+            }
         }
-        if newState.activeTabBySpace[tab.spaceID] == id {
-            newState.activeTabBySpace[tab.spaceID] = nil
-        }
-        state = newState
     }
 
     func removeBookmark(_ id: TabID) {
@@ -204,17 +214,99 @@ public extension BrowserStore {
     }
 
     func closeTabsInSpace(_ spaceID: SpaceID, section: TabSection = .today) {
+        let ids: [TabID]
         switch section {
-        case .today:
-            for id in todayTabs(in: spaceID).map(\.id) { closeTab(id) }
-        case .pinned:
-            for id in pinnedNodes(in: spaceID).flatMap(\.allTabIDs) { closeTab(id) }
-        case .favorite:
-            for favorite in favorites(for: spaceID) {
-                if let id = favorite.liveTabID { closeTab(id) }
-            }
+        case .today: ids = space(spaceID)?.today ?? []
+        case .pinned: ids = pinnedNodes(in: spaceID).flatMap(\.allTabIDs)
+        case .favorite: ids = favorites(for: spaceID).compactMap(\.liveTabID)
         case .archived:
             clearArchive(in: spaceID)
+            return
+        }
+        var seen = Set<TabID>()
+        let tabs = ids.compactMap { state.tabs[$0] }.filter { $0.section != .archived && seen.insert($0.id).inserted }
+        guard !tabs.isEmpty else { return }
+        var next = state
+        var histories = activationHistoryBySpace
+        let bySpace = Dictionary(grouping: tabs, by: \.spaceID)
+        for index in next.spaces.indices {
+            let space = next.spaces[index]
+            guard let closing = bySpace[space.id] else { continue }
+            let removed = Set(closing.map(\.id))
+            let pinned = space.pinned.flatMap(\.allTabIDs)
+            var open = Set(space.today).union(pinned)
+            var today = space.today
+            var history = histories[space.id] ?? []
+            var first = 0
+            let todayPositions = Dictionary(space.today.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+            let pinnedPositions = Dictionary(pinned.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+            var active = next.activeTabBySpace[space.id]
+            for tab in closing {
+                let id = tab.id
+                if tab.section == .pinned {
+                    today.append(id)
+                } else {
+                    open.remove(id)
+                }
+                guard active == id else { continue }
+                let order = tab.section == .pinned ? pinned : today
+                let position = tab.section == .pinned ? pinnedPositions[id] : todayPositions[id]
+                var successor = history.last { $0 != id && open.contains($0) }
+                if successor == nil, let position {
+                    if position + 1 < order.count, open.contains(order[position + 1]) {
+                        successor = order[position + 1]
+                    } else if position > 0, open.contains(order[position - 1]), !removed.contains(order[position - 1]) {
+                        successor = order[position - 1]
+                    }
+                }
+                while first < today.count && !open.contains(today[first]) { first += 1 }
+                if successor == nil {
+                    successor = today.dropFirst(first).first { $0 != id && open.contains($0) }
+                        ?? pinned.first { $0 != id && open.contains($0) }
+                }
+                if successor == nil && tab.section == .pinned { continue }
+                history.removeAll { $0 == id }
+                history.append(id)
+                if history.count > activationHistoryCapacity { history.removeFirst() }
+                active = successor
+            }
+            next.activeTabBySpace[space.id] = active
+            histories[space.id] = history
+            Self.removeMembership(removed, from: &next.spaces[index])
+            next.spaces[index].today.append(contentsOf: closing.filter { $0.section == .pinned }.map(\.id))
+        }
+        var closed = recentlyClosedRecords
+        for var tab in tabs {
+            detachFromSplit(tab.id, in: &next)
+            tab.splitGroupID = nil
+            tab.splitIndex = 0
+            if tab.section == .pinned {
+                closed.append(ClosedTabRecord(tabID: tab.id, previousSection: .pinned, closedAt: Date(),
+                                              pinnedURL: tab.pinnedURL, pinnedTitle: tab.pinnedTitle))
+                tab.section = .today
+                tab.tidiedTitle = nil
+                tab.tidyGroup = nil
+            } else {
+                tab.section = .archived
+                tab.archivedAt = Date()
+                tab.isUnloaded = true
+                tab.archivedFolderTrail = nil
+                closed.append(ClosedTabRecord(tabID: tab.id, previousSection: .today, closedAt: Date()))
+            }
+            next.tabs[tab.id] = tab
+        }
+        mutateState(archiveChanged: tabs.contains { $0.section != .pinned }, spacesChanged: true) { $0 = next }
+        activationHistoryBySpace = histories
+        recentlyClosedRecords = Array(closed.suffix(recentlyClosedCapacity))
+    }
+
+    internal static func removeMembership(_ ids: Set<TabID>, from space: inout Space) {
+        space.today.removeAll { ids.contains($0) }
+        space.pinned = PinnedNodeTree.removingTabs(ids, from: space.pinned)
+        for index in space.favorites.indices {
+            if let live = space.favorites[index].liveTabID, ids.contains(live) {
+                space.favorites[index].liveTabID = nil
+            }
         }
     }
 
@@ -272,7 +364,7 @@ public extension BrowserStore {
         if newState.spaces[spaceIndex].isPinnedSectionCollapsed {
             newState.spaces[spaceIndex].isPinnedSectionCollapsed = false
         }
-        state = newState
+        mutateState(archiveChanged: tab.section == .archived, spacesChanged: true) { $0 = newState }
 
         NotificationCenter.default.post(name: .orbitTabDidPin, object: nil, userInfo: ["tabID": id])
     }
@@ -302,7 +394,7 @@ public extension BrowserStore {
         if sourceSpaceID != spaceID, newState.activeTabBySpace[sourceSpaceID] == id {
             newState.activeTabBySpace[sourceSpaceID] = fallbackActiveTab(excluding: id, in: sourceSpaceID, previousState: state, newState: newState)
         }
-        state = newState
+        mutateState(archiveChanged: tab.section == .archived, spacesChanged: true) { $0 = newState }
 
         NotificationCenter.default.post(name: .orbitTabDidPin, object: nil, userInfo: ["tabID": id])
     }
@@ -316,7 +408,7 @@ public extension BrowserStore {
         if let spaceIndex = newState.spaces.firstIndex(where: { $0.id == tab.spaceID }) {
             newState.spaces[spaceIndex].today.append(id)
         }
-        state = newState
+        mutateState(spacesChanged: true) { $0 = newState }
     }
 
     func unpin(_ id: TabID, toIndex index: Int, in spaceID: SpaceID) {
@@ -331,7 +423,7 @@ public extension BrowserStore {
             today.insert(id, at: clamped)
             newState.spaces[spaceIndex].today = today
         }
-        state = newState
+        mutateState(spacesChanged: true) { $0 = newState }
     }
 
     func togglePin(_ id: TabID) {
@@ -346,27 +438,27 @@ public extension BrowserStore {
         guard let tab = state.tabs[id], tab.section == .pinned else { return nil }
         guard let origin = tab.pinnedURL, tab.hasNavigatedAwayFromPinnedURL else { return nil }
         let priorURL = tab.url
-        var newState = state
-        newState.tabs[id]?.url = origin
-        newState.tabs[id]?.title = tab.pinnedTitle ?? ""
-        state = newState
+        mutateState { newState in
+            newState.tabs[id]?.url = origin
+            newState.tabs[id]?.title = tab.pinnedTitle ?? ""
+        }
         return priorURL
     }
 
     func replacePinnedURLWithCurrent(_ id: TabID) {
         guard let tab = state.tabs[id], tab.section == .pinned else { return }
-        var newState = state
-        newState.tabs[id]?.pinnedURL = tab.url
-        newState.tabs[id]?.pinnedTitle = tab.title.isEmpty ? nil : tab.title
-        state = newState
+        mutateState { newState in
+            newState.tabs[id]?.pinnedURL = tab.url
+            newState.tabs[id]?.pinnedTitle = tab.title.isEmpty ? nil : tab.title
+        }
     }
 
     func setPinnedURL(_ id: TabID, to url: URL) {
         guard let tab = state.tabs[id], tab.section == .pinned else { return }
-        var newState = state
-        newState.tabs[id]?.pinnedURL = url
-        newState.tabs[id]?.pinnedTitle = nil
-        state = newState
+        mutateState { newState in
+            newState.tabs[id]?.pinnedURL = url
+            newState.tabs[id]?.pinnedTitle = nil
+        }
     }
 
     // MARK: - Archive
@@ -390,7 +482,7 @@ public extension BrowserStore {
         if newState.activeTabBySpace[tab.spaceID] == id {
             newState.activeTabBySpace[tab.spaceID] = fallbackActiveTab(excluding: id, in: tab.spaceID, previousState: state, newState: newState)
         }
-        state = newState
+        mutateState(archiveChanged: true, spacesChanged: true) { $0 = newState }
     }
 
     func restoreFromArchive(_ id: TabID, to section: TabSection = .today) {
@@ -414,7 +506,7 @@ public extension BrowserStore {
                 newState.spaces[spaceIndex].today.append(id)
             }
         }
-        state = newState
+        mutateState(archiveChanged: true, spacesChanged: true) { $0 = newState }
     }
 
     func clearArchive(in spaceID: SpaceID? = nil) {
@@ -429,7 +521,7 @@ public extension BrowserStore {
             newState.tabs.removeValue(forKey: id)
         }
         recentlyClosedRecords.removeAll { idsToRemove.contains($0.tabID) }
-        state = newState
+        mutateState(archiveChanged: true) { $0 = newState }
     }
 
     // MARK: - Reordering / moving
@@ -465,30 +557,24 @@ public extension BrowserStore {
         if newState.activeTabBySpace[sourceSpaceID] == id {
             newState.activeTabBySpace[sourceSpaceID] = fallbackActiveTab(excluding: id, in: sourceSpaceID, previousState: state, newState: newState)
         }
-        state = newState
+        mutateState(archiveChanged: state.tabs[id]?.section == .archived || resolvedSection == .archived, spacesChanged: true) { $0 = newState }
     }
 
     // MARK: - Renaming
 
     func renameTab(_ id: TabID, to customTitle: String) {
         guard state.tabs[id] != nil else { return }
-        var newState = state
-        newState.tabs[id]?.customTitle = customTitle
-        state = newState
+        mutateState(archiveChanged: state.tabs[id]?.section == .archived) { $0.tabs[id]?.customTitle = customTitle }
     }
 
     func resetTabName(_ id: TabID) {
         guard state.tabs[id] != nil else { return }
-        var newState = state
-        newState.tabs[id]?.customTitle = nil
-        state = newState
+        mutateState(archiveChanged: state.tabs[id]?.section == .archived) { $0.tabs[id]?.customTitle = nil }
     }
 
     func setTidiedTitle(_ tidied: String?, forTab id: TabID) {
         guard let existing = state.tabs[id], existing.tidiedTitle != tidied else { return }
-        var newState = state
-        newState.tabs[id]?.tidiedTitle = tidied
-        state = newState
+        mutateState(archiveChanged: state.tabs[id]?.section == .archived) { $0.tabs[id]?.tidiedTitle = tidied }
     }
 
     func clearAllTidiedTitles() {
@@ -568,9 +654,7 @@ public extension BrowserStore {
         guard state.tabs[id] != nil else { return }
         let normalized: Double? = (factor == Self.unzoomedFactor) ? nil : factor
         guard state.tabs[id]?.zoomFactor != normalized else { return }
-        var newState = state
-        newState.tabs[id]?.zoomFactor = normalized
-        state = newState
+        mutateState(archiveChanged: state.tabs[id]?.section == .archived) { $0.tabs[id]?.zoomFactor = normalized }
     }
 
     // MARK: - Duplication
@@ -609,7 +693,7 @@ public extension BrowserStore {
             break
         }
 
-        state = newState
+        mutateState(archiveChanged: original.section == .archived, spacesChanged: true) { $0 = newState }
         return copy.id
     }
 

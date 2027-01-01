@@ -20,10 +20,16 @@ nonisolated enum CommandBarRelativeTime {
             let days = Int(seconds / 86400)
             return "\(days) day\(days == 1 ? "" : "s") ago"
         default:
-            let formatter = DateFormatter()
-            formatter.dateStyle = .medium
-            formatter.timeStyle = .none
-            return formatter.string(from: date)
+            return mediumDate.string(from: date)
         }
     }
+
+    private static let mediumDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        return formatter
+    }()
 }

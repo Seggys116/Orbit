@@ -35,14 +35,48 @@ public extension BrowserStore {
 
     @discardableResult
     func createFolder(fromSelection tabIDs: [TabID], name: String, in spaceID: SpaceID, parent parentFolderID: FolderID? = nil) -> FolderID {
-        let folderID = createFolder(name: name, in: spaceID, parent: parentFolderID)
-        for tabID in tabIDs {
-            if state.tabs[tabID]?.section != .pinned {
-                pin(tabID)
+        var folder = Folder(name: name)
+        var next = state
+        var seen = Set<TabID>()
+        let ordered = tabIDs.reversed().filter { seen.insert($0).inserted }.reversed()
+        let selected = Dictionary(grouping: ordered.compactMap { next.tabs[$0] }, by: \.spaceID)
+        var pinned = Set<TabID>()
+        for index in next.spaces.indices {
+            let space = next.spaces[index]
+            let tabs = selected[space.id] ?? []
+            let newlyPinned = tabs.filter { $0.section != .pinned && !space.isTemporary }
+            let ids = Set(newlyPinned.map(\.id))
+            if !ids.isEmpty {
+                Self.removeMembership(ids, from: &next.spaces[index])
+                next.spaces[index].isPinnedSectionCollapsed = false
+                for tab in newlyPinned {
+                    detachFromSplit(tab.id, in: &next)
+                    next.tabs[tab.id]?.section = .pinned
+                    next.tabs[tab.id]?.archivedAt = nil
+                    next.tabs[tab.id]?.isUnloaded = false
+                    next.tabs[tab.id]?.pinnedURL = tab.url
+                    next.tabs[tab.id]?.pinnedTitle = tab.title.isEmpty ? nil : tab.title
+                    next.tabs[tab.id]?.tidyGroup = nil
+                    pinned.insert(tab.id)
+                }
             }
-            moveNode(tabID, toParent: folderID, atIndex: .max, in: spaceID)
+            if space.id == spaceID {
+                let existing = Set(space.pinned.flatMap(\.allTabIDs)).intersection(seen)
+                next.spaces[index].pinned = PinnedNodeTree.removingTabs(existing, from: next.spaces[index].pinned)
+                folder.children = ordered.compactMap { existing.contains($0) || ids.contains($0) ? .tab($0) : nil }
+                next.spaces[index].pinned = PinnedNodeTree.inserting(
+                    .folder(folder), parentFolderID: parentFolderID, at: .max, into: next.spaces[index].pinned
+                )
+            } else {
+                next.spaces[index].pinned.append(contentsOf: newlyPinned.map { .tab($0.id) })
+            }
         }
-        return folderID
+        let restored = pinned.contains { state.tabs[$0]?.section == .archived }
+        mutateState(archiveChanged: restored, spacesChanged: true) { $0 = next }
+        for id in tabIDs where pinned.remove(id) != nil {
+            NotificationCenter.default.post(name: .orbitTabDidPin, object: nil, userInfo: ["tabID": id])
+        }
+        return folder.id
     }
 
     // MARK: - Rename / icon

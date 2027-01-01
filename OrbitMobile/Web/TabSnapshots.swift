@@ -10,7 +10,35 @@ import WebKit
 final class TabSnapshots {
     static let shared = TabSnapshots()
 
-    private(set) var images: [TabID: UIImage] = [:]
+    @Observable
+    fileprivate final class SnapshotSlot {
+        var image: UIImage?
+        var color: UIColor?
+    }
+
+    private final class Capture {
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    @ObservationIgnored private var slots: [TabID: SnapshotSlot] = [:]
+    @ObservationIgnored private var captures: [TabID: Capture] = [:]
+
+    // observe missing entries by id without allocating a slot for a lookup
+    private subscript(id: TabID) -> SnapshotSlot? {
+        get {
+            access(keyPath: \.[id])
+            return slots[id]
+        }
+        set { withMutation(keyPath: \.[id]) { slots[id] = newValue } }
+    }
+
+    private func slot(for id: TabID) -> SnapshotSlot {
+        if let slot = slots[id] { return slot }
+        let slot = SnapshotSlot()
+        self[id] = slot
+        return slot
+    }
+
     @ObservationIgnored private var order: [TabID] = []
     @ObservationIgnored private var disk: SnapshotDiskCache?
     // tabs with a file on disk; nil until the folder has been pruned at launch.
@@ -20,10 +48,9 @@ final class TabSnapshots {
     @ObservationIgnored private var reading: Set<TabID> = []
     // the part of `reading` nothing has asked to draw yet.
     @ObservationIgnored private var prefetching: Set<TabID> = []
-    // counts a tab's closes, so a picture still being taken when it closed is not kept.
-    @ObservationIgnored private var closes: [TabID: Int] = [:]
-    // last chrome tint per tab, saved so a tab whose page has not loaded yet still opens in its own colour.
-    @ObservationIgnored private var colors: [TabID: UIColor] = [:]
+    @ObservationIgnored private var forgottenDuringLaunch: Set<TabID> = []
+    @ObservationIgnored private var capturedDuringLaunch: Set<TabID> = []
+    @ObservationIgnored private var colorsLoaded = false
     @ObservationIgnored private var colorSavePending = false
     private let capacity = 40
 
@@ -33,32 +60,69 @@ final class TabSnapshots {
         let scale = UITraitCollection.current.displayScale
         let cache = SnapshotDiskCache(directory: directory, scale: scale > 0 ? scale : 1)
         disk = cache
-        colors = cache.loadColors().filter { liveTabs.contains($0.key) }
         let limit = capacity * 2
-        Task.detached(priority: .userInitiated) {
-            let kept = cache.prune(keeping: liveTabs, limit: limit)
-            await MainActor.run { TabSnapshots.shared.didPrune(kept) }
+        let loadingColors = Task.detached(priority: .userInitiated) { [weak self] in
+            let colors = cache.loadColors().filter { liveTabs.contains($0.key) }
+            await self?.didLoadColors(colors)
+        }
+        cache.prepareFiles(keeping: liveTabs, limit: limit) { [weak self] kept in
+            Task { @MainActor [weak self] in
+                await loadingColors.value
+                self?.didPrune(kept)
+            }
+        }
+    }
+
+    func updateDisplayScale(_ scale: CGFloat) {
+        guard scale > 0, disk?.scale != scale else { return }
+        disk?.scale = scale
+    }
+
+    private func didLoadColors(_ colors: [TabID: UIColor]) {
+        for (id, color) in colors where !forgottenDuringLaunch.contains(id) && slots[id]?.color == nil {
+            slot(for: id).color = color
+        }
+        colorsLoaded = true
+        if colorSavePending {
+            colorSavePending = false
+            saveColorsSoon()
         }
     }
 
     // a snapshot only on disk returns nil now, is read in the background and shows when it lands.
     func image(for id: TabID) -> UIImage? {
-        if let image = images[id] { return image }
+        if let image = self[id]?.image { return image }
         request(id)
         return nil
     }
 
     func capture(_ tab: WebTab?) async {
-        // a page that has not drawn yet would be stored as a blank frame and shown on its card.
-        guard let tab, tab.state.hasDrawnFirstFrame, tab.webView.window != nil, tab.webView.bounds.width > 0 else { return }
-        // webkit hands back a black frame once the app is on its way to the background.
-        guard UIApplication.shared.applicationState == .active else { return }
+        guard let tab else { return }
+        let id = tab.id
+        if let capture = captures[id] {
+            await withCheckedContinuation { capture.waiters.append($0) }
+            return
+        }
+        guard tab.isLive, tab.state.hasDrawnFirstFrame, tab.webView.window != nil, tab.webView.bounds.width > 0,
+              UIApplication.shared.applicationState == .active else { return }
+        var ancestor = tab.webView.superview
+        while let view = ancestor {
+            guard !(view is PageParkingView) else { return }
+            ancestor = view.superview
+        }
+        tab.registry?.cancelSnapshot(for: id)
+        let capture = Capture()
+        captures[id] = capture
+        defer {
+            if captures[id] === capture { captures[id] = nil }
+            for waiter in capture.waiters { waiter.resume() }
+        }
         let configuration = WKSnapshotConfiguration()
         configuration.snapshotWidth = NSNumber(value: Double(min(tab.webView.bounds.width, 420)))
         configuration.afterScreenUpdates = false
-        let id = tab.id
-        let closed = closes[id]
-        guard let image = try? await tab.webView.takeSnapshot(configuration: configuration), closes[id] == closed else { return }
+        guard let image = try? await tab.webView.takeSnapshot(configuration: configuration),
+              captures[id] === capture, tab.isLive else { return }
+        if saved == nil { capturedDuringLaunch.insert(id) }
         store(image, for: id)
         if let disk {
             saved?.insert(id)
@@ -66,11 +130,11 @@ final class TabSnapshots {
         }
     }
 
-    func color(for id: TabID) -> UIColor? { colors[id] }
+    func color(for id: TabID) -> UIColor? { self[id]?.color }
 
     func setColor(_ color: UIColor, for id: TabID) {
-        if let known = colors[id], CSSColor.same(known, color) { return }
-        colors[id] = color
+        if let known = slots[id]?.color, CSSColor.same(known, color) { return }
+        slot(for: id).color = color
         saveColorsSoon()
     }
 
@@ -78,18 +142,24 @@ final class TabSnapshots {
     private func saveColorsSoon() {
         guard let disk, !colorSavePending else { return }
         colorSavePending = true
+        guard colorsLoaded else { return }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(500))
             colorSavePending = false
-            let snapshot = colors
+            let snapshot = slots.compactMapValues(\.color)
             disk.saveColors(snapshot)
         }
     }
 
     func forget(_ id: TabID) {
-        closes[id, default: 0] += 1
-        if colors.removeValue(forKey: id) != nil { saveColorsSoon() }
-        images.removeValue(forKey: id)
+        captures[id] = nil
+        if saved == nil {
+            forgottenDuringLaunch.insert(id)
+            capturedDuringLaunch.remove(id)
+        }
+        let hadColor = slots[id]?.color != nil
+        if slots[id] != nil { self[id] = nil }
+        if hadColor || !colorsLoaded { saveColorsSoon() }
         order.removeAll { $0 == id }
         saved?.remove(id)
         wanted.removeAll { $0 == id }
@@ -113,8 +183,11 @@ final class TabSnapshots {
 
     // kept is newest first.
     private func didPrune(_ kept: [TabID]) {
+        let kept = kept.filter { !forgottenDuringLaunch.contains($0) }
         let onDisk = Set(kept)
-        saved = onDisk.union(saved ?? [])
+        saved = onDisk.union(capturedDuringLaunch)
+        capturedDuringLaunch = []
+        forgottenDuringLaunch = []
         let first = wanted.filter { onDisk.contains($0) }
         wanted = []
         read(first, onScreen: true)
@@ -123,7 +196,7 @@ final class TabSnapshots {
 
     private func read(_ ids: [TabID], onScreen: Bool) {
         guard let disk else { return }
-        let ids = ids.filter { images[$0] == nil && !reading.contains($0) }
+        let ids = ids.filter { slots[$0]?.image == nil && !reading.contains($0) }
         guard !ids.isEmpty else { return }
         reading.formUnion(ids)
         if !onScreen { prefetching.formUnion(ids) }
@@ -149,8 +222,8 @@ final class TabSnapshots {
             return
         }
         // a snapshot taken since launch is newer than the saved one.
-        guard images[id] == nil else { return }
-        images[id] = image
+        guard slots[id]?.image == nil else { return }
+        slot(for: id).image = image
         // a tab on screen counts as just used; one read ahead in the background is the first to go when full.
         if onScreen {
             order.append(id)
@@ -161,7 +234,7 @@ final class TabSnapshots {
     }
 
     private func store(_ image: UIImage, for id: TabID) {
-        images[id] = image
+        slot(for: id).image = image
         order.removeAll { $0 == id }
         order.append(id)
         trim()
@@ -172,14 +245,19 @@ final class TabSnapshots {
         guard disk != nil else { return }
         reading.subtract(prefetching)
         prefetching = []
+        for id in order where !shown.contains(id) { releaseImage(id) }
         order.removeAll { !shown.contains($0) }
-        images = images.filter { shown.contains($0.key) }
+    }
+
+    private func releaseImage(_ id: TabID) {
+        guard let slot = slots[id] else { return }
+        if slot.color == nil { self[id] = nil } else { slot.image = nil }
     }
 
     private func trim() {
         while order.count > capacity {
             let dropped = order.removeFirst()
-            images.removeValue(forKey: dropped)
+            releaseImage(dropped)
         }
     }
 }
@@ -195,7 +273,7 @@ nonisolated private struct SnapshotDiskCache: Sendable {
     private static let colorQueue = DispatchQueue(label: "com.zak-noble-clarke.Orbit.tab-colors", qos: .utility)
 
     let directory: URL
-    let scale: CGFloat
+    var scale: CGFloat
 
     // red, green and blue per tab id; a few bytes a tab, so it is read once at launch.
     func loadColors() -> [TabID: UIColor] {
@@ -253,8 +331,15 @@ nonisolated private struct SnapshotDiskCache: Sendable {
         return image.preparingForDisplay() ?? image
     }
 
+    // enqueue before the first capture so pruning never removes a newer save
+    func prepareFiles(keeping liveTabs: Set<TabID>, limit: Int, completion: @escaping @Sendable ([TabID]) -> Void) {
+        Self.fileQueue.async(qos: .userInitiated) {
+            completion(prune(keeping: liveTabs, limit: limit))
+        }
+    }
+
     // deletes snapshots of closed tabs, stale ones and any beyond the limit; returns the kept ids, newest first.
-    func prune(keeping liveTabs: Set<TabID>, limit: Int) -> [TabID] {
+    private func prune(keeping liveTabs: Set<TabID>, limit: Int) -> [TabID] {
         let keys: [URLResourceKey] = [.contentModificationDateKey]
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else { return [] }
         let now = Date()
@@ -271,7 +356,7 @@ nonisolated private struct SnapshotDiskCache: Sendable {
             kept.append((id, date))
         }
         kept.sort { $0.date > $1.date }
-        for extra in kept.dropFirst(limit) { remove(extra.id) }
+        for extra in kept.dropFirst(limit) { try? FileManager.default.removeItem(at: url(for: extra.id)) }
         return kept.prefix(limit).map(\.id)
     }
 

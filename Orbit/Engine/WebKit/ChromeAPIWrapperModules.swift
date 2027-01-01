@@ -531,10 +531,10 @@ enum ChromeAPIWrapperModules {
             var callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
             if (!callback) { return original.apply(null, args); }
             var settled = false;
-            var timer = setTimeout(function () {
+            var timer = name === "get" ? 0 : setTimeout(function () {
               if (settled) { return; }
               settled = true;
-              callback(name === "get" ? {} : undefined);
+              callback(undefined);
             }, 1000);
             return original.apply(null, args.concat([function (value) {
               if (settled) { return; }

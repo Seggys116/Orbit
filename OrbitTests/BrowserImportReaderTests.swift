@@ -48,6 +48,23 @@ final class BrowserImportReaderTests: XCTestCase {
 
     // MARK: - Safari bookmarks (real binary plist)
 
+    @MainActor
+    func testDetachedBrowserReadRunsOffTheMainThread() async throws {
+        _ = try writeSafariBookmarksFixture()
+        let reader = BrowserDataReader(homeDirectory: home)
+        let finished = DispatchSemaphore(value: 0)
+        let read = Task.detached(priority: .userInitiated) {
+            defer { finished.signal() }
+            XCTAssertFalse(Thread.isMainThread)
+            return try reader.read(.safari)
+        }
+
+        // a detached caller can still hop to the main actor for the read itself
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        let payload = try await read.value
+        XCTAssertEqual(payload.bookmarkRoot.totalBookmarkCount, 5)
+    }
+
     func testSafariBookmarksParseFromARealBinaryPropertyList() throws {
         let plistURL = try writeSafariBookmarksFixture()
 

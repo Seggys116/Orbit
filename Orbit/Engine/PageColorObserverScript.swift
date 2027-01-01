@@ -48,6 +48,7 @@ public enum PageColorObserverScript {
           var lastPostTime = 0;
           var pendingTimer = null;
           var scrollTimer = null;
+          var lastScrollEvent = null;
           var settleTimer = null;
           var mediaQueryLists = [];
 
@@ -76,7 +77,9 @@ public enum PageColorObserverScript {
             pendingTimer = setTimeout(evaluateAndPost, delay);
           }
 
-          function scheduleAfterScrollSettles() {
+          function scheduleAfterScrollSettles(event) {
+            if (event && event === lastScrollEvent) { return; }
+            lastScrollEvent = event;
             if (scrollTimer !== null) { clearTimeout(scrollTimer); }
             scrollTimer = setTimeout(function() {
               scrollTimer = null;
@@ -134,7 +137,24 @@ public enum PageColorObserverScript {
           }
 
           // <html>/<body> watched for their own attributes only; a subtree observer there fires on every DOM write.
-          var headObserver = new MutationObserver(function() {
+          var UNPAINTED = /^(title|script|noscript|template)$/;
+
+          function canRepaint(node) {
+            return node.nodeType === 1 && !UNPAINTED.test(node.localName);
+          }
+
+          // titles and injected scripts churn <head> without being able to change a colour
+          function headChangeCanRepaint(record) {
+            var name = record.target.localName;
+            if (record.type === 'attributes') { return name === 'meta' || name === 'link' || name === 'style'; }
+            if (name === 'style') { return true; }
+            if (UNPAINTED.test(name)) { return false; }
+            return Array.prototype.some.call(record.addedNodes, canRepaint)
+              || Array.prototype.some.call(record.removedNodes, canRepaint);
+          }
+
+          var headObserver = new MutationObserver(function(records) {
+            if (!records.some(headChangeCanRepaint)) { return; }
             refreshMediaQueryListeners();
             schedule();
           });

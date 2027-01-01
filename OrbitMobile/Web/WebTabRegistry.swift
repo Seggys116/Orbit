@@ -64,8 +64,11 @@ final class WebTab: NSObject {
     private static let unfoldTravel: CGFloat = 24
     private var lastSampledY: CGFloat = -1000
     // true while the camera control's slider moves the page.
-    var isScrolledByControl = false
+    var isScrolledByControl = false {
+        didSet { if oldValue && !isScrolledByControl { sampleAfterScroll() } }
+    }
     private var sampling = false
+    private var sampleWhenIdle = false
     private var hasCommitted = false
     private(set) var isWarming = false
     private var needsReloadWhenShown = false
@@ -133,7 +136,12 @@ final class WebTab: NSObject {
             })
         }
         watch(\.url) { tab, url in
+            let changed = tab.state.url != url
             tab.state.url = url
+            if changed, tab.registry != nil {
+                tab.reader.pageURLDidChange()
+                tab.registry?.cancelSnapshot(for: tab.id)
+            }
             tab.updatePageAppearance(for: url)
             tab.registry?.pageDidChange(tab)
         }
@@ -247,10 +255,13 @@ final class WebTab: NSObject {
     // once, so a page still without its styles never tints the chrome.
     private static let topColorScript = """
     const wait = (ms) => new Promise(r => setTimeout(r, ms));
-    if (document.readyState === 'loading') {
+    const loading = document.readyState === 'loading';
+    if (loading) {
       await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true })), wait(4000)]);
     }
-    await Promise.race([new Promise(r => requestAnimationFrame(() => r())), wait(100)]);
+    if (loading || !scrolling) {
+      await Promise.race([new Promise(r => requestAnimationFrame(() => r())), wait(100)]);
+    }
     const pick = (x, y) => {
       let el = document.elementFromPoint(x, y);
       while (el && el !== document.documentElement) {
@@ -269,25 +280,32 @@ final class WebTab: NSObject {
 
     private static let chromeWorld = WKContentWorld.world(name: "OrbitChrome")
 
-    // a scroll asks many times a second; the page is read at most four times a second and once more when it rests.
+    // throttle while moving and sample once more when the page rests.
     private func sampleTopColorWhileScrolling() {
         // a declared colour always wins, so there is nothing to look for.
         guard state.themeColor == nil, pendingSample == nil else { return }
-        let wait = Duration.milliseconds(250) - (ContinuousClock.now - lastSampleAt)
+        let wait = Duration.milliseconds(320) - (ContinuousClock.now - lastSampleAt)
         guard wait > .zero else {
-            sampleTopColor()
+            sampleTopColor(scrolling: true)
             return
         }
         pendingSample = Task { [weak self] in
             try? await Task.sleep(for: wait)
             guard !Task.isCancelled, let self else { return }
             pendingSample = nil
-            sampleTopColor()
+            sampleTopColor(scrolling: true)
         }
     }
 
     // settling: the page has finished, so if this sample finds nothing either, the chrome takes the fallback.
-    func sampleTopColor(settling: Bool = false) {
+    func sampleTopColor(settling: Bool = false, scrolling: Bool = false) {
+        if state.themeColor != nil {
+            if settling || settleAfterSample {
+                settleAfterSample = false
+                resolvePageColor(settling: true)
+            }
+            return
+        }
         if settling { settleAfterSample = true }
         guard !sampling else { return }
         guard webView.window != nil, let scheme = webView.url?.scheme, ["http", "https", "file"].contains(scheme) else {
@@ -301,9 +319,17 @@ final class WebTab: NSObject {
         lastSampleAt = .now
         lastSampledY = lastScrollY
         let generation = pageGeneration
-        Task {
-            let value = try? await webView.callAsyncJavaScript(Self.topColorScript, contentWorld: Self.chromeWorld)
+        Task { [weak self] in
+            let value = try? await self?.webView.callAsyncJavaScript(
+                Self.topColorScript, arguments: ["scrolling": scrolling], contentWorld: Self.chromeWorld
+            )
+            guard let self, isLive else { return }
             sampling = false
+            if sampleWhenIdle {
+                sampleWhenIdle = false
+                sampleTopColor(scrolling: true)
+                return
+            }
             guard generation == pageGeneration else {
                 if settleAfterSample || awaitingPageColor { sampleTopColor() }
                 return
@@ -342,6 +368,10 @@ final class WebTab: NSObject {
 
     fileprivate func navigationWillStart() {
         awaitingPageColor = true
+        registry?.cancelSnapshot(for: id)
+        pendingSample?.cancel()
+        pendingSample = nil
+        sampleWhenIdle = false
         LoadRecovery.shared.forget(id)
         challengeGeneration += 1
         settleCertificatePrompt(allow: false)
@@ -426,18 +456,28 @@ final class WebTab: NSObject {
     }
 
     func tearDown() {
+        detach()
+        close()
+    }
+
+    // stops the page calling back and drops what is kept under its tab id. nothing a view watches changes.
+    func detach() {
         challengeGeneration += 1
-        settleCertificatePrompt(allow: false)
-        registry?.dismissDialog(of: id)
         pendingSample?.cancel()
         LoadRecovery.shared.forget(id)
         PageParking.shared.didUnpark(id)
-        reader.shutdown()
         observations.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.scrollView.delegate = nil
+    }
+
+    // answers what the page was still asking, closes its reader and takes it off screen.
+    func close() {
+        settleCertificatePrompt(allow: false)
+        registry?.dismissDialog(of: id)
+        reader.shutdown()
         webView.removeFromSuperview()
     }
 }
@@ -450,6 +490,7 @@ extension WebTab: WKNavigationDelegate {
             repeatable = isGet ? (navigationAction.request, navigationAction.navigationType == .reload) : nil
             updatePageAppearance(for: navigationAction.request.url)
             registry?.darkMode.prepare(self, for: navigationAction.request.url)
+            MobileBoostRuntime.shared.prepareForNavigation(self)
         }
         guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else { return .allow }
         if ["http", "https", "about", "data", "blob", "file", "javascript"].contains(scheme) { return .allow }
@@ -574,6 +615,7 @@ extension WebTab: WKNavigationDelegate {
         registry?.contentBlocking.pageDidCommit()
         navigationDidCommit()
         reader.pageDidCommit()
+        MobileBoostRuntime.shared.pageDidCommit(self)
         MobilePasswords.shared.pageDidCommit(self)
         noteDrawnIfReady()
     }
@@ -692,7 +734,7 @@ extension WebTab: UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let y = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
         defer { lastScrollY = y }
-        if abs(y - lastSampledY) > 36 { sampleTopColorWhileScrolling() }
+        if abs(y - lastSampledY) >= 100 { sampleTopColorWhileScrolling() }
         guard scrollView.isTracking || scrollView.isDecelerating || isScrolledByControl else { return }
         let delta = y - lastScrollY
         let inset = scrollView.adjustedContentInset
@@ -711,6 +753,22 @@ extension WebTab: UIScrollViewDelegate {
         } else if scrollTravel < -Self.unfoldTravel {
             setScrolledIntoContent(false)
         }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { sampleAfterScroll() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { sampleAfterScroll() }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { sampleAfterScroll() }
+
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { sampleAfterScroll() }
+
+    private func sampleAfterScroll() {
+        pendingSample?.cancel()
+        pendingSample = nil
+        if sampling { sampleWhenIdle = true } else { sampleTopColor(scrolling: true) }
     }
 
     // pinching out stops hard where the page fits the width, so nothing beyond the page ever opens up at the sides;
@@ -755,6 +813,14 @@ extension WebPageState {
     var chromeColor: UIColor? { readerColor ?? pageColor }
 }
 
+@MainActor
+@Observable
+private final class WebTabSlot {
+    var state: WebPageState?
+
+    init(_ state: WebPageState) { self.state = state }
+}
+
 // owns every live WKWebView. tabs load lazily, the first time they are shown, like the mac app.
 @MainActor
 @Observable
@@ -766,7 +832,14 @@ final class WebTabRegistry {
     @ObservationIgnored private var cookieMoves: [ProfileID: Task<Void, Never>] = [:]
     @ObservationIgnored weak var browser: MobileBrowser?
     @ObservationIgnored let darkMode = SiteDarkModeCoordinator()
-    private(set) var liveTabIDs: Set<TabID> = []
+    @ObservationIgnored private var slots: [TabID: WebTabSlot] = [:]
+    private var missingSlotEpoch: UInt64 = 0
+    private var removalEpoch: UInt64 = 0
+    var liveTabIDs: Set<TabID> {
+        _ = missingSlotEpoch
+        _ = removalEpoch
+        return Set(tabs.keys)
+    }
     var pendingDialog: PendingPageDialog?
 
     let persistentWebsiteData: Bool
@@ -776,6 +849,8 @@ final class WebTabRegistry {
     let contentBlocking: MobileContentBlocking
     let history: TabHistoryStore?
     @ObservationIgnored private var pendingHistorySaves: [TabID: Task<Void, Never>] = [:]
+    // pages made since an eviction pass was asked for, which that pass must not take back.
+    @ObservationIgnored private var tabIDsKeptFromEviction: Set<TabID> = []
 
     init(persistentWebsiteData: Bool, liveTabLimit: Int = 40, contentBlocking: MobileContentBlocking, history: TabHistoryStore? = nil) {
         self.persistentWebsiteData = persistentWebsiteData
@@ -789,13 +864,17 @@ final class WebTabRegistry {
 
     var liveTabs: [WebTab] { Array(tabs.values) }
 
-    func state(for id: TabID) -> WebPageState? { tabs[id]?.state }
+    func state(for id: TabID) -> WebPageState? {
+        if let slot = slots[id] { return slot.state }
+        _ = missingSlotEpoch
+        return nil
+    }
 
     func webTab(for tab: Tab, profileID: ProfileID) -> WebTab {
         if let live = tabs[tab.id] {
             if live.profileID == profileID { return live }
             // moved to another profile: its page, cookies and way back belong to the one it left.
-            discard(tab.id, keepsHistory: false)
+            replace(live)
         }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore(for: profileID)
@@ -818,18 +897,56 @@ final class WebTabRegistry {
         MobileBoostRuntime.shared.attach(live)
         MobileFloatingVideo.shared.attach(live)
         tabs[tab.id] = live
-        liveTabIDs.insert(tab.id)
+        slots[tab.id] = WebTabSlot(live.state)
+        // page surface can request a tab during body evaluation. lookups see it now, observers wake next turn.
+        Task { @MainActor [weak self, weak live] in
+            guard let self, let live, owns(live) else { return }
+            missingSlotEpoch &+= 1
+        }
         if let startURL = Self.loadableURL(for: tab) {
+            let restore = Task { [history, id = tab.id] in await history?.state(for: id, url: startURL) }
             performWhenCookiesHaveMoved(to: profileID) { [weak self, weak live] in
-                // a page the person opened in the meantime has already started loading.
-                guard let live, self?.tabs[tab.id] === live, live.webView.url == nil, !live.webView.isLoading else { return }
-                // the tab's back and forward list comes back with its page when it was saved at this address.
-                if let saved = self?.history?.state(for: tab.id, url: startURL), live.restore(saved) { return }
-                live.load(startURL)
+                Task { @MainActor [weak self, weak live] in
+                    let saved = await restore.value
+                    guard let live, self?.owns(live) == true, live.webView.url == nil, !live.webView.isLoading else { return }
+                    if let saved, live.restore(saved) { return }
+                    live.load(startURL)
+                }
             }
         }
-        evictIfNeeded(keeping: tab.id)
+        evictSoon(keeping: tab.id)
         return live
+    }
+
+    // takes out a page whose tab is about to get another. a view body may be asking, so whatever views watch is only
+    // changed on the next turn, and only for the old page: its tab id already belongs to the new one by then.
+    private func replace(_ old: WebTab) {
+        let id = old.id
+        let wasPrivate = SiteDarkModeCoordinator.isPrivate(old)
+        tabs[id] = nil
+        let slot = slots.removeValue(forKey: id)
+        old.detach()
+        MobileFloatingVideo.shared.detach(old)
+        CameraWrapCoordinator.shared.forget(old)
+        darkMode.forget(id)
+        MobileBoostRuntime.shared.forget(id)
+        cancelSnapshot(for: id)
+        forgetHistory(id)
+        // a prompt on screen is watched, so it is dismissed later rather than forgotten now.
+        let prompt = MobilePasswords.shared.savePrompt.flatMap { $0.tabID == id ? $0 : nil }
+        MobilePasswords.shared.detach(id)
+        // the new page cannot have loaded by then, so forgetting by tab id takes nothing of its own.
+        Task { @MainActor [weak self] in
+            if let prompt { MobilePasswords.shared.dismissSavePrompt(prompt) }
+            MobileFloatingVideo.shared.release(old)
+            PageFitCoordinator.shared.forget(id)
+            old.close()
+            if let self, wasPrivate, !self.tabs.values.contains(where: SiteDarkModeCoordinator.isPrivate) {
+                SiteDarkModeStore.endPrivateSession()
+            }
+            slot?.state = nil
+            self?.removalEpoch &+= 1
+        }
     }
 
     // the first page on a profile the temporary space moved to waits for the cookies coming with it.
@@ -877,6 +994,8 @@ final class WebTabRegistry {
         darkMode.forget(id)
         MobilePasswords.shared.forget(id)
         MobileBoostRuntime.shared.forget(id)
+        cancelSnapshot(for: id)
+        pendingHistorySaves.removeValue(forKey: id)?.cancel()
         let wasPrivate = tabs[id].map(SiteDarkModeCoordinator.isPrivate) ?? false
         if !keepsHistory {
             forgetHistory(id)
@@ -884,7 +1003,12 @@ final class WebTabRegistry {
             saveHistory(of: tab)
         }
         tabs.removeValue(forKey: id)?.tearDown()
-        liveTabIDs.remove(id)
+        if let slot = slots.removeValue(forKey: id) {
+            Task { @MainActor [weak self] in
+                slot.state = nil
+                self?.removalEpoch &+= 1
+            }
+        }
         // a private session's Dark Mode choices end with its last tab.
         if wasPrivate, !tabs.values.contains(where: SiteDarkModeCoordinator.isPrivate) {
             SiteDarkModeStore.endPrivateSession()
@@ -908,9 +1032,23 @@ final class WebTabRegistry {
             .sorted { (browser.store.tab($0)?.lastAccessedAt ?? .distantPast) < (browser.store.tab($1)?.lastAccessedAt ?? .distantPast) }
     }
 
-    private func evictIfNeeded(keeping current: TabID) {
+    // discarding changes what views watch, so a page made during a view body evicts on the next turn.
+    private func evictSoon(keeping current: TabID) {
         guard tabs.count > liveTabLimit else { return }
-        for id in coldestFirst().filter({ $0 != current }).prefix(tabs.count - liveTabLimit) { discard(id) }
+        let isScheduled = !tabIDsKeptFromEviction.isEmpty
+        tabIDsKeptFromEviction.insert(current)
+        guard !isScheduled else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let kept = tabIDsKeptFromEviction
+            tabIDsKeptFromEviction = []
+            evictIfNeeded(keeping: kept)
+        }
+    }
+
+    private func evictIfNeeded(keeping kept: Set<TabID>) {
+        guard tabs.count > liveTabLimit else { return }
+        for id in coldestFirst().filter({ !kept.contains($0) }).prefix(tabs.count - liveTabLimit) { discard(id) }
     }
 
     // gives back what costs nothing to rebuild first, then a third of the pages at a time. ios warns again if it needs more.
@@ -923,8 +1061,11 @@ final class WebTabRegistry {
 
     // MARK: page callbacks
 
+    func cancelSnapshot(for id: TabID) {
+        browser?.services.cancelSnapshot(for: id)
+    }
+
     func pageDidChange(_ tab: WebTab) {
-        tab.reader.pageURLDidChange()
         browser?.applyNavigation(tabID: tab.id, url: tab.state.url, title: tab.state.title)
         saveHistorySoon(of: tab)
     }
@@ -948,7 +1089,21 @@ final class WebTabRegistry {
     }
 
     func saveAllHistory() {
+        guard let history else { return }
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        func end() {
+            guard backgroundTask != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Orbit tab history") { end() }
+        for task in pendingHistorySaves.values { task.cancel() }
+        pendingHistorySaves.removeAll()
         for tab in tabs.values { saveHistory(of: tab) }
+        Task {
+            await history.drain()
+            end()
+        }
     }
 
     func forgetHistory(_ id: TabID) {

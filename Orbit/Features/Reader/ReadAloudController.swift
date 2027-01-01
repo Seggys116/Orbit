@@ -45,6 +45,11 @@ final class ReadAloudController {
     @ObservationIgnored private var commandTargets: [(command: MPRemoteCommand, token: Any)] = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
+    #if os(iOS)
+    nonisolated static let audioSessionDidChange = Notification.Name("OrbitAudioSessionDidChange")
+    nonisolated static let audioSessionIsActiveKey = "isActive"
+    #endif
+
     init() {
         audioEngine.attach(playerNode)
     }
@@ -395,6 +400,7 @@ final class ReadAloudController {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [])
         try? session.setActive(true)
+        NotificationCenter.default.post(name: Self.audioSessionDidChange, object: nil, userInfo: [Self.audioSessionIsActiveKey: true])
         observers.append(NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: session, queue: .main
         ) { [weak self] note in
@@ -431,6 +437,7 @@ final class ReadAloudController {
         center.playbackState = .stopped
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        NotificationCenter.default.post(name: Self.audioSessionDidChange, object: nil, userInfo: [Self.audioSessionIsActiveKey: false])
         #endif
     }
 

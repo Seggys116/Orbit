@@ -113,6 +113,30 @@ final class WebKitSessionCookieIndexTests: XCTestCase {
         session.stopWatchingCookies()
     }
 
+    func testAWriteSeenByBothThePageAndTheStoreIsOneChange() async throws {
+        let session = WebKitSession(identifier: "cookie-echo-\(UUID().uuidString)", persistent: false, storageURL: nil)
+        var values: [String] = []
+        session.onCookieChanged = { cookie, _ in values.append(cookie.value) }
+        session.startWatchingCookies()
+        try await Task.sleep(for: .milliseconds(700))
+        let store = session.dataStore.httpCookieStore
+
+        session.notePageCookieWrite(try cookie("page", value: "1"))
+        await store.setCookie(try cookie("page", value: "1"))
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertEqual(values, ["1"], "The store's copy of a page write was reported again.")
+
+        await store.setCookie(try cookie("page", value: "2"))
+        try await waitUntil { values.last == "2" }
+        session.notePageCookieWrite(try cookie("page", value: "2"))
+        XCTAssertEqual(values, ["1", "2"], "The page's report of a write the store had already shown was repeated.")
+
+        await store.setCookie(try cookie("page", value: "3"))
+        try await waitUntil { values.last == "3" }
+        XCTAssertEqual(values, ["1", "2", "3"], "A change only the store saw, as from Set-Cookie, was lost.")
+        session.stopWatchingCookies()
+    }
+
     func testAWatchCanBeStartedAgainAfterItWasStopped() async throws {
         let session = WebKitSession(identifier: "cookie-restart-\(UUID().uuidString)", persistent: false, storageURL: nil)
         var added: [String] = []

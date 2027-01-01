@@ -6,7 +6,7 @@ import Foundation
 import SQLite3
 #endif
 
-enum SafariImportReader {
+nonisolated enum SafariImportReader {
 
     // MARK: - Bookmarks
 

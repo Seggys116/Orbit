@@ -184,6 +184,10 @@ nonisolated public final class ContentBlocker: NSObject, @unchecked Sendable {
     }
 
     public func cosmeticStyleSheet(forDocumentURL documentURLString: String) -> String {
+        cosmeticStyleSheet(forDocumentURL: documentURLString, fallback: nil)
+    }
+
+    func cosmeticStyleSheet(forDocumentURL documentURLString: String, fallback: ContentBlockerRuleSet?) -> String {
         lock.lock()
         let isOn = enabled
         let rules = ruleSet
@@ -194,6 +198,9 @@ nonisolated public final class ContentBlocker: NSObject, @unchecked Sendable {
         let lowered = (ContentBlockingURL.host(ofURLString: documentURLString) ?? documentURLString).lowercased()
         guard !Self.allowlist(hosts, covers: lowered) else { return "" }
 
+        if let fallback, fallback.revision == rules.revision {
+            return fallback.cosmeticStyleSheet(forDocumentURL: documentURLString)
+        }
         return rules.cosmeticStyleSheet(forDocumentURL: documentURLString)
     }
 }

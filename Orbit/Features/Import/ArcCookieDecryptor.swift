@@ -13,7 +13,7 @@ import SQLite3
 // MARK: - What comes out
 
 /// cookies.samesite: -1 unspecified, 0 none, 1 lax, 2 strict.
-public enum ArcCookieSameSite: Sendable, Hashable {
+nonisolated public enum ArcCookieSameSite: Sendable, Hashable {
     case unspecified
     case none
     case lax
@@ -29,7 +29,7 @@ public enum ArcCookieSameSite: Sendable, Hashable {
     }
 }
 
-public struct ArcCookie: Sendable, Hashable {
+nonisolated public struct ArcCookie: Sendable, Hashable {
     /// A leading dot means "and every subdomain" (e.g. .github.com); kept verbatim since it's also the SHA-256 integrity-prefix input.
     public var hostKey: String
     public var name: String
@@ -72,7 +72,7 @@ public struct ArcCookie: Sendable, Hashable {
 }
 
 /// rowsRead/rowsFailedToDecrypt exist because a wrong key doesn't throw — it fails PKCS#7 unpadding or UTF-8 decoding row by row, and only these counts distinguish a broken key from an empty jar.
-public struct ArcCookieJar: Sendable, Hashable {
+nonisolated public struct ArcCookieJar: Sendable, Hashable {
     public var cookies: [ArcCookie]
     public var schemaVersion: Int?
     public var rowsRead: Int
@@ -88,7 +88,7 @@ public struct ArcCookieJar: Sendable, Hashable {
 
 // MARK: - Errors
 
-public enum ArcCookieError: Error, LocalizedError, Sendable {
+nonisolated public enum ArcCookieError: Error, LocalizedError, Sendable {
     case keychainAccessRefused
     case safeStorageItemMissing
     case keychainInteractionNotAllowed
@@ -139,7 +139,7 @@ public enum ArcCookieError: Error, LocalizedError, Sendable {
 
 // MARK: - Decryptor
 
-enum ArcCookieDecryptor {
+nonisolated enum ArcCookieDecryptor {
 
     // MARK: Chromium's constants
 

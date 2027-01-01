@@ -219,12 +219,19 @@ struct ToolbarPageColorSampling: ViewModifier {
     @Environment(AppEnvironment.self) private var env
     var tab: Tab
     var isEnabled = true
+    var defersToContentCard = false
 
     private var contents: (any WebContents)? { env.webContents[tab.id] }
 
+    private var samples: Bool {
+        guard isEnabled else { return false }
+        guard defersToContentCard, env.topTabStyle == .oneRow, env.activeTabID == tab.id else { return true }
+        return env.splitGroup(for: tab.id) != nil
+    }
+
     // isLoading matters because a reload keeps the same URL and engine; attached/detached matters because a pane can lay out before materializeWebContents registers its WebContents, so a .task that saw nil would never re-run.
     private var sampleTaskID: String {
-        guard isEnabled else { return "off" }
+        guard samples else { return "off" }
         let isLoading = env.navigationBox(for: tab.id)?.isLoading ?? false
         return "\(tab.id.uuidString)#\(tab.url.absoluteString)#\(contents == nil ? "detached" : "attached")#\(isLoading)"
     }
@@ -234,7 +241,7 @@ struct ToolbarPageColorSampling: ViewModifier {
     }
 
     private func sampleHeaderColorIfNeeded() async {
-        guard isEnabled, env.themeColors[tab.id] == nil else { return }
+        guard samples, env.themeColors[tab.id] == nil else { return }
         // Document pages resolve at rawPageColor's step 1 and never reach step 2; sampling their blank stray WebContents would cache a garbage colour that leaks into PageScrollerColorScheme via the shared resolver.
         guard !OrbitInternalPageChrome.isDocumentPage(tab.url) else { return }
         guard let contents else { return }

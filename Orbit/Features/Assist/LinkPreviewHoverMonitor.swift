@@ -4,29 +4,47 @@ import AppKit
 @Observable
 final class LinkPreviewHoverMonitor {
 
-    static let shared = LinkPreviewHoverMonitor()
+    static let shared = LinkPreviewHoverMonitor(isEnabled: { AssistSettings.isFiveSecondPreviewsEnabled })
 
-    init() {}
+    private let isEnabled: () -> Bool
+
+    init(isEnabled: @escaping () -> Bool = { true }) {
+        self.isEnabled = isEnabled
+    }
 
     private(set) var isShiftDown = false
 
     private var monitor: Any?
+    private var activeClients = 0
 
     var isMonitoring: Bool { monitor != nil }
 
     func start() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.isShiftDown = Self.isShiftDown(in: event.modifierFlags)
-            return event
-        }
+        activeClients += 1
+        refresh()
     }
 
     func stop() {
-        guard let monitor else { return }
-        NSEvent.removeMonitor(monitor)
-        self.monitor = nil
-        isShiftDown = false
+        guard activeClients > 0 else { return }
+        activeClients -= 1
+        refresh()
+    }
+
+    func refresh() {
+        guard activeClients > 0, isEnabled() else {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            if isShiftDown { isShiftDown = false }
+            return
+        }
+        guard monitor == nil else { return }
+        let held = Self.isShiftDown(in: NSEvent.modifierFlags)
+        if isShiftDown != held { isShiftDown = held }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            let down = Self.isShiftDown(in: event.modifierFlags)
+            if self?.isShiftDown != down { self?.isShiftDown = down }
+            return event
+        }
     }
 
     static func isShiftDown(in flags: NSEvent.ModifierFlags) -> Bool {

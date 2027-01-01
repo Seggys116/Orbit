@@ -19,6 +19,34 @@ final class WebKitExtensionEntry {
     let declaredPermissions: Set<String>
     let optionalPermissions: Set<String>
 
+    struct HostPattern {
+        let raw: String
+        let compiled: WKWebExtension.MatchPattern?
+
+        init(_ raw: String) {
+            self.raw = raw
+            compiled = try? WKWebExtension.MatchPattern(string: raw)
+        }
+    }
+
+    let requiredHosts: [HostPattern]
+    let optionalHosts: [HostPattern]
+    let scriptHosts: [HostPattern]
+    let declaredPatterns: [WKWebExtension.MatchPattern]
+    let requiredPatterns: [WKWebExtension.MatchPattern]
+
+    private var optionalGrants: [String] = []
+    private var grantedHosts: [HostPattern] = []
+
+    func optionalHosts(granted origins: [String]) -> [HostPattern] {
+        if origins != optionalGrants {
+            optionalGrants = origins
+            let granted = Set(origins)
+            grantedHosts = optionalHosts.filter { granted.contains($0.raw) }
+        }
+        return grantedHosts
+    }
+
     init(id: String, context: WKWebExtensionContext, directory: URL, manifest: ChromeExtensionManifest, session: WebKitSession, webKitPermissions: Set<String>) {
         self.id = id
         self.context = context
@@ -28,6 +56,11 @@ final class WebKitExtensionEntry {
         self.webKitPermissions = webKitPermissions
         self.declaredPermissions = Set(manifest.permissions)
         self.optionalPermissions = Set(manifest.optionalPermissions)
+        requiredHosts = manifest.hostPermissions.map(HostPattern.init)
+        optionalHosts = manifest.optionalHostPermissions.map(HostPattern.init)
+        scriptHosts = manifest.contentScriptMatches.map(HostPattern.init)
+        declaredPatterns = (requiredHosts + optionalHosts + scriptHosts).compactMap(\.compiled)
+        requiredPatterns = (requiredHosts + scriptHosts).compactMap(\.compiled)
     }
 
     var declaresNativeMessaging: Bool { declaredPermissions.contains("nativeMessaging") }
@@ -44,12 +77,18 @@ final class WebKitExtensionServices {
     private(set) lazy var system = WebKitExtensionSystemAPIs(services: self)
     private(set) var entries: [String: WebKitExtensionEntry] = [:] {
         didSet {
+            anyExtensionMayUseWebNavigation = entries.values.contains { entry in
+                entry.webKitPermissions.contains("webNavigation") ||
+                    entry.declaredPermissions.contains("webNavigation") || entry.optionalPermissions.contains("webNavigation")
+            }
+            if !anyExtensionMayUseWebNavigation { navigations.removeAll() }
             anyExtensionMayUseWebRequest = entries.values.contains(where: Self.mayUseWebRequest)
             anyExtensionMayUseCookies = entries.values.contains(where: Self.mayUseCookies)
         }
     }
     /// False means no loaded extension can hold webRequest, so a per-request report has nobody to tell and skips building its details.
     private(set) var anyExtensionMayUseWebRequest = false
+    private(set) var anyExtensionMayUseWebNavigation = false
     // false when no loaded extension can hold chrome.cookies
     private(set) var anyExtensionMayUseCookies = false {
         didSet {
@@ -213,12 +252,11 @@ final class WebKitExtensionServices {
     }
 
     private func declaredHostPatterns(_ entry: WebKitExtensionEntry) -> [WKWebExtension.MatchPattern] {
-        let strings = entry.manifest.hostPermissions + entry.manifest.optionalHostPermissions + entry.manifest.contentScriptMatches
-        return strings.compactMap { try? WKWebExtension.MatchPattern(string: $0) }
+        entry.declaredPatterns
     }
 
     private func requiredHostPatterns(_ entry: WebKitExtensionEntry) -> [WKWebExtension.MatchPattern] {
-        (entry.manifest.hostPermissions + entry.manifest.contentScriptMatches).compactMap { try? WKWebExtension.MatchPattern(string: $0) }
+        entry.requiredPatterns
     }
 
     private func isGranted(_ pattern: WKWebExtension.MatchPattern, entry: WebKitExtensionEntry) -> Bool {
@@ -587,27 +625,15 @@ final class WebKitExtensionServices {
     }
 
     private func maySeeWebRequest(_ url: URL, entry: WebKitExtensionEntry) -> Bool {
-        if webRequestHostListed(entry.manifest.hostPermissions, url: url, entry: entry) { return true }
-        let optional = entry.manifest.optionalHostPermissions
-        guard !optional.isEmpty else { return false }
-        let grantedList = state.state(for: entry.id).grantedOptionalOrigins
-        guard !grantedList.isEmpty else { return false }
-        let granted = Set(grantedList)
-        for raw in optional where granted.contains(raw) {
-            if webRequestHostAllows(raw, url: url, entry: entry) { return true }
-        }
-        return false
+        if entry.requiredHosts.contains(where: { webRequestHostAllows($0, url: url, entry: entry) }) { return true }
+        guard !entry.optionalHosts.isEmpty else { return false }
+        let granted = state.state(for: entry.id).grantedOptionalOrigins
+        return entry.optionalHosts(granted: granted).contains { webRequestHostAllows($0, url: url, entry: entry) }
     }
 
-    private func webRequestHostListed(_ patterns: [String], url: URL, entry: WebKitExtensionEntry) -> Bool {
-        for raw in patterns where webRequestHostAllows(raw, url: url, entry: entry) { return true }
-        return false
-    }
-
-    /// A pattern that matches the URL still hides the request when the extension has denied it.
-    private func webRequestHostAllows(_ raw: String, url: URL, entry: WebKitExtensionEntry) -> Bool {
-        guard Self.chromeHostPattern(raw, matches: url) else { return false }
-        if let pattern = try? WKWebExtension.MatchPattern(string: raw) {
+    private func webRequestHostAllows(_ host: WebKitExtensionEntry.HostPattern, url: URL, entry: WebKitExtensionEntry) -> Bool {
+        guard Self.chromeHostPattern(host, matches: url) else { return false }
+        if let pattern = host.compiled {
             switch entry.context.permissionStatus(for: pattern) {
             case .deniedExplicitly, .deniedImplicitly:
                 return false
@@ -620,7 +646,12 @@ final class WebKitExtensionServices {
 
     /// Chrome match patterns, including `ws:` and `wss:`, which WebKit's matcher does not always accept.
     static func chromeHostPattern(_ pattern: String, matches url: URL) -> Bool {
-        if let compiled = try? WKWebExtension.MatchPattern(string: pattern), compiled.matches(url) {
+        chromeHostPattern(WebKitExtensionEntry.HostPattern(pattern), matches: url)
+    }
+
+    private static func chromeHostPattern(_ hostPattern: WebKitExtensionEntry.HostPattern, matches url: URL) -> Bool {
+        let pattern = hostPattern.raw
+        if let compiled = hostPattern.compiled, compiled.matches(url) {
             return true
         }
         guard let scheme = url.scheme?.lowercased(), Self.webRequestSchemes.contains(scheme) else { return false }
@@ -815,7 +846,7 @@ final class WebKitExtensionServices {
     func wakeForContentScripts(matching url: URL) {
         for id in loadOrder {
             guard let entry = entries[id] else { continue }
-            guard entry.manifest.contentScriptMatches.contains(where: { Self.chromeHostPattern($0, matches: url) }) else { continue }
+            guard entry.scriptHosts.contains(where: { Self.chromeHostPattern($0, matches: url) }) else { continue }
             wakeBackground(entry)
         }
     }
@@ -935,6 +966,16 @@ final class WebKitExtensionServices {
     }
 
     // MARK: - Store-driven events
+
+    func stopObserving() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        if let current = managementObserver {
+            current.store.removeChangeObserver(current.token)
+            managementObserver = nil
+        }
+        system.stopObserving()
+    }
 
     func startObserving() {
         guard observers.isEmpty else { return }

@@ -1163,4 +1163,63 @@ final class CommandBarRankingTests: XCTestCase {
         XCTAssertTrue(limited.contains { $0.id == root.id }, "The site's own address survives even behind a full set of its open tabs.")
         XCTAssertTrue(limited.contains { $0.id == search.id })
     }
+
+    // MARK: - shared preparation and filtering
+
+    func test_fuzzyMatcher_substringStrictnessScoresTheSameAsSubsequenceWhenTheTermOccurs() {
+        let cases: [(String, [String])] = [
+            ("git", ["GitHub", "https://github.com/orbit"]),
+            ("hub com", ["GitHub", "https://github.com/orbit"]),
+            ("café", ["Le Café — Menu", "https://cafe.example.com"]),
+            ("menu", ["Le Café — Menu"]),
+        ]
+        for (query, fields) in cases {
+            XCTAssertEqual(
+                FuzzyMatcher.matchQuery(query, in: fields, strictness: .substring),
+                FuzzyMatcher.matchQuery(query, in: fields, strictness: .subsequence),
+                "\(query) in \(fields)"
+            )
+        }
+    }
+
+    func test_fuzzyMatcher_preparedNonASCIITextScoresTheSameEveryTime() {
+        let query = FuzzyMatcher.PreparedQuery("cafe menu é")
+        let fields = [FuzzyMatcher.PreparedText("Le Café — cafe menu é")]
+        let first = FuzzyMatcher.matchQuery(query, in: fields)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(FuzzyMatcher.matchQuery(query, in: fields), first)
+        XCTAssertEqual(FuzzyMatcher.matchQuery("cafe menu é", in: ["Le Café — cafe menu é"]), first)
+    }
+
+    func test_results_neverOfferArchivedOtherSpaceOrExcludedTabs() {
+        let env = AppEnvironment()
+        env.state.profiles = [Profile(name: "Personal")]
+        let space = Space(name: "Personal", profileID: env.state.profiles[0].id)
+        let other = Space(name: "Work", profileID: env.state.profiles[0].id, order: 1)
+        env.state.spaces = [space, other]
+        env.state.activeSpaceID = space.id
+        let open = Tab(spaceID: space.id, url: URL(string: "https://zebra.example.com/open")!, title: "Zebra open")
+        let archived = Tab(spaceID: space.id, section: .archived, url: URL(string: "https://zebra.example.com/archived")!, title: "Zebra archived")
+        let elsewhere = Tab(spaceID: other.id, url: URL(string: "https://zebra.example.com/elsewhere")!, title: "Zebra elsewhere")
+        let current = Tab(spaceID: space.id, url: URL(string: "https://zebra.example.com/current")!, title: "Zebra current")
+        for tab in [open, archived, elsewhere, current] { env.state.tabs[tab.id] = tab }
+        env.activeTabID = current.id
+
+        let results = CommandBarEngine.results(query: "zebra", mode: .editURL(current.url), env: env, suggestions: [])
+        let offered = results.compactMap { result -> TabID? in
+            switch result.kind {
+            case .openTab(let id), .pinnedTab(let id): id
+            default: nil
+            }
+        }
+        XCTAssertEqual(offered, [open.id])
+    }
+
+    func test_relativeTime_olderThanAWeekUsesTheMediumDateStyle() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let date = now.addingTimeInterval(-30 * 86_400)
+        let expected = DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none)
+        XCTAssertEqual(CommandBarRelativeTime.string(from: date, relativeTo: now), expected)
+        XCTAssertEqual(CommandBarRelativeTime.string(from: date, relativeTo: now), expected)
+    }
 }

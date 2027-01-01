@@ -45,10 +45,13 @@ final class PageFitSettings {
 
     func setShowsOriginal(_ showsOriginal: Bool, host: String) {
         let host = host.lowercased()
+        guard showsOriginal != originalHosts.contains(host) else { return }
         if showsOriginal {
             originalHosts.insert(host)
         } else {
             originalHosts.remove(host)
         }
+        CameraWrapCoordinator.shared.settingsDidChange()
+        PageFitCoordinator.shared.originalChoiceDidChange(host: host)
     }
 }

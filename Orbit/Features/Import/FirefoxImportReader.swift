@@ -6,12 +6,12 @@ import SQLite3
 
 // MARK: - Profile discovery
 
-struct FirefoxProfile: Sendable, Hashable {
+nonisolated struct FirefoxProfile: Sendable, Hashable {
     var directory: URL
     var displayName: String
 }
 
-enum FirefoxProfileLocator {
+nonisolated enum FirefoxProfileLocator {
 
     static func rootDirectory(homeDirectory: URL) -> URL {
         homeDirectory.appendingPathComponent("Library/Application Support/Firefox", isDirectory: true)
@@ -105,7 +105,7 @@ enum FirefoxProfileLocator {
 
 // MARK: - Reader
 
-enum FirefoxImportReader {
+nonisolated enum FirefoxImportReader {
 
     static let rootGUIDs: [(guid: String, name: String)] = [
         ("toolbar_____", "Bookmarks Toolbar"),
@@ -135,29 +135,33 @@ enum FirefoxImportReader {
         let url = profile.directory.appendingPathComponent("places.sqlite", isDirectory: false)
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
 
-        let nodes = try ImportSQLiteSnapshot.withReadOnlyCopy(of: url, browser: browser) { handle in
-            // LEFT JOIN, not JOIN: a folder has no fk, and an inner join would drop every folder and its contents.
-            try ImportSQLiteSnapshot.query(
-                handle,
-                sql: """
-                SELECT b.id, b.parent, b.type, b.title, p.url, b.guid
-                FROM moz_bookmarks AS b
-                LEFT JOIN moz_places AS p ON p.id = b.fk
-                ORDER BY b.parent, b.position;
-                """,
-                browser: browser
-            ) { statement -> Node? in
-                let type = sqlite3_column_int64(statement, 2)
-                guard type == NodeType.bookmark || type == NodeType.folder else { return nil }
-                return Node(
-                    id: sqlite3_column_int64(statement, 0),
-                    parent: sqlite3_column_int64(statement, 1),
-                    type: type,
-                    title: ImportSQLiteSnapshot.columnText(statement, 3) ?? "",
-                    url: ImportSQLiteSnapshot.columnText(statement, 4).flatMap(importableURL),
-                    guid: ImportSQLiteSnapshot.columnText(statement, 5) ?? ""
-                )
-            }
+        return try ImportSQLiteSnapshot.withReadOnlyCopy(of: url, browser: browser) { handle in
+            try readBookmarks(browser: browser, places: handle)
+        }
+    }
+
+    static func readBookmarks(browser: ImportableBrowser, places handle: OpaquePointer) throws -> [ImportedBookmarkFolder] {
+        // LEFT JOIN, not JOIN: a folder has no fk, and an inner join would drop every folder and its contents.
+        let nodes = try ImportSQLiteSnapshot.query(
+            handle,
+            sql: """
+            SELECT b.id, b.parent, b.type, b.title, p.url, b.guid
+            FROM moz_bookmarks AS b
+            LEFT JOIN moz_places AS p ON p.id = b.fk
+            ORDER BY b.parent, b.position;
+            """,
+            browser: browser
+        ) { statement -> Node? in
+            let type = sqlite3_column_int64(statement, 2)
+            guard type == NodeType.bookmark || type == NodeType.folder else { return nil }
+            return Node(
+                id: sqlite3_column_int64(statement, 0),
+                parent: sqlite3_column_int64(statement, 1),
+                type: type,
+                title: ImportSQLiteSnapshot.columnText(statement, 3) ?? "",
+                url: ImportSQLiteSnapshot.columnText(statement, 4).flatMap(importableURL),
+                guid: ImportSQLiteSnapshot.columnText(statement, 5) ?? ""
+            )
         }
 
         var childrenByParent: [Int64: [Node]] = [:]
@@ -224,35 +228,39 @@ enum FirefoxImportReader {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
 
         return try ImportSQLiteSnapshot.withReadOnlyCopy(of: url, browser: browser) { handle in
-            // hidden = 0 drops framed subdocuments and redirect waypoints Firefox itself never shows in history.
-            try ImportSQLiteSnapshot.query(
-                handle,
-                sql: """
-                SELECT url, title, visit_count, typed, last_visit_date
-                FROM moz_places
-                WHERE last_visit_date IS NOT NULL
-                  AND last_visit_date > 0
-                  AND hidden = 0
-                  AND (url LIKE 'http://%' OR url LIKE 'https://%')
-                ORDER BY last_visit_date DESC
-                LIMIT ?;
-                """,
-                browser: browser,
-                bindInt64: [Int64(max(limit, 0))]
-            ) { statement -> ImportedVisit? in
-                guard let urlString = ImportSQLiteSnapshot.columnText(statement, 0),
-                      let visitURL = importableURL(urlString),
-                      let scheme = visitURL.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https"
-                else { return nil }
-                return ImportedVisit(
-                    url: visitURL,
-                    title: ImportSQLiteSnapshot.columnText(statement, 1) ?? "",
-                    visitedAt: ImportSQLiteSnapshot.dateFromPRTime(sqlite3_column_int64(statement, 4)),
-                    visitCount: max(Int(sqlite3_column_int64(statement, 2)), 1),
-                    wasTyped: sqlite3_column_int64(statement, 3) > 0
-                )
-            }
+            try readHistory(browser: browser, places: handle, limit: limit)
+        }
+    }
+
+    static func readHistory(browser: ImportableBrowser, places handle: OpaquePointer, limit: Int) throws -> [ImportedVisit] {
+        // hidden = 0 drops framed subdocuments and redirect waypoints Firefox itself never shows in history.
+        try ImportSQLiteSnapshot.query(
+            handle,
+            sql: """
+            SELECT url, title, visit_count, typed, last_visit_date
+            FROM moz_places
+            WHERE last_visit_date IS NOT NULL
+              AND last_visit_date > 0
+              AND hidden = 0
+              AND (url LIKE 'http://%' OR url LIKE 'https://%')
+            ORDER BY last_visit_date DESC
+            LIMIT ?;
+            """,
+            browser: browser,
+            bindInt64: [Int64(max(limit, 0))]
+        ) { statement -> ImportedVisit? in
+            guard let urlString = ImportSQLiteSnapshot.columnText(statement, 0),
+                  let visitURL = importableURL(urlString),
+                  let scheme = visitURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https"
+            else { return nil }
+            return ImportedVisit(
+                url: visitURL,
+                title: ImportSQLiteSnapshot.columnText(statement, 1) ?? "",
+                visitedAt: ImportSQLiteSnapshot.dateFromPRTime(sqlite3_column_int64(statement, 4)),
+                visitCount: max(Int(sqlite3_column_int64(statement, 2)), 1),
+                wasTyped: sqlite3_column_int64(statement, 3) > 0
+            )
         }
     }
 

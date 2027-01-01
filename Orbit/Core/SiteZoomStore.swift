@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 @MainActor
 enum SiteZoomStore {
@@ -16,6 +17,16 @@ enum SiteZoomStore {
     // Restricted to scheme, not "has a host": orbit://note/<uuid> parses host
     // "note", which would otherwise collapse every note onto one zoom entry.
     private static let zoomableSchemes: Set<String> = ["http", "https"]
+
+    private static var cache: (defaults: UserDefaults, generation: UInt64, levels: [String: Double])?
+
+    private nonisolated static let defaultsGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    private static let defaultsObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+    ) { _ in
+        defaultsGeneration.withLock { $0 &+= 1 }
+    }
 
     static func hostKey(for url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), zoomableSchemes.contains(scheme) else { return nil }
@@ -39,6 +50,7 @@ enum SiteZoomStore {
             levels[key] = clamped
         }
         defaults.set(levels, forKey: defaultsKey)
+        cache = nil
     }
 
     static func allZoomFactors() -> [String: Double] {
@@ -47,11 +59,16 @@ enum SiteZoomStore {
 
     static func removeAll() {
         defaults.removeObject(forKey: defaultsKey)
+        cache = nil
     }
 
     // A malformed payload reads as empty rather than trapping.
     private static func storedLevels() -> [String: Double] {
-        guard let raw = defaults.dictionary(forKey: defaultsKey) else { return [:] }
-        return raw.compactMapValues { $0 as? Double }
+        _ = defaultsObserver
+        let generation = defaultsGeneration.withLock { $0 }
+        if let cache, cache.defaults === defaults, cache.generation == generation { return cache.levels }
+        let levels = defaults.dictionary(forKey: defaultsKey)?.compactMapValues { $0 as? Double } ?? [:]
+        cache = (defaults, generation, levels)
+        return levels
     }
 }

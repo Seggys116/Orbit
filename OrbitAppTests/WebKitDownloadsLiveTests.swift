@@ -403,6 +403,24 @@ final class WebKitDownloadsLiveTests: LiveEnvironmentTestCase {
 
     // MARK: - Save page
 
+    func test_failedArchiveReleasesTheViewForTheNextSave() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 15) {
+            let contents = try await WebKitLiveEngineHost.makeContents()
+            defer { contents.close() }
+            do {
+                try await WebKitDownloads.withArchiveSlot(for: contents.webView) { () async throws -> Void in
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                XCTFail("The archive error must reach the caller")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteUnknown)
+            }
+            var acquired = false
+            await WebKitDownloads.withArchiveSlot(for: contents.webView) { acquired = true }
+            XCTAssertTrue(acquired)
+        }
+    }
+
     func test_savePageWritesAUniquelyNamedWebArchive() throws {
         try WebKitLiveEngineHost.runLive(timeout: 60) {
             let directory = try self.makeDirectory("SavePage")
@@ -459,6 +477,40 @@ extension WebKitDownloadsLiveTests {
         let page = try XCTUnwrap(env.webContents[source] as? WebKitWebContents)
         try await Self.poll("the links page") { page.navigationState.title == "Links" && !page.navigationState.isLoading }
         try await body(server, space, source, page)
+    }
+
+    func test_aDownloadTypedIntoASplitBlankPaneLeavesTheNewTabPage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, source, _ in
+                let blank = self.env.openTab(url: NewTabPageModel.url, in: space, activate: false)
+                XCTAssertNotNil(self.env.createSplit(existingTabID: source, newTabID: blank, edge: .right))
+                let file = server.baseURL.appendingPathComponent("attachment")
+                CommandBarActivation.navigate(to: file, in: self.env, spaceID: space, mode: .blankPane(blank))
+                try await self.waitForDownloads(1)
+                try await Self.poll("the pane back on its new tab page") {
+                    self.env.tab(blank)?.url == NewTabPageModel.url
+                        && self.env.webContents[blank]?.navigationState.url == NewTabPageModel.url
+                }
+            }
+        }
+    }
+
+    func test_goingBackFromAnAddressTypedAtOnceReturnsToTheNewTabPage() throws {
+        try WebKitLiveEngineHost.runLive(timeout: 60) {
+            try await self.withLinkPage { server, space, _, _ in
+                self.env.openNewTabPage()
+                let typed = try XCTUnwrap(self.env.activeTabID)
+                let destination = server.baseURL.appendingPathComponent("links")
+                CommandBarActivation.navigate(to: destination, in: self.env, spaceID: space, mode: .blankPane(typed))
+                let contents = try XCTUnwrap(self.env.webContents[typed] as? WebKitWebContents)
+                try await Self.poll("the typed page") {
+                    contents.navigationState.url == destination && !contents.navigationState.isLoading
+                }
+                XCTAssertTrue(contents.navigationState.canGoBack)
+                contents.goBack()
+                try await Self.poll("the new tab page again") { self.env.tab(typed)?.url == NewTabPageModel.url }
+            }
+        }
     }
 
     private func waitForDownloads(_ count: Int) async throws {
@@ -551,13 +603,13 @@ extension WebKitDownloadsLiveTests {
                 XCTAssertNotNil(self.env.webContents[interstitial])
                 self.env.openNewTabPage()
                 let typed = try XCTUnwrap(self.env.activeTabID)
-                let blank = try XCTUnwrap(self.env.webContents[typed] as? WebKitWebContents)
-                try await WebKitLiveEngineHost.waitUntilStoppedLoading(blank)
+                XCTAssertNil(self.env.webContents[typed])
                 CommandBarActivation.navigate(to: file, in: self.env, spaceID: space, mode: .blankPane(typed))
+                let materialized = try XCTUnwrap(self.env.webContents[typed] as? WebKitWebContents)
                 try await self.waitForDownloads(3)
                 XCTAssertEqual(self.env.activeTabID, typed)
                 XCTAssertTrue(self.env.isNewTabPageActive(in: space))
-                XCTAssertTrue(self.env.webContents[typed] === blank)
+                XCTAssertTrue(self.env.webContents[typed] === materialized)
                 CommandBarActivation.navigate(to: file, in: self.env, spaceID: space, mode: .newTab)
                 let direct = try XCTUnwrap(self.env.activeTabID)
                 XCTAssertNotEqual(direct, typed)

@@ -17,12 +17,19 @@ nonisolated enum FuzzyMatcher {
         let lowered: String
         /// The lowered UTF-8, only when the original is pure ASCII. There every Character is one byte, so byte-wise matching is exactly the Character-wise algorithm; anything else takes the original String path.
         let bytes: [UInt8]?
+        let characters: [Character]
 
         init(_ text: String) {
             original = text
             lowered = text.lowercased()
             // CR is excluded because "\r\n" is a single Character.
-            bytes = text.utf8.allSatisfy { $0 < 128 && $0 != 13 } ? Array(lowered.utf8) : nil
+            if text.utf8.allSatisfy({ $0 < 128 && $0 != 13 }) {
+                bytes = Array(lowered.utf8)
+                characters = []
+            } else {
+                bytes = nil
+                characters = Array(lowered)
+            }
         }
 
         var isEmpty: Bool { original.isEmpty }
@@ -79,19 +86,19 @@ nonisolated enum FuzzyMatcher {
         return match(term: PreparedQuery.Term(pattern), in: PreparedText(text))
     }
 
-    private static func match(term: PreparedQuery.Term, in text: PreparedText) -> Double? {
+    private static func match(term: PreparedQuery.Term, in text: PreparedText, knownSubstring: Bool = false) -> Double? {
         if let pattern = term.bytes, let textBytes = text.bytes {
             guard var score = subsequenceScore(pattern: pattern, text: textBytes, isBoundary: { $0 == 32 || $0 == 46 || $0 == 47 || $0 == 45 }) else {
                 return nil
             }
             score += max(0, 4.0 - Double(textBytes.count) * 0.02)
-            if contains(textBytes, pattern) { score += 6 }
+            if knownSubstring || contains(textBytes, pattern) { score += 6 }
             if textBytes.starts(with: pattern) { score += 10 }
             return score
         }
 
         let patternChars = term.bytes != nil ? Array(term.lowered) : term.characters
-        let textChars = Array(text.lowered)
+        let textChars = text.bytes == nil ? text.characters : Array(text.lowered)
         guard var score = subsequenceScore(pattern: patternChars, text: textChars, isBoundary: { $0 == " " || $0 == "." || $0 == "/" || $0 == "-" }) else {
             return nil
         }
@@ -170,7 +177,7 @@ nonisolated enum FuzzyMatcher {
             var best: Double?
             for field in fields where !field.isEmpty {
                 if strictness == .substring, !containsSubstring(term, in: field) { continue }
-                guard let score = match(term: term, in: field) else { continue }
+                guard let score = match(term: term, in: field, knownSubstring: strictness == .substring) else { continue }
                 if best == nil || score > best! { best = score }
             }
             guard let best else { return nil }

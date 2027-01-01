@@ -310,6 +310,16 @@ final class OrbitAcrylicBackdropView: NSVisualEffectView {
 class OrbitPageWindow: NSWindow {
     private(set) var silencedPageKeys = 0
 
+    // the app's current event is only the last one dequeued, so an event handed straight to the window never appears there
+    private(set) var dispatchingEventType: NSEvent.EventType?
+
+    override func sendEvent(_ event: NSEvent) {
+        let outer = dispatchingEventType
+        dispatchingEventType = event.type
+        defer { dispatchingEventType = outer }
+        super.sendEvent(event)
+    }
+
     // in a window that is not key, appkit calls this for a press in the title bar band on a view that refuses first clicks, and no mouseDown is ever sent
     override func performDrag(with event: NSEvent) {
         if (contentView as? OrbitWindowContentView)?.isPressOnItem(event) == true { return }
@@ -386,8 +396,17 @@ final class OrbitWindowContentView: NSView {
     // to a SwiftUI container; recover by asking the tree directly for the topmost click-catcher.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let resolved = super.hitTest(point)
-        guard OrbitWindowContentView.isSwiftUIContainer(resolved) else { return resolved }
+        guard !OrbitWindowContentView.skipsClickRecovery(during: (window as? OrbitPageWindow)?.dispatchingEventType),
+              OrbitWindowContentView.isSwiftUIContainer(resolved) else { return resolved }
         return OrbitWindowContentView.topmostClickCatcher(in: self, atPointInWindow: convert(point, to: nil)) ?? resolved
+    }
+
+    // pointer travel and scrolling never press anything, but a live sidebar drag reports itself as mouse movement
+    static func skipsClickRecovery(during type: NSEvent.EventType?) -> Bool {
+        switch type {
+        case .mouseMoved, .cursorUpdate, .scrollWheel: !SidebarDragSession.hasInFlightDrag
+        default: false
+        }
     }
 
     private enum CatcherSearch {
@@ -401,10 +420,17 @@ final class OrbitWindowContentView: NSView {
     // framework the class lives in is the test, with the two long-standing names kept for stand-ins in tests.
     static func isSwiftUIContainer(_ view: NSView?) -> Bool {
         guard let view else { return false }
-        let name = "\(type(of: view))"
-        if name.hasPrefix("NSHostingView") || name == "_NSGraphicsView" { return true }
-        return Bundle(for: type(of: view)).bundleIdentifier == "com.apple.SwiftUI"
+        let viewClass: AnyClass = type(of: view)
+        let key = ObjectIdentifier(viewClass)
+        if let cached = swiftUIContainerCache[key] { return cached }
+        let name = "\(viewClass)"
+        let isContainer = name.hasPrefix("NSHostingView") || name == "_NSGraphicsView"
+            || Bundle(for: viewClass).bundleIdentifier == "com.apple.SwiftUI"
+        swiftUIContainerCache[key] = isContainer
+        return isContainer
     }
+
+    private static var swiftUIContainerCache: [ObjectIdentifier: Bool] = [:]
 
     static func topmostClickCatcher(in root: NSView, atPointInWindow pointInWindow: NSPoint) -> NSView? {
         if case .found(let catcher) = searchForCatcher(in: root, atPointInWindow: pointInWindow) { return catcher }
@@ -422,8 +448,6 @@ final class OrbitWindowContentView: NSView {
             if case .none = result { continue }
             return result
         }
-        // isHidden/alphaValue guard needed: this walk calls hitTest directly on the catcher,
-        // bypassing AppKit's own skip of hidden/transparent subviews during a normal walk.
         guard !root.isHidden, root.alphaValue > 0 else { return .none }
         // hitTest takes a point in the catcher's own superview's space; see
         // ClickCatcherHitTesting.swift for why comparing it to bounds directly is wrong.

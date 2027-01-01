@@ -17,6 +17,13 @@ final class CameraWrapCoordinator {
     private static let mutationInterval: Duration = .seconds(1)
     // how long the page must stay still after scrolling before it counts as at rest.
     private static let restInterval: Duration = .milliseconds(250)
+    // how far the page must move from where it was last wrapped before it is looked at again.
+    private static let meaningfulScroll: CGFloat = 8
+
+    private struct ScrollPosition {
+        var offset: CGPoint
+        let zoom: CGFloat
+    }
 
     private struct Entry {
         weak var tab: WebTab?
@@ -35,11 +42,14 @@ final class CameraWrapCoordinator {
         var observations: [NSKeyValueObservation] = []
         var lastScroll: ContinuousClock.Instant?
         var restTask: Task<Void, Never>?
+        var wrapped: ScrollPosition?
     }
 
     private var entries: [TabID: Entry] = [:]
     private let cache = CameraWrapCache()
     private let settings = PageFitSettings.shared
+    // set while orbit moves the page's inset, so the scroll that causes is not taken for the page's own.
+    private var isInsetting = false
 
     private init() {}
 
@@ -170,7 +180,9 @@ final class CameraWrapCoordinator {
     }
 
     private func scrollDidMove(_ tab: WebTab) {
-        guard hasExclusions(tab) else { return }
+        guard !isInsetting, let entry = entries[tab.id], !entry.exclusions.isEmpty else { return }
+        // a held back run waits for any movement to come to rest, however small.
+        guard entry.restTask != nil || entry.waitingForRest || Self.hasMoved(tab, from: entry.wrapped) else { return }
         entries[tab.id]?.lastScroll = .now
         guard entries[tab.id]?.restTask == nil else { return }
         entries[tab.id]?.restTask = Task { [weak self, weak tab] in
@@ -195,6 +207,29 @@ final class CameraWrapCoordinator {
         return line.map { "\(message) (line \($0))" } ?? message
     }
 
+    private static func position(of tab: WebTab) -> ScrollPosition {
+        let scrollView = tab.webView.scrollView
+        return ScrollPosition(offset: scrollView.contentOffset, zoom: scrollView.zoomScale)
+    }
+
+    private static func hasMoved(_ tab: WebTab, from wrapped: ScrollPosition?) -> Bool {
+        guard let wrapped else { return true }
+        let now = position(of: tab)
+        return abs(now.offset.x - wrapped.offset.x) > meaningfulScroll
+            || abs(now.offset.y - wrapped.offset.y) > meaningfulScroll
+            || abs(now.zoom - wrapped.zoom) > 0.01
+    }
+
+    private func setTopInset(_ inset: CGFloat, for tab: WebTab) {
+        let before = tab.webView.scrollView.contentOffset
+        isInsetting = true
+        tab.setCameraTopInset(inset)
+        isInsetting = false
+        let after = tab.webView.scrollView.contentOffset
+        entries[tab.id]?.wrapped?.offset.x += after.x - before.x
+        entries[tab.id]?.wrapped?.offset.y += after.y - before.y
+    }
+
     private static func isAtRest(_ tab: WebTab) -> Bool {
         let scrollView = tab.webView.scrollView
         return !scrollView.isTracking && !scrollView.isDecelerating && !scrollView.isZooming && !scrollView.isZoomBouncing
@@ -212,8 +247,12 @@ final class CameraWrapCoordinator {
         entry.lastSpots = []
         entry.lastDecisions = []
         entry.lastApplied = []
+        // nothing to watch for without a camera over the page; a new exclusion observes again.
+        entry.observations.forEach { $0.invalidate() }
+        entry.observations = []
+        entry.wrapped = nil
         entries[tab.id] = entry
-        tab.setCameraTopInset(0)
+        setTopInset(0, for: tab)
         guard hadEdits else { return }
         Task { [weak tab] in
             guard let tab else { return }
@@ -240,11 +279,12 @@ final class CameraWrapCoordinator {
         let scheme = url?.scheme?.lowercased()
         let canEdit = scheme == "http" || scheme == "https" || scheme == "file"
         let fitsPages = settings.isEnabled && !(host.map { settings.showsOriginal(host: $0) } ?? false)
+        entries[tab.id]?.wrapped = Self.position(of: tab)
 
         guard canEdit, fitsPages else {
             if entry.hasEdits { await removeEdits(from: tab) }
             guard isCurrent(tab, url: url, exclusions: exclusions) else { return }
-            tab.setCameraTopInset(Self.topInset(for: Array(exclusions.indices), in: exclusions, baseTop: baseTop))
+            setTopInset(Self.topInset(for: Array(exclusions.indices), in: exclusions, baseTop: baseTop), for: tab)
             tab.sampleTopColor()
             return
         }
@@ -257,7 +297,7 @@ final class CameraWrapCoordinator {
         } catch {
             Self.logger.error("camera wrap probe failed: \(Self.describe(error), privacy: .public)")
             guard isCurrent(tab, url: url, exclusions: exclusions) else { return }
-            tab.setCameraTopInset(Self.topInset(for: Array(exclusions.indices), in: exclusions, baseTop: baseTop))
+            setTopInset(Self.topInset(for: Array(exclusions.indices), in: exclusions, baseTop: baseTop), for: tab)
             return
         }
         guard isCurrent(tab, url: url, exclusions: exclusions) else { return }
@@ -316,7 +356,7 @@ final class CameraWrapCoordinator {
             // only something a person reads or uses left under the camera is worth moving the whole page for.
             return spot.targets.contains { $0.isImportant && !applied.contains(CameraWrapElementID(index: spot.i, element: $0.k)) }
         }.map(\.i)
-        tab.setCameraTopInset(Self.topInset(for: inset, in: exclusions, baseTop: baseTop))
+        setTopInset(Self.topInset(for: inset, in: exclusions, baseTop: baseTop), for: tab)
         tab.sampleTopColor()
     }
 

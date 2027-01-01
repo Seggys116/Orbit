@@ -498,15 +498,20 @@ struct TopTabRowListColumns: View {
     let model: TopTabRowModel
     var onPointerClose: (TopTabRowStop) -> Void = { _ in }
 
+    private var tallestColumn: CGFloat {
+        layout.columns.map { content.entries[$0].reduce(0) { $0 + $1.height } }.max() ?? 0
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: TopTabRowListLayout.columnGap) {
             ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, range in
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(content.entries[range]) { row($0) }
                 }
                 .frame(width: layout.columnWidth)
             }
         }
+        .frame(height: tallestColumn, alignment: .top)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .orbitAnimation(OrbitMotion.reorder, value: content.entries.map(\.id))
     }

@@ -117,7 +117,8 @@ extension AppEnvironment: WebContentsDelegate {
         // A load in a background tab must re-apply its colour scheme when the tab is next shown.
         if contents.navigationState.isLoading { PageColorSchemeScript.forgetSettled(for: contents.id) }
         setNavigationState(contents.navigationState, for: tabID)
-        guard let existing = state.tabs[tabID] else { return }
+        // the address asked for stands while the native page before it finishes
+        guard loadsAwaitingNativePage[tabID] == nil, let existing = state.tabs[tabID] else { return }
         var tab = existing
         if let url = contents.navigationState.url, url != tab.url {
             // The icon belongs to the site the page came from; kept across a move to another host it was shown, and cached, as the new site's.
@@ -200,6 +201,11 @@ extension AppEnvironment: WebContentsDelegate {
         LaunchGate.shared.pageDidCommit()
 
         guard let tabID = tabID(for: contents) else { return }
+        // what this commit would clear belongs to the load waiting behind it
+        if loadsAwaitingNativePage[tabID] != nil {
+            quietLoadTabIDs.remove(tabID)
+            return
+        }
         pendingDownloadDiscards.removeValue(forKey: tabID)
         if (contents as? WebKitWebContents)?.hasBlankPopupDocument == true, initialDownloadActions[tabID] != nil { return }
         initialDownloadActions.removeValue(forKey: tabID)
@@ -226,10 +232,12 @@ extension AppEnvironment: WebContentsDelegate {
         noteHistoryTitle(contents.navigationState.title, for: url, spaceID: tab.spaceID)
         SiteDarkModeRuntime.shared.pageDidFinishLoading(contents, url: url)
         ReaderCoordinator.shared.pageDidFinishLoading(tabID: tabID, env: self)
+        nativePageDidFinish(tabID, in: contents)
     }
 
     func webContents(_ contents: WebContents, didFailLoading error: EngineError) {
         guard let tabID = tabID(for: contents) else { return }
+        if error.code != .cancelled, nativePageDidFinish(tabID, in: contents) { return }
         pendingDownloadDiscards.removeValue(forKey: tabID)
         // a link with no preceding page needs somewhere to show the refusal.
         if error.code == .certificateInvalid || error.code == .cancelled,

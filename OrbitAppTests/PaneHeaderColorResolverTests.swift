@@ -360,6 +360,142 @@ final class PaneHeaderColorResolverTests: XCTestCase {
         )
     }
 
+    // MARK: - per-tab observation, shared reads and the hint bound
+
+    func test_aReadingInOneTabDoesNotInvalidateAnothersReader() async {
+        let url = URL(string: "https://quiet-neighbour.example.com")!
+        let other = URL(string: "https://busy-neighbour.example.com")!
+        _ = await PaneHeaderColorResolver.shared.sample(tab: tabID, url: url, contents: page(returning: "#336699"))
+
+        var notifications = 0
+        withObservationTracking {
+            _ = PaneHeaderColorResolver.shared.color(forTab: tabID, url: url)
+        } onChange: {
+            notifications += 1
+        }
+        _ = await PaneHeaderColorResolver.shared.sample(tab: UUID(), url: other, contents: page(returning: "#ffffff"))
+
+        XCTAssertEqual(notifications, 0)
+    }
+
+    func test_forgettingATabInvalidatesItsReaders() async {
+        let url = URL(string: "https://forgotten.example.com")!
+        _ = await PaneHeaderColorResolver.shared.sample(tab: tabID, url: url, contents: page(returning: "#336699"))
+        var notifications = 0
+        withObservationTracking {
+            _ = PaneHeaderColorResolver.shared.color(forTab: tabID, url: url)
+        } onChange: {
+            notifications += 1
+        }
+
+        PaneHeaderColorResolver.shared.forget(tab: tabID)
+
+        XCTAssertEqual(notifications, 1)
+    }
+
+    func test_readingAnUnknownOrForgottenTabKeepsNothing() async {
+        let url = URL(string: "https://never-kept.example.com")!
+        let resolver = PaneHeaderColorResolver.shared
+        for _ in 0..<50 {
+            let unknown = UUID()
+            _ = resolver.color(forTab: unknown, url: url)
+            _ = resolver.documentColor(forTab: unknown)
+            _ = resolver.hasSettledReading(forTab: unknown, url: url)
+        }
+        XCTAssertEqual(resolver._test_trackedTabs, 0)
+
+        _ = await resolver.sample(tab: tabID, url: url, contents: page(returning: "#336699"))
+        XCTAssertEqual(resolver._test_trackedTabs, 1)
+        resolver.forget(tab: tabID)
+        _ = resolver.color(forTab: tabID, url: url)
+        _ = resolver.documentColor(forTab: tabID)
+        XCTAssertEqual(resolver._test_trackedTabs, 0)
+    }
+
+    func test_aReaderOfATabWithNoBoxIsToldOfItsFirstReading() async {
+        let url = URL(string: "https://first-reading.example.com")!
+        var notifications = 0
+        withObservationTracking {
+            _ = PaneHeaderColorResolver.shared.documentColor(forTab: tabID)
+        } onChange: {
+            notifications += 1
+        }
+
+        _ = await PaneHeaderColorResolver.shared.sample(tab: tabID, url: url, contents: page(returning: "#336699"))
+
+        XCTAssertEqual(notifications, 1)
+    }
+
+    func test_linkAndPresentationReadsKeepNothingAndSeeTheFirstWrite() {
+        let links = LinkHoverStatus()
+        let contentsID = UUID()
+        var notifications = 0
+        withObservationTracking {
+            _ = links.url(forContents: contentsID)
+        } onChange: {
+            notifications += 1
+        }
+        links.report(nil, forContents: contentsID)
+        XCTAssertEqual(links._test_trackedPages, 0)
+        links.report(URL(string: "https://example.com")!, forContents: contentsID)
+        XCTAssertEqual(notifications, 1)
+        links.forget(contentsID: contentsID)
+        XCTAssertNil(links.url(forContents: contentsID))
+        XCTAssertEqual(links._test_trackedPages, 0)
+
+        let presentation = WebContentsPresentation.shared
+        let before = presentation._test_trackedPages
+        let contents = MockWebContents()
+        XCTAssertTrue(presentation.isUnclaimed(contents))
+        XCTAssertNil(presentation.frozenFrame(for: contents))
+        XCTAssertEqual(presentation.presentationRequest(for: contents), 0)
+        XCTAssertEqual(presentation._test_trackedPages, before)
+
+        var claims = 0
+        withObservationTracking {
+            _ = presentation.isUnclaimed(contents)
+        } onChange: {
+            claims += 1
+        }
+        let host = UUID()
+        presentation.claim(host, of: contents)
+        XCTAssertEqual(claims, 1)
+        XCTAssertTrue(presentation.isOwner(host, of: contents))
+        presentation.unregister(host, for: contents)
+        XCTAssertFalse(presentation.isOwner(host, of: contents))
+        XCTAssertEqual(presentation._test_trackedPages, before)
+    }
+
+    func test_twoCallersAskingAtOnceShareOneRead() async {
+        let url = URL(string: "https://shared-read.example.com")!
+        let mock = page(returning: "#336699")
+        let tab = tabID
+
+        // both callers are queued on the main actor ahead of the read the first one starts
+        let first = Task { await PaneHeaderColorResolver.shared.sample(tab: tab, url: url, contents: mock) }
+        let second = Task { await PaneHeaderColorResolver.shared.sample(tab: tab, url: url, contents: mock) }
+        let colors = await (first.value, second.value)
+
+        XCTAssertNotNil(colors.0)
+        XCTAssertEqual(colors.0, colors.1)
+        XCTAssertEqual(mock.evaluateJavaScriptCallCount, 1)
+    }
+
+    func test_theURLHintsAreBoundedAndKeepTheRecentlyUsedOnes() async {
+        let mock = page(returning: "#336699")
+        let kept = URL(string: "https://hint.example.com/0")!
+        let dropped = URL(string: "https://hint.example.com/1")!
+        for index in 0..<PaneHeaderColorResolver.maximumHints {
+            _ = await PaneHeaderColorResolver.shared.sample(tab: tabID, url: URL(string: "https://hint.example.com/\(index)")!, contents: mock)
+        }
+        XCTAssertNotNil(PaneHeaderColorResolver.shared.cachedColor(for: kept))
+
+        _ = await PaneHeaderColorResolver.shared.sample(tab: tabID, url: URL(string: "https://hint.example.com/overflow")!, contents: mock)
+
+        XCTAssertNotNil(PaneHeaderColorResolver.shared.cachedColor(for: kept))
+        XCTAssertNil(PaneHeaderColorResolver.shared.cachedColor(for: dropped))
+    }
+
     // MARK: - The painted colour is the colour the glyphs are picked for
 
     func test_composited_leavesAnOpaqueColourExactlyAsItIs() {

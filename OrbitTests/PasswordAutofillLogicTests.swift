@@ -1,4 +1,5 @@
 import CoreGraphics
+import WebKit
 import XCTest
 
 // The Foundation-only decisions behind password autofill (Orbit/Features/Passwords/PasswordAutofillLogic.swift):
@@ -321,5 +322,89 @@ final class PasswordFieldGeometryTests: XCTestCase {
             cssRect: CGRect(x: 0, y: 0, width: 200, height: 30), zoom: 0, viewFrameOnScreen: view
         ))
         XCTAssertEqual(rect.width, 200, accuracy: 0.001)
+    }
+}
+
+// MARK: - the page script's capture, in a real web view
+
+@MainActor
+final class PasswordAutofillScriptCaptureTests: XCTestCase {
+
+    private final class Sink: NSObject, WKScriptMessageHandler {
+        private(set) var submissions: [String] = []
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let body = message.body as? [String: Any], body["t"] as? String == "submit" else { return }
+            submissions.append(["via", "step", "username", "password"].map { "\(body[$0] ?? "")" }.joined(separator: "|"))
+        }
+    }
+
+    private static let helpers = """
+    function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true, composed: true })); }
+    function type(id, text) { var el = document.getElementById(id); el.value = ''; for (const c of text) { el.value += c; fire(el, 'input'); } }
+    function erase(id) { var el = document.getElementById(id); el.value = ''; fire(el, 'input'); }
+    function click(id) { document.getElementById(id).dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); }
+    """
+
+    private static let login = "<form onsubmit='return false'><input id='u' type='email' autocomplete='username'><input id='p' type='password'><button id='go' type='button'>Sign in</button></form>"
+
+    // script-made events are never trusted, so the trust check alone is taken out of the source under test
+    private func captured(_ html: String, _ script: String, expecting count: Int) async throws -> [String] {
+        let sink = Sink()
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(sink, name: PasswordAutofillScript.handlerName)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: PasswordAutofillScript.source.replacingOccurrences(of: "!event.isTrusted", with: "false"),
+            injectionTime: .atDocumentStart, forMainFrameOnly: false
+        ))
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
+        webView.loadHTMLString("<html><body>\(html)</body></html>", baseURL: URL(string: "https://login.example.test/"))
+        try await waitUntil { (try? await webView.evaluateJavaScript("document.readyState === 'complete' && !!window.__orbitPasswords")) as? Bool == true }
+        _ = try await webView.evaluateJavaScript(Self.helpers + script + "; true")
+        try await waitUntil { sink.submissions.count >= count }
+        try await Task.sleep(for: .milliseconds(300))
+        return sink.submissions
+    }
+
+    private func waitUntil(_ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testTheLastTypedCharactersReachACaptureMadeByRemovingTheField() async throws {
+        let result = try await captured(Self.login, "type('u','ann@x.test'); type('p','secret-1'); document.getElementById('p').remove()", expecting: 1)
+        XCTAssertEqual(result, ["removed|full|ann@x.test|secret-1"])
+    }
+
+    func testAPasswordThePageFilledIsPickedUpByLaterTyping() async throws {
+        let result = try await captured(
+            Self.login, "type('u','hal@x.test'); document.getElementById('p').value = 'pw-8'; type('u','hal2@x.test'); document.getElementById('p').remove()", expecting: 1
+        )
+        XCTAssertEqual(result, ["removed|full|hal2@x.test|pw-8"])
+    }
+
+    func testErasingAFieldAndTypingElsewhereDropsWhatItHeld() async throws {
+        let result = try await captured(
+            Self.login, "type('u','fay@x.test'); type('p','pw-6'); erase('u'); type('p','pw-7'); document.getElementById('p').remove()", expecting: 1
+        )
+        XCTAssertEqual(result, ["removed|password||pw-7"])
+    }
+
+    func testAChangedPasswordFollowsTheFieldBeingTyped() async throws {
+        let form = "<form><input id='c' type='password' autocomplete='current-password'><input id='n' type='password' autocomplete='new-password'></form>"
+        let result = try await captured(form, "type('c','old'); type('n','brand-new'); type('n','brand-new2'); document.getElementById('n').remove()", expecting: 1)
+        XCTAssertEqual(result, ["removed|password||brand-new2"])
+    }
+
+    func testAButtonIsCapturedOnlyWhenAFieldHoldsSomething() async throws {
+        let formless = "<div><input id='u' type='text' name='username'><input id='p' type='password'><button id='go'>Log in</button></div>"
+        let empty = try await captured(formless, "click('go')", expecting: 0)
+        XCTAssertEqual(empty, [])
+        let filled = try await captured(
+            formless, "document.getElementById('u').value = 'cy'; document.getElementById('p').value = 'pw-3'; click('go')", expecting: 1
+        )
+        XCTAssertEqual(filled, ["click|full|cy|pw-3"])
     }
 }

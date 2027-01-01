@@ -131,13 +131,15 @@ struct RecentHistory: View {
     }
 
     private func load() async {
-        guard !space.isTemporary, let history = browser.history, browser.profile(for: space)?.isPersistent ?? true else {
+        guard !space.isTemporary, browser.profile(for: space)?.isPersistent ?? true,
+              let history = await browser.resolveHistory() else {
             entries = []
             return
         }
         let profileID = space.profileID
         let range = Date().addingTimeInterval(-30 * 24 * 60 * 60)...Date()
-        let found = (try? history.entries(in: range, limit: 200)) ?? []
+        let found = (try? await history.entries(in: range, limit: 200)) ?? []
+        guard !Task.isCancelled else { return }
         var seen = Set<String>()
         entries = found
             .filter { $0.profileID == profileID && !StartPage.isInternal($0.url) }

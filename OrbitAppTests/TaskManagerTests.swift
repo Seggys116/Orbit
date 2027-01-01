@@ -52,7 +52,7 @@ final class OrbitProcessMonitorTests: XCTestCase {
         let ownProcess = try XCTUnwrap(second.processes.first { $0.processID == getpid() })
 
         XCTAssertGreaterThan(
-            ownProcess.cpuPercent, 0,
+            ownProcess.cpuPercent, 20,
             "This process spun a core for 150ms between the two samples and the monitor reported \(ownProcess.cpuPercent)%."
         )
         XCTAssertGreaterThan(
@@ -95,6 +95,17 @@ final class OrbitProcessMonitorTests: XCTestCase {
             200, accuracy: 0.0001,
             "A multi-threaded web content process genuinely exceeds one core, and clamping it would hide exactly the case this window is for."
         )
+    }
+
+    func test_machTicksAreScaledIntoNanoseconds() {
+        XCTAssertEqual(OrbitProcessMonitor.nanoseconds(fromMachTicks: 24_000_000, numer: 125, denom: 3), 1_000_000_000)
+        XCTAssertEqual(OrbitProcessMonitor.nanoseconds(fromMachTicks: 1_234, numer: 1, denom: 1), 1_234)
+        XCTAssertEqual(
+            OrbitProcessMonitor.nanoseconds(fromMachTicks: UInt64.max / 100, numer: 125, denom: 3),
+            UInt64((UInt128(UInt64.max / 100) * 125) / 3),
+            "The intermediate product exceeds 64 bits and must not wrap."
+        )
+        XCTAssertEqual(OrbitProcessMonitor.nanoseconds(fromMachTicks: .max, numer: 125, denom: 3), .max)
     }
 
     // MARK: - Roles
@@ -422,6 +433,46 @@ final class TaskManagerModelTests: XCTestCase {
 
         model.windowVisibilityDidChange(isVisible: true)
         XCTAssertTrue(model.isSampling)
+    }
+
+    func test_startingTheModelFillsTheListFromABackgroundSample() async throws {
+        let model = TaskManagerModel(attributionProvider: { .none })
+        model.start()
+        defer { model.stop() }
+
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.processes.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(model.processes.first?.processID, getpid())
+    }
+
+    func test_closingKeepsTheRowsUntilTheNextTurnAndThenDropsThem() async throws {
+        let model = TaskManagerModel(attributionProvider: { .none })
+        model.refresh()
+
+        model.releaseRetainedSampleAfterClose()
+        XCTAssertFalse(model.processes.isEmpty, "The closing window must not flash an empty table.")
+
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !model.processes.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.processes.isEmpty)
+    }
+
+    func test_reopeningBeforeTheReleaseRanStartsANewInterval() {
+        let model = TaskManagerModel(attributionProvider: { .none })
+        model.refresh()
+        model.refresh()
+        XCTAssertTrue(model.hasMeasuredCPU)
+
+        model.releaseRetainedSampleAfterClose()
+        model.start()
+        defer { model.stop() }
+
+        XCTAssertFalse(model.hasMeasuredCPU)
     }
 
     func test_theModelListsWhateverTheAttributionProviderReports() throws {

@@ -98,39 +98,76 @@ public enum BrowserImportCoordinator {
         env: AppEnvironment
     ) -> BookmarkApplyResult {
         var result = BookmarkApplyResult()
-        guard env.store.space(spaceID) != nil else { return result }
+        guard let space = env.store.space(spaceID) else { return result }
         guard !root.isEmpty else { return result }
 
         let name = uniqueRootFolderName(root.name, in: spaceID, env: env)
-        let rootFolderID = env.store.createFolder(name: name, in: spaceID)
-        result.foldersCreated += 1
+        let section: TabSection = space.isTemporary ? .today : .pinned
+        var tabs: [TabID: Tab] = [:]
+        var todayIDs: [TabID] = []
+        let tree = folder(
+            from: root,
+            named: name,
+            spaceID: spaceID,
+            section: section,
+            tabs: &tabs,
+            todayIDs: &todayIDs,
+            result: &result
+        )
 
-        apply(folder: root, intoFolder: rootFolderID, spaceID: spaceID, env: env, result: &result)
+        // one mutation for the whole tree: each one copies the document and queues an autosave
+        env.store.mutateState(spacesChanged: true) { state in
+            guard let index = state.spaces.firstIndex(where: { $0.id == spaceID }) else { return }
+            state.tabs.merge(tabs) { _, new in new }
+            state.spaces[index].pinned.append(.folder(tree))
+            state.spaces[index].today.append(contentsOf: todayIDs)
+        }
         return result
     }
 
-    private static func apply(
-        folder: ImportedBookmarkFolder,
-        intoFolder parentID: FolderID,
+    private static func folder(
+        from imported: ImportedBookmarkFolder,
+        named name: String,
         spaceID: SpaceID,
-        env: AppEnvironment,
+        section: TabSection,
+        tabs: inout [TabID: Tab],
+        todayIDs: inout [TabID],
         result: inout BookmarkApplyResult
-    ) {
-        for bookmark in folder.bookmarks {
-            let tabID = env.store.openTab(url: bookmark.url, in: spaceID, section: .pinned, activate: false)
-            env.store.moveNode(tabID, toParent: parentID, atIndex: .max, in: spaceID)
+    ) -> Folder {
+        result.foldersCreated += 1
+        var children: [SidebarNode] = []
+
+        for bookmark in imported.bookmarks {
             let title = bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty {
-                env.store.renameTab(tabID, to: title)
+            let tab = Tab(
+                spaceID: spaceID,
+                section: section,
+                url: bookmark.url,
+                customTitle: title.isEmpty ? nil : title,
+                pinnedURL: section == .pinned ? bookmark.url : nil
+            )
+            tabs[tab.id] = tab
+            if section == .pinned {
+                children.append(.tab(tab.id))
+            } else {
+                todayIDs.append(tab.id)
             }
             result.bookmarksImported += 1
         }
 
-        for subfolder in folder.subfolders {
-            let childID = env.store.createFolder(name: subfolder.name, in: spaceID, parent: parentID)
-            result.foldersCreated += 1
-            apply(folder: subfolder, intoFolder: childID, spaceID: spaceID, env: env, result: &result)
+        for subfolder in imported.subfolders {
+            children.append(.folder(folder(
+                from: subfolder,
+                named: subfolder.name,
+                spaceID: spaceID,
+                section: section,
+                tabs: &tabs,
+                todayIDs: &todayIDs,
+                result: &result
+            )))
         }
+
+        return Folder(name: name, children: children)
     }
 
     private static func uniqueRootFolderName(
@@ -162,16 +199,15 @@ public enum BrowserImportCoordinator {
         let profileID = space.profileID
 
         let store: HistoryStore
-        if let historyStore {
-            store = historyStore
+        if let shared = historyStore ?? env.browserHistory {
+            store = shared
         } else {
             guard let opened = try? HistoryStore() else { return 0 }
             store = opened
         }
 
-        var recorded = 0
-        for (processed, visit) in visits.enumerated() {
-            let historyVisit = HistoryVisit(
+        let historyVisits = visits.map { visit in
+            HistoryVisit(
                 url: visit.url,
                 title: visit.title,
                 profileID: profileID,
@@ -179,22 +215,44 @@ public enum BrowserImportCoordinator {
                 wasTyped: visit.wasTyped,
                 visitedAt: visit.visitedAt
             )
-            do {
-                _ = try await store.record(visit: historyVisit)
-                recorded += 1
-            } catch {
-                // A visit the store rejects still counts as processed, so the bar reaches its total.
-            }
-            if (processed + 1) % ImportProgressCadence.historyBatch == 0 {
-                progress?(.advanced(.history, completed: processed + 1))
-            }
         }
+        let recorded = await record(historyVisits, into: store, progress: progress)
 
         // This path bypasses recordVisit(...), so the Command Bar's history cache needs an explicit refresh or the import stays invisible to Cmd+T.
         if historyStore == nil, recorded > 0 {
             await env.reloadHistoryCacheAfterBulkImport()
         }
 
+        return recorded
+    }
+
+    static func record(
+        _ visits: [HistoryVisit],
+        into store: HistoryStore,
+        progress: ImportProgressHandler?
+    ) async -> Int {
+        var recorded = 0
+        var start = 0
+        while start < visits.count {
+            let end = min(start + ImportProgressCadence.historyBatch, visits.count)
+            let batch = Array(visits[start..<end])
+            do {
+                recorded += try await store.record(visits: batch)
+            } catch {
+                for visit in batch {
+                    do {
+                        _ = try await store.record(visit: visit)
+                        recorded += 1
+                    } catch {
+                        // A visit the store rejects still counts as processed, so the bar reaches its total.
+                    }
+                }
+            }
+            if end.isMultiple(of: ImportProgressCadence.historyBatch) {
+                progress?(.advanced(.history, completed: end))
+            }
+            start = end
+        }
         return recorded
     }
 }

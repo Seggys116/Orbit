@@ -19,7 +19,11 @@ enum FeatureRegistration {
 
     // MARK: - Reader, Read Aloud and per-site Dark Mode
 
+    private static var didInstallProcessServices = false
+
     private static func installReaderAndDarkMode() {
+        guard !didInstallProcessServices else { return }
+        didInstallProcessServices = true
         SiteDarkModeRuntime.shared.start()
         ReaderCoordinator.shared.start()
         Task { await KokoroModelStore.shared.refresh() }
@@ -81,13 +85,16 @@ enum FeatureRegistration {
     // MARK: - Picture-in-Picture (spec §6.5)
 
     private static func installMedia(_ env: AppEnvironment) {
-        env.extensionPoints.requestPictureInPicture = { tabID in
-            PiPController.shared.requestPiP(for: tabID, env: env)
+        env.extensionPoints.requestPictureInPicture = { [weak env] tabID in
+            guard let env else { return false }
+            return PiPController.shared.requestPiP(for: tabID, env: env)
         }
-        env.extensionPoints.dismissPictureInPicture = { tabID in
+        env.extensionPoints.dismissPictureInPicture = { [weak env] tabID in
+            guard let env else { return }
             PiPController.shared.dismissPiP(for: tabID, env: env)
         }
-        env.extensionPoints.returnFromPictureInPicture = { tabID in
+        env.extensionPoints.returnFromPictureInPicture = { [weak env] tabID in
+            guard let env else { return }
             PiPController.shared.windowReturnRequested(for: tabID, env: env)
         }
         PiPController.shared.start(env: env)
@@ -96,7 +103,8 @@ enum FeatureRegistration {
     // MARK: - Capture tool (spec §6.9)
 
     private static func installCapture(_ env: AppEnvironment) {
-        env.extensionPoints.presentCaptureTool = { tabID, fullPage in
+        env.extensionPoints.presentCaptureTool = { [weak env] tabID, fullPage in
+            guard let env else { return }
             CaptureController.shared.present(tabID: tabID, fullPage: fullPage, env: env)
         }
     }

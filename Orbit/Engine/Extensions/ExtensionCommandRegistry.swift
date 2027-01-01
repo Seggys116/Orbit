@@ -118,7 +118,9 @@ final class ExtensionCommandRegistry {
     }
 
     func command(matching event: NSEvent) -> ExtensionCommand? {
-        guard let accelerator = ExtensionCommandAccelerator.canonical(for: event) else { return nil }
+        guard !activeByAccelerator.isEmpty,
+              let accelerator = ExtensionCommandAccelerator.canonical(for: event)
+        else { return nil }
         return activeByAccelerator[accelerator]
     }
 
@@ -157,8 +159,7 @@ final class ExtensionCommandRegistry {
     /// Same shape as WebKitEngine.commandTabArgument: id -1 plus __orbitTab, which
     /// the wrapper swaps for the id chrome.tabs.get accepts.
     private static func tabArgument(in environment: AppEnvironment, engine: WebKitEngine) -> [String: Any] {
-        guard let tabID = environment.activeTabID,
-              let contents = environment.webContents[tabID] as? WebKitWebContents
+        guard let contents = environment.extensionActiveContents, let tabID = environment.activeTabID
         else { return [:] }
         var tab: [String: Any] = [
             "id": -1,
@@ -174,7 +175,11 @@ final class ExtensionCommandRegistry {
 
     /// The environment whose key press is being dispatched, falling back to the
     /// frontmost window's for any activation that did not start as one.
-    var environmentForActivation: AppEnvironment { dispatchingEnvironment ?? .frontmost }
+    var environmentForActivation: AppEnvironment {
+        let environment = dispatchingEnvironment ?? .frontmost
+        if let activeTabID = environment.activeTabID { environment.materializeDeferredNativePage(activeTabID) }
+        return environment
+    }
 
     @ObservationIgnored private var dispatchingEnvironment: AppEnvironment?
 

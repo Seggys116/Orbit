@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import os
 
 // MARK: - Identity
 
@@ -293,6 +294,42 @@ struct ShortcutCommand: Identifiable, Sendable {
     var defaultBinding: KeyBinding?
 }
 
+// copying the input source costs far more than translating a key, so the layout bytes are kept until the input source changes
+private nonisolated final class ASCIIKeyboardLayoutCache: NSObject, @unchecked Sendable {
+    static let shared = ASCIIKeyboardLayoutCache()
+
+    private let cached = OSAllocatedUnfairLock<Data?>(initialState: nil)
+
+    private override init() {
+        super.init()
+        for name in [kTISNotifySelectedKeyboardInputSourceChanged, kTISNotifyEnabledKeyboardInputSourcesChanged] {
+            DistributedNotificationCenter.default().addObserver(
+                self,
+                selector: #selector(inputSourcesChanged),
+                name: Notification.Name(name! as String),
+                object: nil,
+                suspensionBehavior: .deliverImmediately
+            )
+        }
+    }
+
+    @objc private func inputSourcesChanged() {
+        cached.withLock { $0 = nil }
+    }
+
+    func layoutData() -> Data? {
+        if let data = cached.withLock({ $0 }) { return data }
+        guard let sourceUnmanaged = TISCopyCurrentASCIICapableKeyboardLayoutInputSource() else { return nil }
+        let source = sourceUnmanaged.takeRetainedValue()
+        guard let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let layout = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(layout) else { return nil }
+        let data = Data(bytes: bytes, count: CFDataGetLength(layout))
+        cached.withLock { $0 = data }
+        return data
+    }
+}
+
 // MARK: - Registry
 
 @MainActor
@@ -305,6 +342,21 @@ final class ShortcutRegistry {
 
     // Empty entry (no key) means explicitly unbound by the user, distinct from "uses default".
     private var overrides: [ShortcutCommandID: KeyBinding?] = [:]
+
+    private struct BindingLookupKey: Hashable {
+        var key: String
+        var modifiers: UInt
+    }
+
+    @ObservationIgnored private var commandsByID: [ShortcutCommandID: ShortcutCommand] = [:]
+    @ObservationIgnored private var commandsByBinding: [BindingLookupKey: ShortcutCommandID] = [:]
+    @ObservationIgnored private var activeModifierMasks: Set<UInt> = []
+    /// masks with at least one binding a keyboard layout could produce, so the layout fallback is skipped for the rest
+    @ObservationIgnored private var translatableModifierMasks: Set<UInt> = []
+
+    private static let symbolicKeyNames: Set<String> = [
+        "left", "right", "down", "up", "return", "delete", "escape", "tab", "space", "f12",
+    ]
 
     static let defaultsKey = "OrbitShortcutOverrides.v1"
 
@@ -319,7 +371,9 @@ final class ShortcutRegistry {
 
     private init() {
         self.commands = ShortcutRegistry.buildCommandTable()
+        indexCommands()
         loadOverrides()
+        rebuildLookupTables()
     }
 
     #if DEBUG
@@ -328,6 +382,8 @@ final class ShortcutRegistry {
         precondition(inMemoryForTesting)
         self.commands = ShortcutRegistry.buildCommandTable()
         self.persistsOverrides = false
+        indexCommands()
+        rebuildLookupTables()
     }
 
     private var persistsOverrides = true
@@ -337,21 +393,22 @@ final class ShortcutRegistry {
         if let override = overrides[id] {
             return override
         }
-        return commands.first(where: { $0.id == id })?.defaultBinding
+        return commandsByID[id]?.defaultBinding
     }
 
     func command(for id: ShortcutCommandID) -> ShortcutCommand? {
-        commands.first(where: { $0.id == id })
+        commandsByID[id]
     }
 
     // Pass the factory default again to clear the override and revert to it.
     func setBinding(_ binding: KeyBinding?, for id: ShortcutCommandID) {
-        let factoryDefault = commands.first(where: { $0.id == id })?.defaultBinding
+        let factoryDefault = commandsByID[id]?.defaultBinding
         if binding == factoryDefault {
             overrides.removeValue(forKey: id)
         } else {
             overrides[id] = binding
         }
+        rebuildLookupTables()
         persistOverrides()
         NotificationCenter.default.post(name: ShortcutRegistry.bindingsChanged, object: nil)
     }
@@ -359,27 +416,42 @@ final class ShortcutRegistry {
     // Falls back to the ASCII-capable key if the active layout finds nothing, or shortcuts go dead under non-Latin layouts.
     func command(matching event: NSEvent) -> ShortcutCommandID? {
         let flags = event.modifierFlags.intersection(KeyBinding.significantModifiers)
+        guard activeModifierMasks.contains(flags.rawValue) else { return nil }
         let symbolic = ShortcutRegistry.symbolicKey(for: event)
         if let primaryKey = symbolic ?? event.charactersIgnoringModifiers?.lowercased(),
            let found = firstCommand(boundTo: primaryKey, modifierFlags: flags) {
             return found
         }
         // A symbolic key has no non-Latin-layout translation to retry.
-        guard symbolic == nil else { return nil }
+        guard symbolic == nil, translatableModifierMasks.contains(flags.rawValue) else { return nil }
         guard let asciiKey = ShortcutRegistry.asciiCapableCharacter(forKeyCode: event.keyCode, modifiers: event.modifierFlags) else { return nil }
         return firstCommand(boundTo: asciiKey, modifierFlags: flags)
     }
 
     private func firstCommand(boundTo key: String, modifierFlags: NSEvent.ModifierFlags) -> ShortcutCommandID? {
-        for command in commands {
-            guard let binding = binding(for: command.id) else { continue }
-            if binding.key == key && binding.modifierFlags == modifierFlags {
-                return command.id
-            }
-        }
-        return nil
+        commandsByBinding[BindingLookupKey(key: key, modifiers: modifierFlags.rawValue)]
     }
 
+    private func indexCommands() {
+        commandsByID = Dictionary(commands.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    // the first command in table order wins a shared binding
+    private func rebuildLookupTables() {
+        var byBinding: [BindingLookupKey: ShortcutCommandID] = [:]
+        var masks: Set<UInt> = []
+        var translatable: Set<UInt> = []
+        for command in commands {
+            guard let binding = binding(for: command.id) else { continue }
+            let lookup = BindingLookupKey(key: binding.key, modifiers: binding.modifiers)
+            if byBinding[lookup] == nil { byBinding[lookup] = command.id }
+            masks.insert(binding.modifiers)
+            if !ShortcutRegistry.symbolicKeyNames.contains(binding.key) { translatable.insert(binding.modifiers) }
+        }
+        commandsByBinding = byBinding
+        activeModifierMasks = masks
+        translatableModifierMasks = translatable
+    }
 
     func commands(conflictingWith candidate: KeyBinding, excluding excludedID: ShortcutCommandID? = nil) -> [ShortcutCommandID] {
         commands
@@ -429,10 +501,7 @@ final class ShortcutRegistry {
 
     // Same ASCII-capable fallback NSMenuItem's key-equivalent matching uses, since a non-Latin layout key produces no ASCII character.
     nonisolated static func asciiCapableCharacter(forKeyCode keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> String? {
-        guard let sourceUnmanaged = TISCopyCurrentASCIICapableKeyboardLayoutInputSource() else { return nil }
-        let source = sourceUnmanaged.takeRetainedValue()
-        guard let layoutDataPointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
-        let layoutData = Unmanaged<CFData>.fromOpaque(layoutDataPointer).takeUnretainedValue() as Data
+        guard let layoutData = ASCIIKeyboardLayoutCache.shared.layoutData() else { return nil }
 
         return layoutData.withUnsafeBytes { rawBuffer -> String? in
             guard let keyLayoutPtr = rawBuffer.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return nil }
@@ -461,6 +530,7 @@ final class ShortcutRegistry {
 
     func resetToDefaults() {
         overrides.removeAll()
+        rebuildLookupTables()
         persistOverrides()
         NotificationCenter.default.post(name: ShortcutRegistry.bindingsChanged, object: nil)
     }
@@ -469,6 +539,7 @@ final class ShortcutRegistry {
     func reloadOverridesFromStore() {
         overrides = [:]
         loadOverrides()
+        rebuildLookupTables()
     }
 
     private func loadOverrides() {

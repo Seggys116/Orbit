@@ -89,6 +89,29 @@ final class CompiledFilterListCacheEncodingTests: XCTestCase {
         XCTAssertEqual(decoded.network.first?.listID, "RestampedListID")
     }
 
+    func testUnalignedVersionTwoBytesRoundTripWithoutChangingEncoding() throws {
+        let text = Self.sampleListText + "\n##.café\n"
+        let encoded = CompiledFilterListCache.encode(FilterListParser.parse(text, listID: "L"), contentHash: "odd")
+        XCTAssertEqual(Array(encoded.prefix(8)), [79, 67, 66, 49, 2, 0, 0, 0])
+        let slice = (Data([0]) + encoded).dropFirst()
+        let decoded = try XCTUnwrap(CompiledFilterListCache.decode(slice, expectedContentHash: "odd", listID: "L"))
+        XCTAssertEqual(decoded.cosmetic.last?.selector, ".café")
+        XCTAssertEqual(CompiledFilterListCache.encode(decoded, contentHash: "odd"), encoded)
+    }
+
+    func testCorruptLengthsCountsAndInvalidUTF8AreRejected() {
+        let parsed = FilterListParser.parse("##.ad", listID: "L")
+        let encoded = CompiledFilterListCache.encode(parsed, contentHash: "h")
+        for offset in [8, 49, 53, 57, 64, 68] {
+            var corrupt = encoded
+            corrupt.replaceSubrange(offset..<(offset + 4), with: [255, 255, 255, 255])
+            XCTAssertNil(CompiledFilterListCache.decode(corrupt, expectedContentHash: "h", listID: "L"))
+        }
+        var invalid = encoded
+        invalid[61] = 255
+        XCTAssertNil(CompiledFilterListCache.decode(invalid, expectedContentHash: "h", listID: "L"))
+    }
+
     // MARK: Rejection
 
     func testContentHashMismatchIsRejected() {
@@ -247,6 +270,11 @@ final class ContentBlockingCompiledCacheIntegrationTests: XCTestCase {
         await controller.awaitInitialCacheLoad()
 
         XCTAssertEqual(controller.compiledRuleCount, 1)
+        var rules = controller.blocker.currentRuleSet
+        XCTAssertEqual(rules.cacheSource?.directory, directory)
+        XCTAssertEqual(rules.cacheSource?.signature, "EasyList:matching-hash")
+        rules.add(listText: "##.extra", listID: "extra")
+        XCTAssertNil(rules.cacheSource)
         controller.blocker.isEnabled = true
         XCTAssertTrue(controller.blocker.decision(
             forURL: "https://ib.adnxs.com/x", documentURL: "https://a.example/", resourceType: .script

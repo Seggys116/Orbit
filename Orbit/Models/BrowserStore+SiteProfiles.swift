@@ -65,7 +65,7 @@ public extension BrowserStore {
               let pageSiteKey = SiteProfile.siteKey(for: tab.url)
         else { return nil }
         if let bound = boundSiteProfile(forTab: tabID) { return bound.siteKey }
-        guard canOfferSiteProfiles(forTab: tabID), !siteProfiles(forSiteKey: pageSiteKey).isEmpty else { return nil }
+        guard canOfferSiteProfiles(forTab: tabID), state.siteProfiles.contains(where: { $0.siteKey == pageSiteKey }) else { return nil }
         return pageSiteKey
     }
 

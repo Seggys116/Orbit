@@ -576,7 +576,7 @@ struct TopTabRowCurrent: View, Equatable {
         .contentShape(Rectangle())
         .onMiddleClick { if favorite == nil { close() } }
         .animation(OrbitThemeMotion.animation(reduceMotion: reduceMotion, token: OrbitMotion.fade), value: page.background)
-        .modifier(ToolbarPageColorSampling(tab: tab))
+        .modifier(ToolbarPageColorSampling(tab: tab, defersToContentCard: true))
         .modifier(TopTabRowCurrentDrag(tab: tab, isFavorite: favorite != nil, ink: ink))
         .topTabItem(id: favorite.map { AnyHashable($0.id) } ?? AnyHashable(tab.id))
     }

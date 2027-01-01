@@ -35,6 +35,7 @@ struct LinkPreviewOverlayView: View {
     }
 
     private func refresh(url: URL?) {
+        hoverMonitor.refresh()
         let contents = env.activeTabID.flatMap { env.webContents[$0] }
         let isSessionPersistent = contents?.session.isPersistent ?? false
         let isServiceLink = url.flatMap(RecentPagesService.matching) != nil

@@ -61,6 +61,7 @@ final class LiveCalendarStore {
         let authorization: @Sendable @MainActor () -> Authorization
         let requestAccess: @Sendable @MainActor () async -> Bool
         let events: @Sendable @MainActor (Date, Date) -> [LiveCalendarEvent]
+        var backgroundEvents: (@Sendable (Date, Date) async -> [LiveCalendarEvent])?
 
         init(
             authorization: @escaping @Sendable @MainActor () -> Authorization,
@@ -73,7 +74,7 @@ final class LiveCalendarStore {
         }
 
         static func eventKit(store: EKEventStore = LiveCalendarStore.sharedEventStore) -> EventSource {
-            EventSource(
+            var source = EventSource(
                 authorization: {
                     switch EKEventStore.authorizationStatus(for: .event) {
                     case .notDetermined: return .notDetermined
@@ -86,14 +87,44 @@ final class LiveCalendarStore {
                     (try? await store.requestFullAccessToEvents()) ?? false
                 },
                 events: { start, end in
-                    let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-                    return store.events(matching: predicate).compactMap(LiveCalendarStore.reduce)
+                    LiveCalendarStore.read(store, from: start, to: end)
                 }
             )
+            nonisolated(unsafe) let shared = store
+            source.backgroundEvents = { start, end in
+                await LiveCalendarStore.readInBackground(shared, from: start, to: end)
+            }
+            return source
         }
     }
 
     static let sharedEventStore = EKEventStore()
+
+    // the event store and the link detector are not safe to use from two threads at once, so every read queues here
+    nonisolated private static let readQueue = DispatchQueue(label: "com.orbit.live-calendar", qos: .userInitiated)
+
+    nonisolated static func read(_ store: EKEventStore, from start: Date, to end: Date) -> [LiveCalendarEvent] {
+        readQueue.sync { readOnQueue(store, from: start, to: end) }
+    }
+
+    nonisolated private static func readInBackground(
+        _ store: EKEventStore, from start: Date, to end: Date
+    ) async -> [LiveCalendarEvent] {
+        nonisolated(unsafe) let store = store
+        return await withCheckedContinuation { continuation in
+            readQueue.async {
+                continuation.resume(returning: readOnQueue(store, from: start, to: end))
+            }
+        }
+    }
+
+    nonisolated private static func readOnQueue(
+        _ store: EKEventStore, from start: Date, to end: Date
+    ) -> [LiveCalendarEvent] {
+        dispatchPrecondition(condition: .onQueue(readQueue))
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        return store.events(matching: predicate).compactMap(reduce)
+    }
 
     nonisolated static func reduce(_ event: EKEvent) -> LiveCalendarEvent? {
         guard !event.isAllDay, let start = event.startDate, let end = event.endDate else { return nil }
@@ -119,6 +150,7 @@ final class LiveCalendarStore {
     private(set) var settingsRevision = 0
 
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var readGeneration = 0
 
     // MARK: - Decisions (pure, no EventKit)
 
@@ -138,18 +170,37 @@ final class LiveCalendarStore {
     // MARK: - Driving it
 
     func refresh(source: EventSource, now: Date = Date()) {
+        readGeneration &+= 1
         guard LiveCalendarSettings.isEnabled else {
-            authorization = .notDetermined
-            nextEvent = nil
+            setAuthorization(.notDetermined)
+            show(nil)
             return
         }
-        authorization = source.authorization()
+        setAuthorization(source.authorization())
         guard authorization == .granted else {
-            nextEvent = nil
+            show(nil)
             return
         }
-        let events = source.events(now.addingTimeInterval(-4 * 60 * 60), now.addingTimeInterval(Self.lookahead))
-        nextEvent = Self.selectNextEvent(from: events, now: now)
+        let start = now.addingTimeInterval(-4 * 60 * 60)
+        let end = now.addingTimeInterval(Self.lookahead)
+        guard let backgroundEvents = source.backgroundEvents else {
+            show(Self.selectNextEvent(from: source.events(start, end), now: now))
+            return
+        }
+        let generation = readGeneration
+        Task { [weak self] in
+            let events = await backgroundEvents(start, end)
+            guard let self, generation == readGeneration, LiveCalendarSettings.isEnabled else { return }
+            show(Self.selectNextEvent(from: events, now: now))
+        }
+    }
+
+    private func setAuthorization(_ value: Authorization) {
+        if authorization != value { authorization = value }
+    }
+
+    private func show(_ event: LiveCalendarEvent?) {
+        if nextEvent != event { nextEvent = event }
     }
 
     func connect(source: EventSource = .eventKit()) async {
@@ -178,6 +229,7 @@ final class LiveCalendarStore {
     }
 
     func stopRefreshing() {
+        readGeneration &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         settingsRevision += 1

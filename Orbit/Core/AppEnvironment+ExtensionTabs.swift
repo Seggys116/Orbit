@@ -39,7 +39,8 @@ extension AppEnvironment {
     }
 
     var extensionActiveContents: WebKitWebContents? {
-        activeTabID.flatMap { webContents[$0] as? WebKitWebContents }
+        if let activeTabID { materializeDeferredNativePage(activeTabID) }
+        return activeTabID.flatMap { webContents[$0] as? WebKitWebContents }
     }
 
     func extensionTabIsPinned(_ contents: WebKitWebContents) -> Bool {
@@ -95,6 +96,13 @@ extension AppEnvironment {
         return true
     }
 
+    @discardableResult
+    private func openExtensionPage(_ url: URL, in spaceID: SpaceID, active: Bool) -> TabID {
+        let id = openTab(url: url, in: spaceID, activate: active)
+        materializeDeferredNativePage(id)
+        return id
+    }
+
     /// Opens a tab the way the new-tab command does, then places and flags it as asked.
     /// `windowIndex` counts the way chrome.tabs does: across the whole window, pinned tabs first.
     func extensionOpenTab(
@@ -107,7 +115,7 @@ extension AppEnvironment {
     ) -> WebKitWebContents? {
         guard let spaceID = spaceID ?? activeSpace?.id else { return nil }
         let target = url ?? URL(string: "orbit://new-tab")!
-        let tabID = openTab(url: target, in: spaceID, section: .today, activate: active)
+        let tabID = openExtensionPage(target, in: spaceID, active: active)
         if pinned { pinTab(tabID) }
         if muted { muteTab(tabID, muted: true) }
         if let windowIndex, !pinned { placeTodayTab(tabID, atWindowIndex: windowIndex, in: spaceID) }
@@ -164,7 +172,7 @@ extension AppEnvironment {
             environment = controller.session.environment
             if let spaceID = environment.activeSpace?.id {
                 for (offset, url) in urls.enumerated() {
-                    environment.openTab(url: url, in: spaceID, activate: offset == 0)
+                    environment.openExtensionPage(url, in: spaceID, active: offset == 0)
                 }
             }
         } else {
@@ -178,7 +186,7 @@ extension AppEnvironment {
                 controller = torn
             } else {
                 guard let spaceID = host.activeSpace?.id ?? host.spaces.first?.id else { return nil }
-                let seed = host.openTab(url: urls.first ?? URL(string: "orbit://new-tab")!, in: spaceID, activate: false)
+                let seed = host.openExtensionPage(urls.first ?? NewTabPageModel.url, in: spaceID, active: false)
                 guard let torn = OrbitWindowController.openTornOffWindow(adopting: seed, on: host) else {
                     host.closeTab(seed)
                     return nil
@@ -193,7 +201,7 @@ extension AppEnvironment {
                 }
                 // The seed tab already took the first URL when nothing was moved.
                 let remaining = movable.isEmpty ? Array(urls.dropFirst()) : urls
-                for url in remaining { environment.openTab(url: url, in: spaceID, activate: false) }
+                for url in remaining { environment.openExtensionPage(url, in: spaceID, active: false) }
             }
         }
         if !focused {

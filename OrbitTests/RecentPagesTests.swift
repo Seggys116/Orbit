@@ -451,6 +451,36 @@ final class RecentPagesHistoryQueryTests: XCTestCase {
         XCTAssertTrue(none.isEmpty, "Overriding with nil must yield `.unavailable`, not fall back to opening the real database")
     }
 
+    @MainActor
+    func test_theHistoryConnectionOpensOnTheFirstQueryAndRetriesAfterAFailedOpen() async throws {
+        let original = RecentPagesHistoryConnection.databaseURL
+        defer {
+            RecentPagesHistoryConnection.databaseURL = original
+            RecentPagesHistoryConnection.override(nil)
+        }
+        // a file standing where the database's directory should be makes the open fail
+        let blocker = directory.appendingPathComponent("blocker", isDirectory: false)
+        try Data().write(to: blocker)
+        let url = blocker.appendingPathComponent("history.sqlite3", isDirectory: false)
+        RecentPagesHistoryConnection.reset()
+        RecentPagesHistoryConnection.databaseURL = url
+
+        let source = RecentPagesHistoryConnection.source()
+        let refused = await source.historyEntries(.notion, RecentPagesQuery())
+        XCTAssertTrue(refused.isEmpty)
+
+        try FileManager.default.removeItem(at: blocker)
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "asking for a source must not open the database")
+        try await record(try HistoryStore(databaseURL: url), "https://www.notion.so/later", title: "Later", ago: 30)
+
+        async let first = source.historyEntries(.notion, RecentPagesQuery())
+        async let second = RecentPagesHistoryConnection.source().historyEntries(.notion, RecentPagesQuery())
+        let both = await (first, second)
+        XCTAssertEqual(both.0.map(\.title), ["Later"])
+        XCTAssertEqual(both.1.map(\.title), ["Later"])
+    }
+
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN test_unavailableSource_yieldsNoRowsAndThereforeNoCard
 
     func test_unavailableSource_yieldsNoRowsAndThereforeNoCard() async {

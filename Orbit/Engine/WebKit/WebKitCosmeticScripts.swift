@@ -132,7 +132,7 @@ extension WebKitWebContents {
         // The first non-empty sheet for a host wins; later navigations must not rebuild it.
         if WebKitCosmeticScripts.isInstalled(host, on: controller) { return }
         WebKitCosmeticScripts.install(
-            css: engine.cosmeticStyleSheet(for: url.absoluteString),
+            css: engine.cosmeticStyleSheet(for: url.absoluteString, on: controller),
             host: host,
             on: controller
         )

@@ -1,6 +1,43 @@
 import XCTest
 
+private nonisolated final class DocumentHeadResponseProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let status = Int(url.lastPathComponent),
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Length": "0"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 final class FaviconResolutionTests: XCTestCase {
+
+    func testEmptyHeadResponseRequiresSuccessfulHTTPStatus() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DocumentHeadResponseProtocol.self]
+        for status in [200, 204, 404, 500] {
+            let url = try XCTUnwrap(URL(string: "https://example.invalid/\(status)"))
+            let html = await FaviconCache.fetchDocumentHead(url, configuration: configuration)
+            XCTAssertEqual(html, status < 300 ? "" : nil, "HTTP \(status)")
+        }
+    }
+
+    func testHeadTerminatorSpanningChunksAfterMultibyteText() {
+        for tag in ["</HeAd>", "<BoDy>"] {
+            let first = Data(("Résumé" + tag.prefix(3)).utf8)
+            XCTAssertFalse(FaviconCache.containsHeadTerminator(first, startingAt: 0))
+            let joined = first + Data(tag.dropFirst(3).utf8)
+            XCTAssertTrue(FaviconCache.containsHeadTerminator(joined, startingAt: first.count - 5))
+        }
+    }
 
     // MARK: - Well-known locations
 

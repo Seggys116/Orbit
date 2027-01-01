@@ -74,7 +74,7 @@ public struct ArcImportSummary: Sendable, Hashable {
     }
 }
 
-public enum ArcCookieImportOutcome: Sendable, Hashable {
+nonisolated public enum ArcCookieImportOutcome: Sendable, Hashable {
     case notAttempted
     /// Decrypted but no engine session was reachable to receive them (no engine running, or the target Profile has no session).
     case decryptedButEngineCannotInstall(count: Int)
@@ -86,7 +86,7 @@ public enum ArcCookieImportOutcome: Sendable, Hashable {
 }
 
 /// Local Storage and IndexedDB, staged here and merged in before the next launch.
-public enum ArcSiteDataImportOutcome: Sendable, Hashable {
+nonisolated public enum ArcSiteDataImportOutcome: Sendable, Hashable {
     case notAttempted
     case nothingToImport
     case staged(sites: Int, indexedDBSites: Int, bytes: Int64)
@@ -99,7 +99,7 @@ public enum ArcSiteDataImportOutcome: Sendable, Hashable {
 }
 
 /// Local two-case enum, not Result: the failure payload is a report (ArcCookieImportOutcome), not an Error.
-enum ArcCookieDecryptionResult: Sendable {
+nonisolated enum ArcCookieDecryptionResult: Sendable {
     case decrypted([ArcCookie])
     case stopped(ArcCookieImportOutcome)
 }
@@ -567,7 +567,8 @@ public enum ArcImportCoordinator {
         spaceByArcID: [UUID: SpaceID],
         env: AppEnvironment
     ) -> Int {
-        var applied = 0
+        var taken = Set(env.store.state.routingRules.map { $0.pattern.lowercased() })
+        var additions: [RoutingRule] = []
         for rule in rules {
             let pattern = rule.match.pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !pattern.isEmpty,
@@ -598,11 +599,13 @@ public enum ArcImportCoordinator {
                 continue
             }
 
-            guard !env.store.state.routingRules.contains(where: { $0.pattern.lowercased() == pattern }) else { continue }
-            env.store.state.routingRules.append(RoutingRule(pattern: pattern, destination: destination))
-            applied += 1
+            guard taken.insert(pattern).inserted else { continue }
+            additions.append(RoutingRule(pattern: pattern, destination: destination))
         }
-        return applied
+        if !additions.isEmpty {
+            env.store.state.routingRules.append(contentsOf: additions)
+        }
+        return additions.count
     }
 
     static func searchEngine(named name: String?) -> SearchEngine? {
@@ -656,14 +659,14 @@ public enum ArcImportCoordinator {
         env: AppEnvironment,
         profileID: ProfileID? = nil
     ) async -> ArcCookieImportOutcome {
-        let cookiesDatabase = ArcImportReader
-            .chromiumProfileDirectory(homeDirectory: reader.homeDirectory)
-            .appendingPathComponent("Cookies", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: cookiesDatabase.path) else {
-            return .failed(reason: "There is no cookie database at \(cookiesDatabase.path).")
-        }
-
         let decrypted = await Task.detached(priority: .userInitiated) { () -> ArcCookieDecryptionResult in
+            let cookiesDatabase = ArcImportReader
+                .chromiumProfileDirectory(homeDirectory: reader.homeDirectory)
+                .appendingPathComponent("Cookies", isDirectory: false)
+            guard FileManager.default.fileExists(atPath: cookiesDatabase.path) else {
+                return .stopped(.failed(reason: "There is no cookie database at \(cookiesDatabase.path)."))
+            }
+
             do {
                 let key = try ArcCookieDecryptor.safeStorageKey()
                 return .decrypted(try ArcCookieDecryptor.readCookies(
@@ -745,32 +748,23 @@ public enum ArcImportCoordinator {
         guard !visits.isEmpty, let profileID else { return 0 }
 
         let store: HistoryStore
-        if let historyStore {
-            store = historyStore
+        if let shared = historyStore ?? env.browserHistory {
+            store = shared
         } else {
             guard let opened = try? HistoryStore() else { return 0 }
             store = opened
         }
 
-        var recorded = 0
-        for (processed, visit) in visits.enumerated() {
-            let historyVisit = HistoryVisit(
+        let historyVisits = visits.map { visit in
+            HistoryVisit(
                 url: visit.url,
                 title: visit.title,
                 profileID: profileID,
                 wasTyped: visit.wasTyped,
                 visitedAt: visit.visitedAt
             )
-            do {
-                _ = try await store.record(visit: historyVisit)
-                recorded += 1
-            } catch {
-                // A visit the store rejects still counts as processed, so the bar reaches its total.
-            }
-            if (processed + 1) % ImportProgressCadence.historyBatch == 0 {
-                progress?(.advanced(.history, completed: processed + 1))
-            }
         }
+        let recorded = await BrowserImportCoordinator.record(historyVisits, into: store, progress: progress)
 
         // This path bypasses recordVisit(...) (no visitedAt param), so the Command Bar cache needs an explicit refresh or the import stays invisible to Cmd+T.
         if historyStore == nil, recorded > 0 {

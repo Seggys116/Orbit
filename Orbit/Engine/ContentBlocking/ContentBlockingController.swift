@@ -333,6 +333,11 @@ public final class ContentBlockingController: ObservableObject {
         }
 
         var ruleSet = ContentBlockerRuleSet()
+        ruleSet.reserveCapacity(
+            blocking: outputs.values.reduce(0) { $0 + min($1.network.count, $1.stats.blockingRules) },
+            exceptions: outputs.values.reduce(0) { $0 + min($1.network.count, $1.stats.exceptionRules) },
+            cosmetic: outputs.values.reduce(0) { $0 + $1.cosmetic.count }
+        )
         var perListStats: [String: ContentBlockingCompileStats] = [:]
         perListStats.reserveCapacity(descriptors.count)
         var signatureParts: [String] = []
@@ -343,7 +348,9 @@ public final class ContentBlockingController: ObservableObject {
             ruleSet.add(parsed: output, listID: descriptor.id)
             signatureParts.append("\(descriptor.id):\(hashes[descriptor.id] ?? "")")
         }
-        return (ruleSet, perListStats, signatureParts.joined(separator: "|"))
+        let signature = signatureParts.joined(separator: "|")
+        ruleSet.cacheSource = (store.directory, signature)
+        return (ruleSet, perListStats, signature)
     }
 
     @concurrent
@@ -353,7 +360,7 @@ public final class ContentBlockingController: ObservableObject {
     ) async -> (output: FilterListParser.Output, contentHash: String)? {
         guard let entry = await store.cacheEntry(for: listID) else { return nil }
 
-        if let cached = await store.compiledCacheData(for: listID),
+        if let cached = store.readCompiledCache(for: listID),
            let output = CompiledFilterListCache.decode(
                cached,
                expectedContentHash: entry.contentHash,

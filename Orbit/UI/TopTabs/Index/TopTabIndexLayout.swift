@@ -70,6 +70,15 @@ struct TopTabIndexLayout: Equatable {
         documentHeight = CGFloat(lines) * Self.row + (compact ? prefix + 26 : 0)
     }
 
+    static let spare = 2
+
+    func builds(_ index: Int, scrolledTo line: Int) -> Bool {
+        let top = CGFloat(line) * Self.row
+        let y = todayY(index)
+        let spare = CGFloat(Self.spare) * Self.row
+        return y + Self.row > top - spare && y < top + Self.row + listHeight + spare
+    }
+
     // fill a screen down the left, then down the right, before the next screen
     func location(_ index: Int) -> (column: Int, row: Int) {
         let page = capacity * columns

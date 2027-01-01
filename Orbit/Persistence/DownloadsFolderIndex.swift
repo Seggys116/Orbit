@@ -38,6 +38,23 @@ public final class DownloadsFolderIndex {
 
     public private(set) var items: [DownloadItem] = []
 
+    @ObservationIgnored private(set) var revision = 0
+    @ObservationIgnored var initialPathResolution: Task<Void, Never>?
+    @ObservationIgnored private var previous: [String: ScanEntry] = [:]
+
+    private nonisolated struct ScanEntry: Sendable {
+        let size: Int64
+        let added: Date?
+        let created: Date?
+        let attributesChanged: Date?
+        let item: DownloadItem
+    }
+
+    private nonisolated struct Scan: Sendable {
+        var items: [DownloadItem] = []
+        var entries: [String: ScanEntry] = [:]
+    }
+
     @ObservationIgnored
     private var itemsByID: [UUID: DownloadItem] = [:]
 
@@ -98,9 +115,12 @@ public final class DownloadsFolderIndex {
         scanGeneration += 1
         let generation = scanGeneration
         let directory = directory
-        let scanned = await Self.scanOffMainActor(directory: directory)
+        let scanned = await Self.rescan(directory: directory, previous: previous)
+        await initialPathResolution?.value
+        initialPathResolution = nil
         guard generation == scanGeneration else { return }
-        apply(scanned)
+        previous = scanned.entries
+        apply(scanned.items)
     }
 
     func forget(_ id: UUID) {
@@ -110,6 +130,7 @@ public final class DownloadsFolderIndex {
 
     private func apply(_ scanned: [DownloadItem]) {
         guard scanned != items else { return }
+        revision &+= 1
         items = scanned
         itemsByID = Dictionary(scanned.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -122,40 +143,65 @@ public final class DownloadsFolderIndex {
     }
 
     nonisolated static func scan(directory: URL) -> [DownloadItem] {
+        scan(directory: directory, previous: [:]).items
+    }
+
+    @concurrent private nonisolated static func rescan(directory: URL, previous: [String: ScanEntry]) async -> Scan {
+        scan(directory: directory, previous: previous)
+    }
+
+    private nonisolated static func scan(directory: URL, previous: [String: ScanEntry]) -> Scan {
         let keys: [URLResourceKey] = [
-            .isRegularFileKey, .isPackageKey, .fileSizeKey, .addedToDirectoryDateKey, .creationDateKey,
+            .isRegularFileKey, .isPackageKey, .fileSizeKey, .addedToDirectoryDateKey, .creationDateKey, .attributeModificationDateKey,
         ]
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
-        ) else { return [] }
+        ) else { return Scan() }
 
-        var result: [DownloadItem] = []
-        result.reserveCapacity(entries.count)
+        var result = Scan()
+        result.items.reserveCapacity(entries.count)
+        result.entries.reserveCapacity(entries.count)
+        let keySet = Set(keys)
+        var mimeTypes: [String: String] = [:]
         for entry in entries {
             guard !partialSuffixes.contains(entry.pathExtension.lowercased()),
-                  let values = try? entry.resourceValues(forKeys: Set(keys)),
+                  let values = try? entry.resourceValues(forKeys: keySet),
                   values.isRegularFile == true,
                   values.isPackage != true
             else { continue }
             let size = Int64(values.fileSize ?? 0)
-            result.append(DownloadItem(
+            let path = entry.path
+            if let old = previous[path], old.size == size, old.added == values.addedToDirectoryDate,
+               old.created == values.creationDate, old.attributesChanged == values.attributeModificationDate {
+                result.entries[path] = old
+                result.items.append(old.item)
+                continue
+            }
+            let ext = entry.pathExtension.lowercased()
+            let mimeType = mimeTypes[ext] ?? UTType(filenameExtension: ext)?.preferredMIMEType ?? ""
+            mimeTypes[ext] = mimeType
+            let item = DownloadItem(
                 id: stableID(for: entry),
                 sourceURL: whereFromURL(of: entry) ?? entry,
                 destinationURL: entry,
                 suggestedFileName: entry.lastPathComponent,
-                mimeType: UTType(filenameExtension: entry.pathExtension)?.preferredMIMEType ?? "",
+                mimeType: mimeType,
                 totalBytes: size,
                 receivedBytes: size,
                 state: .completed,
                 startedAt: values.addedToDirectoryDate ?? values.creationDate ?? Date(timeIntervalSince1970: 0)
-            ))
+            )
+            result.entries[path] = ScanEntry(size: size, added: values.addedToDirectoryDate,
+                                             created: values.creationDate, attributesChanged: values.attributeModificationDate, item: item)
+            result.items.append(item)
         }
-        return result.sorted {
+        result.items.sort {
             if $0.startedAt != $1.startedAt { return $0.startedAt > $1.startedAt }
             return $0.destinationURL.lastPathComponent.localizedStandardCompare($1.destinationURL.lastPathComponent) == .orderedAscending
         }
+        return result
     }
 
     nonisolated static func stableID(for url: URL) -> UUID {

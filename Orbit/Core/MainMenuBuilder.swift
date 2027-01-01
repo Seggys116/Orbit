@@ -523,13 +523,17 @@ final class MainMenuKeeper {
     /// True while the installed menu is the app's menu and still holds exactly the rows Orbit put in it.
     var isIntact: Bool {
         guard let menu, NSApp.mainMenu === menu else { return false }
-        let items = menu.items
-        return items.count == installedItems.count && zip(items, installedItems).allSatisfy { $0 === $1 }
+        return holdsInstalledItems(menu)
+    }
+
+    private func holdsInstalledItems(_ menu: NSMenu) -> Bool {
+        menu.numberOfItems == installedItems.count
+            && installedItems.indices.allSatisfy { menu.item(at: $0) === installedItems[$0] }
     }
 
     func restoreIfReplaced() {
         guard let menu, !isIntact else { return }
-        if menu.items.count != installedItems.count || !zip(menu.items, installedItems).allSatisfy({ $0 === $1 }) {
+        if !holdsInstalledItems(menu) {
             menu.removeAllItems()
             for item in installedItems { menu.addItem(item) }
         }

@@ -40,6 +40,8 @@ nonisolated struct PageFitProbeResult: Codable, Equatable, Sendable {
     // orbit's viewport tag is already in the page from an earlier fit, and whether that fit also reflowed the text.
     let orbitReflowed: Bool
     let orbitReflowedText: Bool
+    // the css of orbit's style element, nil without one and empty when it is not where an injection would put it.
+    let orbitStyle: String?
     // even zoomed all the way out the page is wider than the web view: webkit's desktop layout on an ipad sizes a page
     // without a viewport tag to its content but scales it for a wider screen than the page area.
     let widerThanView: Bool
@@ -114,7 +116,6 @@ enum PageFitProbe {
       const rnd = Math.round;
       const body = document.body;
       const findings = [];
-      const picked = [];
       const MAX = 24;
       const mediaTags = new Set(['IMG', 'VIDEO', 'IFRAME', 'CANVAS', 'SVG']);
       const skipTags = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'TEMPLATE', 'BR', 'HEAD', 'TITLE']);
@@ -221,11 +222,16 @@ enum PageFitProbe {
 
       const all = body ? body.querySelectorAll('*') : [];
       const limit = Math.min(all.length, 5000);
+      // nothing under a picked or undisplayed element can be a finding, and tree order keeps its descendants together.
+      // a hidden element's descendants can turn visible again, so those are still looked at.
+      let pruned = null;
       for (let i = 0; i < limit && findings.length < MAX; i++) {
         const el = all[i];
+        if (pruned && pruned.contains(el)) continue;
         if (el === column || skipTags.has(el.tagName) || el.ownerSVGElement) continue;
-        if (picked.some(p => p.contains(el))) continue;
         const cs = getComputedStyle(el);
+        if (cs.display === 'none') { pruned = el; continue; }
+        if (cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) continue;
         const rect = el.getBoundingClientRect();
         if (!visible(cs, rect)) continue;
         const problem = classify(el, cs, rect);
@@ -234,31 +240,41 @@ enum PageFitProbe {
             && clippedByAncestor(el)) continue;
         const selector = selectorFor(el);
         if (!selector) continue;
-        picked.push(el);
+        pruned = el;
         findings.push(describe(el, cs, rect, problem, selector));
       }
 
       const ours = document.getElementById('orbit-page-fit-viewport');
       const siteMeta = Array.from(document.querySelectorAll('meta[name="viewport" i]')).filter(m => m !== ours);
       const hasViewportMeta = siteMeta.some(m => /width\s*=\s*device-width|initial-scale/i.test(m.getAttribute('content') || ''));
-      const textLength = body ? Math.min((body.innerText || '').length, 100000) : 0;
+      const screenWidth = (window.screen && window.screen.width) || 0;
+      const orbitReflowedText = !!ours && ours.dataset.orbitText === '1';
+      // both are costly and only decide a reflow, so they stay zero where that is already settled.
+      let textLength = 0;
       let positionedCount = 0;
-      for (let i = 0; i < Math.min(all.length, 1500); i++) {
-        const el = all[i];
-        if (skipTags.has(el.tagName)) continue;
-        const cs = getComputedStyle(el);
-        if (cs.position !== 'absolute') continue;
-        const r = el.getBoundingClientRect();
-        if (r.width > 40 && r.height > 40) positionedCount++;
+      if (!(hasViewportMeta || orbitReflowedText || vw < screenWidth * 1.3)) {
+        textLength = body ? Math.min((body.innerText || '').length, 100000) : 0;
+        let undisplayed = null;
+        for (let i = 0; i < Math.min(all.length, 1500); i++) {
+          const el = all[i];
+          if (undisplayed && undisplayed.contains(el)) continue;
+          if (skipTags.has(el.tagName)) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none') { undisplayed = el; continue; }
+          if (cs.position !== 'absolute') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > 40 && r.height > 40) positionedCount++;
+        }
       }
 
       return JSON.stringify({
         hasViewportMeta: hasViewportMeta,
-        screenWidth: (window.screen && window.screen.width) || 0,
+        screenWidth: screenWidth,
         textLength: textLength,
         positionedCount: positionedCount,
         orbitReflowed: !!ours,
-        orbitReflowedText: !!ours && ours.dataset.orbitText === '1',
+        orbitReflowedText: orbitReflowedText,
+        orbitStyle: previous ? (previousParent === (document.head || root) ? previous.textContent : '') : null,
         widerThanView: !!widerThanView,
         viewportWidth: vw,
         viewportHeight: vh,

@@ -35,10 +35,16 @@ nonisolated enum CompiledFilterListCache {
     }
 
     static func decode(_ data: Data, expectedContentHash: String, listID: String) -> FilterListParser.Output? {
-        var reader = BinaryReader(data)
+        data.withUnsafeBytes { bytes in
+            var reader = BinaryReader(bytes)
+            return decode(from: &reader, expectedContentHash: expectedContentHash, listID: listID)
+        }
+    }
+
+    private static func decode(from reader: inout BinaryReader, expectedContentHash: String, listID: String) -> FilterListParser.Output? {
         do {
             let storedMagic = try reader.readRaw(magic.count)
-            guard storedMagic == magic else { return nil }
+            guard storedMagic.elementsEqual(magic) else { return nil }
 
             let version = try reader.readUInt32()
             guard version == formatVersion else { return nil }
@@ -59,13 +65,13 @@ nonisolated enum CompiledFilterListCache {
             stats.invalidRegexRules = Int(try reader.readUInt32())
             output.stats = stats
 
-            let networkCount = Int(try reader.readUInt32())
+            let networkCount = try reader.readCount(minimumSize: 33)
             output.network.reserveCapacity(networkCount)
             for _ in 0..<networkCount {
                 output.network.append(try Self.decodeNetworkRule(from: &reader, listID: listID))
             }
 
-            let cosmeticCount = Int(try reader.readUInt32())
+            let cosmeticCount = try reader.readCount(minimumSize: 13)
             output.cosmetic.reserveCapacity(cosmeticCount)
             for _ in 0..<cosmeticCount {
                 output.cosmetic.append(try Self.decodeCosmeticRule(from: &reader))
@@ -167,7 +173,7 @@ nonisolated enum CompiledFilterListCache {
         let body: NetworkFilterRule.Body
         switch bodyTag {
         case 0:
-            let count = Int(try reader.readUInt32())
+            let count = try reader.readCount(minimumSize: 4)
             var segments: [[UInt8]] = []
             segments.reserveCapacity(count)
             for _ in 0..<count { segments.append(try reader.readBytes()) }
@@ -229,7 +235,7 @@ nonisolated enum CompiledFilterListCache {
 
 // MARK: - Binary writer
 
-private struct BinaryWriter {
+private nonisolated struct BinaryWriter {
     private(set) var bytes: [UInt8] = []
 
     mutating func writeRaw(_ raw: [UInt8]) { bytes.append(contentsOf: raw) }
@@ -268,23 +274,28 @@ private struct BinaryWriter {
 
 // MARK: - Binary reader
 
-private struct BinaryReader {
+private nonisolated struct BinaryReader {
     enum DecodeError: Error { case truncated, malformed }
 
-    private let bytes: [UInt8]
-    private var cursor: Int = 0
+    private let bytes: UnsafeRawBufferPointer
+    private var cursor = 0
 
-    init(_ data: Data) {
-        self.bytes = [UInt8](data)
+    init(_ bytes: UnsafeRawBufferPointer) {
+        self.bytes = bytes
     }
 
     var isAtEnd: Bool { cursor == bytes.count }
 
-    mutating func readRaw(_ count: Int) throws -> [UInt8] {
-        guard count >= 0, cursor + count <= bytes.count else { throw DecodeError.truncated }
-        let slice = Array(bytes[cursor..<(cursor + count)])
-        cursor += count
-        return slice
+    mutating func readCount(minimumSize: Int) throws -> Int {
+        let count = Int(try readUInt32())
+        guard count <= (bytes.count - cursor) / minimumSize else { throw DecodeError.truncated }
+        return count
+    }
+
+    mutating func readRaw(_ count: Int) throws -> UnsafeRawBufferPointer {
+        guard count >= 0, count <= bytes.count - cursor else { throw DecodeError.truncated }
+        defer { cursor += count }
+        return UnsafeRawBufferPointer(rebasing: bytes[cursor..<(cursor + count)])
     }
 
     mutating func readUInt8() throws -> UInt8 {
@@ -298,33 +309,27 @@ private struct BinaryReader {
     }
 
     mutating func readUInt32() throws -> UInt32 {
-        let raw = try readRaw(4)
-        return UInt32(raw[0]) | (UInt32(raw[1]) << 8) | (UInt32(raw[2]) << 16) | (UInt32(raw[3]) << 24)
+        try UInt32(littleEndian: readRaw(4).loadUnaligned(as: UInt32.self))
     }
 
     mutating func readUInt64() throws -> UInt64 {
-        let raw = try readRaw(8)
-        var value: UInt64 = 0
-        for index in stride(from: 7, through: 0, by: -1) {
-            value = (value << 8) | UInt64(raw[index])
-        }
-        return value
+        try UInt64(littleEndian: readRaw(8).loadUnaligned(as: UInt64.self))
     }
 
     mutating func readBytes() throws -> [UInt8] {
         let count = Int(try readUInt32())
-        return try readRaw(count)
+        return Array(try readRaw(count))
     }
 
     mutating func readString() throws -> String {
-        let raw = try readBytes()
-        guard let string = String(bytes: raw, encoding: .utf8) else { throw DecodeError.malformed }
+        let count = Int(try readUInt32())
+        let raw = try readRaw(count)
+        guard let string = String(validating: raw, as: UTF8.self) else { throw DecodeError.malformed }
         return string
     }
 
     mutating func readStringArray() throws -> [String] {
-        let count = Int(try readUInt32())
-        guard count >= 0 else { throw DecodeError.malformed }
+        let count = try readCount(minimumSize: 4)
         var result: [String] = []
         result.reserveCapacity(count)
         for _ in 0..<count { result.append(try readString()) }

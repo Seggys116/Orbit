@@ -58,14 +58,13 @@ enum TabRowTrailingAction: Equatable {
     }
 }
 
-// Visible row inputs only: lastAccessedAt, zoom and non-loading navigation fields change on a timer or every progress tick without moving the title, pin affordance or favicon, so excluding them lets an unrelated tab's update skip this row.
+// Visible row inputs only: lastAccessedAt and zoom change on a timer without moving the title, pin affordance or favicon, so excluding them lets an unrelated tab's update skip this row.
 struct TabRowPresentation: Equatable {
     var tab: Tab
     var depth: Int
     var theme: SpaceTheme
     var isActive: Bool
     var isOpen: Bool
-    var navigationState: NavigationState
     var isAudible: Bool
     var isPeeking: Bool
 
@@ -76,14 +75,7 @@ struct TabRowPresentation: Equatable {
             && lhs.isOpen == rhs.isOpen
             && lhs.isAudible == rhs.isAudible
             && lhs.isPeeking == rhs.isPeeking
-            && loadingMatches(lhs.navigationState, rhs.navigationState)
             && visibleTabMatches(lhs.tab, rhs.tab)
-    }
-
-    private static func loadingMatches(_ lhs: NavigationState, _ rhs: NavigationState) -> Bool {
-        if lhs.isLoading != rhs.isLoading { return false }
-        guard lhs.isLoading else { return true }
-        return lhs.progress == rhs.progress
     }
 
     static func visibleTabMatches(_ lhs: Tab, _ rhs: Tab) -> Bool {
@@ -230,12 +222,6 @@ struct TabRowView: View, Equatable {
             && TabRowPresentation.visibleTabMatches(lhs.tab, rhs.tab)
     }
 
-    // Only the loading fields the row draws, read through this tab's own mirror: reading the whole navigationStates dictionary made every row re-evaluate on any tab's progress tick.
-    private var loadingState: NavigationState {
-        guard let progress = env.navigationLoadingProgress(for: tab.id) else { return .empty }
-        return NavigationState(isLoading: true, progress: progress)
-    }
-
     var body: some View {
         let _ = SidebarRowEvaluations.note(tab.id)
         let drawn = status ?? TabRowStatus(tab.id, in: env)
@@ -246,7 +232,6 @@ struct TabRowView: View, Equatable {
                 theme: theme,
                 isActive: drawn.isActive,
                 isOpen: drawn.isOpen,
-                navigationState: loadingState,
                 isAudible: drawn.isAudible,
                 isPeeking: drawn.isPeeking
             ),
@@ -255,6 +240,37 @@ struct TabRowView: View, Equatable {
         .equatable()
         .onMiddleClick { SidebarMiddleClick.close(tab.id, in: env) }
         .id(tab.id)
+    }
+}
+
+// reads progress here so a load tick redraws the bar and not the row
+private struct TabRowLoadingBar: View {
+    @Environment(AppEnvironment.self) private var env
+    var tabID: TabID
+    var theme: SpaceTheme
+
+    var body: some View {
+        if let progress = env.navigationLoadingProgress(for: tabID) {
+            bar(progress)
+        }
+    }
+
+    // progress is clamped, not trusted: an unclamped negative value produces a negative width, which is not a valid frame.
+    private func bar(_ progress: Double) -> some View {
+        GeometryReader { proxy in
+            Rectangle()
+                .fill(theme.readableForeground.opacity(0.55))
+                .frame(
+                    width: proxy.size.width * min(max(progress, 0), 1),
+                    height: OrbitMetrics.sidebarRowLoadingBarHeight
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .orbitAnimation(OrbitMotion.fade, value: progress)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarRowCornerRadius))
+        .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding)
+        .padding(.vertical, OrbitMetrics.sidebarRowPillVerticalInset)
+        .allowsHitTesting(false)
     }
 }
 
@@ -314,7 +330,6 @@ private struct TabRowChrome: View, Equatable {
     }
 
     private var contents: (any WebContents)? { env.webContents[tab.id] }
-    private var navigationState: NavigationState { presentation.navigationState }
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -359,9 +374,7 @@ private struct TabRowChrome: View, Equatable {
         // Behind the row, filling the whole pitch: a catcher only as tall as the title let a click on the label never activate the tab.
         .background(rowActivationCatcher)
         .background(rowBackground)
-        .overlay {
-            if navigationState.isLoading { loadingProgressBar }
-        }
+        .overlay { TabRowLoadingBar(tabID: tab.id, theme: theme) }
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovering = hovering
@@ -380,6 +393,10 @@ private struct TabRowChrome: View, Equatable {
         .onReceive(NotificationCenter.default.publisher(for: .orbitSidebarDragBegan)) { _ in
             previewTask?.cancel()
             showPreview = false
+        }
+        .onDisappear {
+            previewTask?.cancel()
+            warmTask?.cancel()
         }
     }
 
@@ -441,25 +458,6 @@ private struct TabRowChrome: View, Equatable {
             .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding)
             .padding(.vertical, OrbitMetrics.sidebarRowPillVerticalInset)
     }
-
-    // progress is clamped, not trusted: an unclamped negative value produces a negative width, which is not a valid frame.
-    private var loadingProgressBar: some View {
-        GeometryReader { proxy in
-            Rectangle()
-                .fill(theme.readableForeground.opacity(0.55))
-                .frame(
-                    width: proxy.size.width * min(max(navigationState.progress, 0), 1),
-                    height: OrbitMetrics.sidebarRowLoadingBarHeight
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .orbitAnimation(OrbitMotion.fade, value: navigationState.progress)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: OrbitMetrics.sidebarRowCornerRadius))
-        .padding(.horizontal, OrbitMetrics.sidebarHorizontalPadding)
-        .padding(.vertical, OrbitMetrics.sidebarRowPillVerticalInset)
-        .allowsHitTesting(false)
-    }
-
 
     // Never fires by itself — do not add a timer, an onAppear or an activation hook that resets a pinned tab.
 
@@ -525,12 +523,10 @@ private struct TabRowChrome: View, Equatable {
                 .commitsOnOutsideClick(while: rename.isEditing) { rename.commit(tabID: tab.id, in: env) }
         } else if showsPinnedResetPreview {
             pinnedResetPreviewText.allowsHitTesting(false)
-        } else if isRenameable {
+        } else {
             titleText
                 .allowsHitTesting(false)
-                .orbitTooltip(renameHint)
-        } else {
-            titleText.allowsHitTesting(false)
+                .orbitTooltip(isRenameable ? "\(tab.displayTitle)\n\(renameHint)" : tab.displayTitle)
         }
     }
 
@@ -556,7 +552,6 @@ private struct TabRowChrome: View, Equatable {
             )
             .lineLimit(1)
             .truncationMode(.tail)
-            .orbitTooltip(tab.displayTitle)
     }
 
     private func beginRename() {
@@ -831,6 +826,10 @@ struct PinnedFolderRowView: View {
         .onReceive(NotificationCenter.default.publisher(for: .orbitSidebarDragBegan)) { _ in
             previewTask?.cancel()
             showPreview = false
+        }
+        .onDisappear {
+            previewTask?.cancel()
+            pendingNameLabelToggleTask?.cancel()
         }
     }
 

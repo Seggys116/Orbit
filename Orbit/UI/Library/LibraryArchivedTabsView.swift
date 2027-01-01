@@ -4,29 +4,18 @@ struct LibraryArchivedTabsView: View {
     @Environment(AppEnvironment.self) private var env
     var searchQuery: String
 
-    private var filtered: [Tab] {
-        let all = env.archivedTabs()
-        guard !searchQuery.isEmpty else { return all }
-        let query = searchQuery.lowercased()
-        return all.filter { tab in
-            tab.displayTitle.lowercased().contains(query)
-                || (tab.url.host()?.lowercased().contains(query) ?? false)
-        }
-    }
-
-    private var groups: [LibraryDateGroup<Tab>] {
-        LibraryDateGrouping.group(filtered, date: { $0.archivedAt ?? $0.lastAccessedAt })
-    }
+    @State private var memo = ArchivedSectionsMemo()
 
     var body: some View {
-        if !groups.isEmpty {
+        let sections = memo.sections(of: env.archivedTabs(), matching: searchQuery)
+        if !sections.isEmpty {
             // Lazy, not VStack: with a few thousand archived tabs a plain VStack laid out every row up front on open.
             LazyVStack(alignment: .leading, spacing: LibraryModeMetrics.groupSpacing) {
-                ForEach(groups) { group in
+                ForEach(sections) { section in
                     VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
-                        LibraryDateSectionHeader(title: group.title)
+                        LibraryDateSectionHeader(title: section.title)
                         LazyVStack(spacing: LibraryModeMetrics.rowSpacing) {
-                            ForEach(ArchivedTabTreeBuilder.build(from: group.items)) { node in
+                            ForEach(section.nodes) { node in
                                 ArchivedTreeNodeRow(node: node, depth: 0)
                             }
                         }
@@ -37,6 +26,40 @@ struct LibraryArchivedTabsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private struct ArchivedSection: Identifiable {
+    var id: String { title }
+    var title: String
+    var nodes: [ArchivedTabNode]
+}
+
+private final class ArchivedSectionsMemo {
+    private var tabs: [Tab] = []
+    private var query = ""
+    private var day = Date.distantPast
+    private var cached: [ArchivedSection] = []
+
+    func sections(of archived: [Tab], matching searchQuery: String) -> [ArchivedSection] {
+        let today = Calendar.current.startOfDay(for: Date())
+        if day == today, query == searchQuery, tabs == archived { return cached }
+        tabs = archived
+        query = searchQuery
+        day = today
+
+        var filtered = archived
+        if !searchQuery.isEmpty {
+            let needle = searchQuery.lowercased()
+            filtered = archived.filter { tab in
+                tab.displayTitle.lowercased().contains(needle)
+                    || (tab.url.host()?.lowercased().contains(needle) ?? false)
+            }
+        }
+        cached = LibraryDateGrouping.group(filtered, date: { $0.archivedAt ?? $0.lastAccessedAt }).map { group in
+            ArchivedSection(title: group.title, nodes: ArchivedTabTreeBuilder.build(from: group.items))
+        }
+        return cached
     }
 }
 

@@ -240,6 +240,7 @@ public enum PageThemeColorScript {
         var rowsSeen = {};
         var readable = 0;
         var total = 0;
+        var samples = __ORBIT_BAND_ROWS.length * __ORBIT_BAND_COLUMNS.length;
 
         for (var row = 0; row < __ORBIT_BAND_ROWS.length; row++) {
           var y = Math.min(height - 1, Math.max(0, band * __ORBIT_BAND_ROWS[row]));
@@ -252,6 +253,9 @@ public enum PageThemeColorScript {
             counts[painted] = (counts[painted] || 0) + 1;
             if (!rowsSeen[painted]) { rowsSeen[painted] = {}; }
             rowsSeen[painted][row] = true;
+            if (readable >= samples * __ORBIT_BAND_MIN_READABLE
+                && counts[painted] >= (readable + samples - total) * __ORBIT_BAND_DOMINANCE
+                && Object.keys(rowsSeen[painted]).length >= __ORBIT_BAND_MIN_ROWS) { return painted; }
           }
         }
 
@@ -314,7 +318,7 @@ public enum PageThemeColorScript {
         // light/dark switch. theme-color is the fallback when the top band is
         // a photo or otherwise unreadable.
         var band = __orbitTopBandColor();
-        var declared = __orbitDeclaredThemeColor();
+        var declared = band ? null : __orbitDeclaredThemeColor();
         var color = band || declared || documentColor || null;
         return {
           color: color,

@@ -8,35 +8,60 @@ import WebKit
 @MainActor
 @Observable
 final class WindowWebViewOwnership {
-    private var owners: [TabID: UUID] = [:]
-    @ObservationIgnored private var generations: [TabID: Int] = [:]
+    @Observable
+    fileprivate final class OwnerSlot {
+        var owner: UUID?
+        init(_ owner: UUID) { self.owner = owner }
+    }
 
-    func owner(of tabID: TabID) -> UUID? { owners[tabID] }
+    @ObservationIgnored private var slots: [TabID: OwnerSlot] = [:]
+    @ObservationIgnored private var handovers: [TabID: (window: UUID, token: UUID)] = [:]
+    private var missingOwnerEpoch: UInt64 = 0
+
+    func owner(of tabID: TabID) -> UUID? {
+        if let slot = slots[tabID] { return slot.owner }
+        _ = missingOwnerEpoch
+        return nil
+    }
+
+    private func assign(_ tabID: TabID, to window: UUID) {
+        if let slot = slots[tabID] {
+            slot.owner = window
+        } else {
+            slots[tabID] = OwnerSlot(window)
+            missingOwnerEpoch &+= 1
+        }
+    }
 
     // a page still on screen in another window is snapshotted first, so that window's stand-in shows it as it was left.
     func claim(_ tabID: TabID, for window: UUID, handingOver live: WebTab?) {
-        let generation = (generations[tabID] ?? 0) + 1
-        generations[tabID] = generation
-        guard owners[tabID] != window else { return }
+        handovers[tabID] = nil
+        guard slots[tabID]?.owner != window else { return }
         guard let live, live.webView.window != nil else {
-            owners[tabID] = window
+            assign(tabID, to: window)
             return
         }
+        let token = UUID()
+        handovers[tabID] = (window, token)
         Task {
             await TabSnapshots.shared.capture(live)
-            guard generations[tabID] == generation else { return }
-            owners[tabID] = window
+            guard handovers[tabID]?.token == token else { return }
+            handovers[tabID] = nil
+            assign(tabID, to: window)
         }
     }
 
     func release(window: UUID) {
-        let released = owners.filter { $0.value == window }.map(\.key)
-        for tabID in released { owners.removeValue(forKey: tabID) }
+        handovers = handovers.filter { $0.value.window != window }
+        for (id, slot) in slots where slot.owner == window {
+            slots[id] = nil
+            slot.owner = nil
+        }
     }
 
     func forget(_ tabID: TabID) {
-        owners.removeValue(forKey: tabID)
-        generations.removeValue(forKey: tabID)
+        handovers[tabID] = nil
+        slots.removeValue(forKey: tabID)?.owner = nil
     }
 }
 
@@ -58,6 +83,7 @@ extension MobileBrowser {
     func takeLivePage(for tabID: TabID) {
         let handing = otherWindowsDisplay(tabID) ? pages.existing(tabID) : nil
         services.webViews.claim(tabID, for: id, handingOver: handing)
+        ensureActivePage()
     }
 
     func claimActivePage() {

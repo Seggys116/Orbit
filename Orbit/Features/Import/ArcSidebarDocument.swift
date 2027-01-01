@@ -10,7 +10,7 @@ import Foundation
 
 // MARK: - Values
 
-public struct ArcColor: Sendable, Hashable {
+nonisolated public struct ArcColor: Sendable, Hashable {
     public var red: Double
     public var green: Double
     public var blue: Double
@@ -41,7 +41,7 @@ public struct ArcColor: Sendable, Hashable {
     }
 }
 
-public enum ArcIcon: Sendable, Hashable {
+nonisolated public enum ArcIcon: Sendable, Hashable {
     case emoji(String)
     case materialSymbol(String)
 
@@ -66,7 +66,7 @@ public enum ArcIcon: Sendable, Hashable {
     }
 }
 
-public struct ArcSpaceTheme: Sendable, Hashable {
+nonisolated public struct ArcSpaceTheme: Sendable, Hashable {
     public var baseColors: [ArcColor]
     public var overlayColors: [ArcColor]
     public var noiseFactor: Double
@@ -95,7 +95,7 @@ public struct ArcSpaceTheme: Sendable, Hashable {
     }
 }
 
-public struct ArcTab: Sendable, Hashable {
+nonisolated public struct ArcTab: Sendable, Hashable {
     public var arcID: UUID
     public var url: URL
     public var title: String
@@ -123,7 +123,7 @@ public struct ArcTab: Sendable, Hashable {
     }
 }
 
-public struct ArcFolder: Sendable, Hashable {
+nonisolated public struct ArcFolder: Sendable, Hashable {
     public var arcID: UUID
     public var name: String
     public var icon: ArcIcon?
@@ -139,7 +139,7 @@ public struct ArcFolder: Sendable, Hashable {
     }
 }
 
-public indirect enum ArcSidebarItem: Sendable, Hashable {
+nonisolated public indirect enum ArcSidebarItem: Sendable, Hashable {
     case tab(ArcTab)
     case folder(ArcFolder)
 
@@ -165,7 +165,7 @@ public indirect enum ArcSidebarItem: Sendable, Hashable {
     }
 }
 
-public struct ArcSpace: Sendable, Hashable {
+nonisolated public struct ArcSpace: Sendable, Hashable {
     public var arcID: UUID
     public var title: String
     public var icon: ArcIcon?
@@ -190,7 +190,7 @@ public struct ArcSpace: Sendable, Hashable {
     }
 }
 
-public struct ArcSidebarDocument: Sendable, Hashable {
+nonisolated public struct ArcSidebarDocument: Sendable, Hashable {
     public var spaces: [ArcSpace]
     /// topApps is per-profile, not per-Space — returned once for the whole document.
     public var topApps: [ArcTab]
@@ -203,7 +203,7 @@ public struct ArcSidebarDocument: Sendable, Hashable {
 
 // MARK: - Parsing
 
-extension ArcSidebarDocument {
+nonisolated extension ArcSidebarDocument {
 
     public static func parse(data: Data, browser: ImportableBrowser) throws -> ArcSidebarDocument {
         let json: Any
@@ -430,7 +430,7 @@ extension ArcSidebarDocument {
 
 // MARK: - Archive
 
-public struct ArcArchivedTab: Sendable, Hashable {
+nonisolated public struct ArcArchivedTab: Sendable, Hashable {
     public var tab: ArcTab
     public var archivedAt: Date
     public var reason: String?
@@ -445,7 +445,7 @@ public struct ArcArchivedTab: Sendable, Hashable {
 }
 
 /// StorableArchiveItems.json: same alternating-array encoding as the sidebar, but each object wraps a whole sidebar item: {sidebarItem, reason, archivedAt, source: {space: {_0: <spaceID>}}}. Archived folders are flattened to their tabs.
-public enum ArcArchiveDocument {
+nonisolated public enum ArcArchiveDocument {
 
     public static func parse(data: Data, browser: ImportableBrowser, limit: Int? = nil) throws -> [ArcArchivedTab] {
         let json: Any
@@ -488,7 +488,7 @@ public enum ArcArchiveDocument {
     }
 }
 
-extension ArcSidebarDocument {
+nonisolated extension ArcSidebarDocument {
     static func archivedNode(from item: [String: Any]) -> ArcSidebarItem? {
         node(from: item, itemsByID: [:], visited: [])
     }

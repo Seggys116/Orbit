@@ -415,6 +415,8 @@ private struct TabCard: View {
         let live = browser.pageState(for: tab.id)
         let url = live?.url ?? tab.url
         let title = live?.title.isEmpty == false ? live!.title : tab.displayTitle
+        // the phone keeps the overview mounted behind the page, where a card must not snapshot anything.
+        let onScreen = browser.presentation == .tabOverview || browser.isOverviewRevealing
         VStack(spacing: 7) {
             Button {
                 browser.select(tab.id)
@@ -428,7 +430,10 @@ private struct TabCard: View {
                             .strokeBorder(chrome.hairline, lineWidth: 1)
                     }
                     .shadow(color: .black.opacity(chrome.isDark ? 0.3 : 0.12), radius: 8, y: 3)
-                    .task(id: tab.id) { await TabSnapshots.shared.capture(browser.pages.existing(tab.id)) }
+                    .task(id: onScreen ? tab.id : nil) {
+                        guard onScreen else { return }
+                        await TabSnapshots.shared.capture(browser.pages.existing(tab.id))
+                    }
             }
             .buttonStyle(PressableStyle())
             .accessibilityLabel(title)
@@ -459,10 +464,7 @@ private struct TabCard: View {
             .accessibilityAction(named: "Move Up") { browser.move(.tab(tab.id), by: -1) }
             .accessibilityAction(named: "Move Down") { browser.move(.tab(tab.id), by: 1) }
             .onDrag { browser.reorderDragItem(for: tab) }
-            .modifier(CardHandoffEffect(
-                progress: zoomsIntoCards && isActive ? browser.overviewPullProgress : 1,
-                isHandingOff: zoomsIntoCards && isActive && !reduceMotion
-            ))
+            .modifier(HandsOffWithOverviewPull(follows: zoomsIntoCards && isActive, reduceMotion: reduceMotion))
 
             HStack(spacing: 6) {
                 SiteIcon(url: url, size: 14)
@@ -473,6 +475,20 @@ private struct TabCard: View {
             .foregroundStyle(chrome.foreground)
             .padding(.horizontal, 4)
         }
+    }
+}
+
+// only the card the page lands on reads the pull, so a pull redraws no card body.
+private struct HandsOffWithOverviewPull: ViewModifier {
+    @Environment(MobileBrowser.self) private var browser
+    var follows: Bool
+    var reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content.modifier(CardHandoffEffect(
+            progress: follows ? browser.overviewPullProgress : 1,
+            isHandingOff: follows && !reduceMotion
+        ))
     }
 }
 

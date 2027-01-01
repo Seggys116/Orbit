@@ -38,6 +38,8 @@ public final class EaselStore {
     private let deletionsWriter: AtomicJSONFileWriter<LibraryDeletionLog>
     private var deletions: LibraryDeletionLog
     private var documentWriters: [UUID: AtomicJSONFileWriter<Easel>] = [:]
+    @ObservationIgnored private var dirtyDocumentIDs: Set<UUID> = []
+    @ObservationIgnored private var deferredCopies: [UUID: Easel] = [:]
     private var loadedDocuments: [UUID: Easel] = [:]
 
     public init(directory: URL = EaselStore.defaultDirectory, now: @escaping () -> Date = Date.init) {
@@ -70,10 +72,29 @@ public final class EaselStore {
 
     public func easel(_ id: UUID) -> Easel? {
         if let loaded = loadedDocuments[id] { return loaded }
-        guard index.contains(where: { $0.id == id }), !unreadableEaselIDs.contains(id) else { return nil }
+        guard let position = index.firstIndex(where: { $0.id == id }) else { return nil }
+        return readIndexedDocument(at: position)
+    }
+
+    private func readIndexedDocument(at position: Int) -> Easel? {
+        let id = index[position].id
+        if let loaded = loadedDocuments[id] { return loaded }
+        guard !unreadableEaselIDs.contains(id) else { return nil }
+        let deferred = deferredCopies.removeValue(forKey: id)
         switch writer(for: id).load() {
         case .loaded(let loaded):
+            if let deferred, loaded != deferred, loaded.updatedAt <= deferred.updatedAt {
+                loadedDocuments[id] = deferred
+                persistDocument(deferred)
+                return deferred
+            }
             loadedDocuments[id] = loaded
+            let entry = Self.entry(for: loaded)
+            if loaded.id == id, index[position] != entry {
+                revision &+= 1
+                index[position] = entry
+                persistIndex()
+            }
             return loaded
         case .missing:
             LibraryStoreLog.logger.error("easel \(id.uuidString, privacy: .public) is in the index but its document is missing")
@@ -82,6 +103,12 @@ public final class EaselStore {
         }
         unreadableEaselIDs.insert(id)
         revision &+= 1
+        if let deferred {
+            setAsideUnreadableDocument(id)
+            loadedDocuments[id] = deferred
+            persistDocument(deferred)
+            return deferred
+        }
         return nil
     }
 
@@ -124,11 +151,32 @@ public final class EaselStore {
     }
 
     public func deleteAllEasels() {
-        for id in index.map(\.id) { deleteEasel(id) }
+        guard !index.isEmpty else { return }
+        let ids = index.map(\.id)
+        for id in ids { deletions.record(id, at: now()) }
+        saveDeletionsNow()
+        index.removeAll()
+        saveIndexNow()
+        for id in ids { discardDocument(id) }
     }
 
     public func allEasels() -> [Easel] {
-        index.compactMap { easel($0.id) }
+        index.indices.compactMap { readIndexedDocument(at: $0) }
+    }
+
+    // defer opening matching files until the first read. a missing or corrupt file still recovers from its synced copy.
+    func initialDocuments(matching state: [Easel], editTime: (Easel) -> Date) -> [Easel] {
+        let copies = Dictionary(state.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return index.indices.compactMap { position in
+            let entry = index[position]
+            let id = entry.id
+            if let loaded = loadedDocuments[id] { return loaded }
+            guard let copy = copies[id], !unreadableEaselIDs.contains(id),
+                  entry.title == copy.title, entry.updatedAt == copy.updatedAt, entry.itemCount == copy.items.count,
+                  editTime(copy) >= entry.updatedAt else { return readIndexedDocument(at: position) }
+            deferredCopies[id] = copy
+            return copy
+        }
     }
 
     // MARK: - Changes from the synced document
@@ -140,6 +188,7 @@ public final class EaselStore {
     // takes a synced copy as it is, updatedAt included, so a copy from another device is not stamped as a new edit.
     // image side-cars stay on this device.
     public func applySynced(_ incoming: Easel) {
+        defer { deferredCopies.removeValue(forKey: incoming.id) }
         if removedBySync.removeValue(forKey: incoming.id) != nil { restoreKeptImages(incoming.id) }
         if deletions.forget(incoming.id) { saveDeletionsNow() }
         if unreadableEaselIDs.contains(incoming.id) { setAsideUnreadableDocument(incoming.id) }
@@ -198,8 +247,10 @@ public final class EaselStore {
     public func saveNow() throws {
         try indexWriter.saveNow(index)
         try deletionsWriter.saveNow(deletions)
-        for (id, document) in loadedDocuments {
-            try writer(for: id).saveNow(document)
+        for id in dirtyDocumentIDs {
+            guard let document = loadedDocuments[id], let writer = documentWriters[id] else { continue }
+            if writer.isDirty { try writer.saveNow(document) }
+            dirtyDocumentIDs.remove(id)
         }
     }
 
@@ -208,12 +259,18 @@ public final class EaselStore {
     }
 
     private func removeDocument(_ id: UUID) {
-        revision &+= 1
-        loadedDocuments.removeValue(forKey: id)
-        documentWriters.removeValue(forKey: id)
-        unreadableEaselIDs.remove(id)
         index.removeAll { $0.id == id }
         saveIndexNow()
+        discardDocument(id)
+    }
+
+    private func discardDocument(_ id: UUID) {
+        revision &+= 1
+        dirtyDocumentIDs.remove(id)
+        deferredCopies.removeValue(forKey: id)
+        loadedDocuments.removeValue(forKey: id)
+        documentWriters.removeValue(forKey: id)?.cancelPendingSave()
+        unreadableEaselIDs.remove(id)
         try? FileManager.default.removeItem(at: documentURL(for: id))
         try? FileManager.default.removeItem(at: imagesDirectory(for: id))
     }
@@ -243,6 +300,7 @@ public final class EaselStore {
 
     private func persistDocument(_ easel: Easel) {
         revision &+= 1
+        dirtyDocumentIDs.insert(easel.id)
         writer(for: easel.id).scheduleSave(easel)
     }
 

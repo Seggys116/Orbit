@@ -8,6 +8,8 @@ import OSLog
 @MainActor
 public final class SpaceIconImageStore {
 
+    private let maintenance = DispatchQueue(label: "com.orbit.space-icon-maintenance", qos: .default)
+    private var missingIDs: Set<SpaceIconImageID> = []
     private let memoryCache = NSCache<NSString, NSImage>()
     let diskDirectory: URL
     private let diskCapBytes: Int64
@@ -104,17 +106,27 @@ public final class SpaceIconImageStore {
             throw ImportError.fileTooLarge(actualBytes: data.count, maxBytes: SpaceIconImageStore.maxSourceFileBytes)
         }
 
-        let scratchURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orbit-space-icon-import-\(UUID().uuidString).\(sourceExtension.isEmpty ? "img" : sourceExtension)")
-        defer { try? FileManager.default.removeItem(at: scratchURL) }
-        do {
-            try data.write(to: scratchURL, options: .atomic)
-        } catch {
-            throw ImportError.sourceUnreadable
+        let image: NSImage
+        var scratch: URL?
+        defer {
+            if let scratch { try? FileManager.default.removeItem(at: scratch) }
         }
+        if let decoded = NSImage(data: data), !decoded.representations.isEmpty {
+            image = decoded
+        } else {
+            let scratchURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orbit-space-icon-import-\(UUID().uuidString).\(sourceExtension.isEmpty ? "img" : sourceExtension)")
+            scratch = scratchURL
+            do {
+                try data.write(to: scratchURL, options: .atomic)
+            } catch {
+                throw ImportError.sourceUnreadable
+            }
 
-        guard let image = NSImage(contentsOf: scratchURL), !image.representations.isEmpty else {
-            throw ImportError.notAnImage
+            guard let decoded = NSImage(contentsOf: scratchURL), !decoded.representations.isEmpty else {
+                throw ImportError.notAnImage
+            }
+            image = decoded
         }
 
         guard image.size.width > 0, image.size.height > 0 else {
@@ -136,10 +148,15 @@ public final class SpaceIconImageStore {
             throw ImportError.writeFailed(underlying: error.localizedDescription)
         }
 
+        missingIDs.remove(id)
         if let normalized = NSImage(data: png) {
             memoryCache.setObject(normalized, forKey: id.uuidString as NSString)
         }
-        evictDiskCacheIfNeeded()
+        maintenance.async { [weak self, diskDirectory, diskCapBytes] in
+            let removed = Self.evictDiskCacheIfNeeded(in: diskDirectory, limit: diskCapBytes)
+            guard !removed.isEmpty else { return }
+            Task { @MainActor [weak self] in self?.forget(removed) }
+        }
         return id
     }
 
@@ -150,8 +167,10 @@ public final class SpaceIconImageStore {
         if let cached = memoryCache.object(forKey: key) {
             return cached
         }
+        guard !missingIDs.contains(id) else { return nil }
         let url = diskURL(for: id)
-        guard FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) else {
+        guard let data = try? Data(contentsOf: url), let image = NSImage(data: data) ?? NSImage(contentsOf: url) else {
+            if !FileManager.default.fileExists(atPath: url.path) { missingIDs.insert(id) }
             return nil
         }
         memoryCache.setObject(image, forKey: key)
@@ -161,24 +180,39 @@ public final class SpaceIconImageStore {
     // MARK: - Single-id deletion
 
     public func deleteImage(for id: SpaceIconImageID) {
-        try? FileManager.default.removeItem(at: diskURL(for: id))
+        if (try? FileManager.default.removeItem(at: diskURL(for: id))) != nil { missingIDs.insert(id) }
         memoryCache.removeObject(forKey: id.uuidString as NSString)
     }
 
     // MARK: - Garbage collection
 
     public func pruneOrphaned(keeping liveImageIDs: Set<SpaceIconImageID>) {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: nil) else { return }
-        let liveNames = Set(liveImageIDs.map { "\($0.uuidString).png" })
-        for url in urls where !liveNames.contains(url.lastPathComponent) {
-            try? FileManager.default.removeItem(at: url)
-            if let id = SpaceIconImageStore.imageID(fromDiskFilename: url.lastPathComponent) {
-                memoryCache.removeObject(forKey: id.uuidString as NSString)
-            }
+        let directory = diskDirectory
+        let removed = maintenance.sync {
+            Self.prune(in: directory, keeping: liveImageIDs)
+        }
+        forget(removed)
+    }
+
+    private func forget(_ removed: [SpaceIconImageID]) {
+        for id in removed {
+            memoryCache.removeObject(forKey: id.uuidString as NSString)
+            missingIDs.insert(id)
         }
     }
 
-    private static func imageID(fromDiskFilename filename: String) -> SpaceIconImageID? {
+    private nonisolated static func prune(in directory: URL, keeping ids: Set<SpaceIconImageID>) -> [SpaceIconImageID] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
+        let liveNames = Set(ids.map { "\($0.uuidString).png" })
+        var removed: [SpaceIconImageID] = []
+        for url in urls where !liveNames.contains(url.lastPathComponent) {
+            guard (try? FileManager.default.removeItem(at: url)) != nil else { continue }
+            if let id = imageID(fromDiskFilename: url.lastPathComponent) { removed.append(id) }
+        }
+        return removed
+    }
+
+    private nonisolated static func imageID(fromDiskFilename filename: String) -> SpaceIconImageID? {
         UUID(uuidString: (filename as NSString).deletingPathExtension)
     }
 
@@ -224,11 +258,11 @@ public final class SpaceIconImageStore {
         diskDirectory.appendingPathComponent("\(id.uuidString).png", isDirectory: false)
     }
 
-    private func evictDiskCacheIfNeeded() {
+    private nonisolated static func evictDiskCacheIfNeeded(in diskDirectory: URL, limit diskCapBytes: Int64) -> [SpaceIconImageID] {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: diskDirectory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
-        ) else { return }
+        ) else { return [] }
 
         var entries: [(url: URL, size: Int64, date: Date)] = []
         var total: Int64 = 0
@@ -239,17 +273,19 @@ public final class SpaceIconImageStore {
             entries.append((url, size, date))
             total += size
         }
-        guard total > diskCapBytes else { return }
+        guard total > diskCapBytes else { return [] }
+        var removed: [SpaceIconImageID] = []
 
         var remaining = total
         for entry in entries.sorted(by: { $0.date < $1.date }) {
             guard remaining > diskCapBytes else { break }
-            try? FileManager.default.removeItem(at: entry.url)
+            guard (try? FileManager.default.removeItem(at: entry.url)) != nil else { continue }
             remaining -= entry.size
             if let id = SpaceIconImageStore.imageID(fromDiskFilename: entry.url.lastPathComponent) {
-                memoryCache.removeObject(forKey: id.uuidString as NSString)
+                removed.append(id)
             }
         }
+        return removed
     }
 }
 

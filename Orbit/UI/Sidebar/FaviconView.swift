@@ -30,22 +30,30 @@ private struct ResolvedFaviconView: View, Equatable {
 
     @Environment(\.faviconCache) private var faviconCache
     @Environment(\.colorScheme) private var colorScheme
-    @State private var image: NSImage?
-    @State private var tone: FaviconLegibility.Tone?
+    @State private var held = HeldFavicon()
+    @State private var loads = 0
 
     static func == (lhs: ResolvedFaviconView, rhs: ResolvedFaviconView) -> Bool {
         lhs.url == rhs.url && lhs.host == rhs.host
     }
 
+    private var displayed: NSImage? {
+        _ = loads
+        if let cached = faviconCache.memoryCachedImage(forHost: host) {
+            held.image = PreparedFavicon.prepare(cached)
+        }
+        return held.image
+    }
+
     var body: some View {
         Group {
-            if let image {
+            if let image = displayed {
                 // A near-monochrome icon that is as dark as a dark background (or as light as a light one) is inverted, not drawn as an invisible shape: github's black mark on a dark row.
                 let icon = Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                if FaviconLegibility.shouldInvert(tone, onDarkBackground: colorScheme == .dark) {
+                if FaviconLegibility.shouldInvert(FaviconLegibility.cachedTone(of: image), onDarkBackground: colorScheme == .dark) {
                     icon.colorInvert()
                 } else {
                     icon
@@ -72,11 +80,17 @@ private struct ResolvedFaviconView: View, Equatable {
     }
 
     private func assign(_ resolved: NSImage) {
-        if image !== resolved {
-            image = resolved
-            tone = FaviconLegibility.cachedTone(of: resolved)
+        if held.image !== resolved {
+            held.image = resolved
+            loads += 1
         }
     }
+}
+
+// not observable, so body can keep the latest image without invalidating itself
+@MainActor
+private final class HeldFavicon {
+    var image: NSImage?
 }
 
 // The default cache mode is allowed to drop a file-backed bitmap, so the next

@@ -43,6 +43,7 @@ final class DeviceStatus {
     private(set) var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     @ObservationIgnored private let monitor = NWPathMonitor()
+    @ObservationIgnored private let network = CTTelephonyNetworkInfo()
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -81,7 +82,7 @@ final class DeviceStatus {
     }
 
     private func refreshRadio() {
-        let technologies = CTTelephonyNetworkInfo().serviceCurrentRadioAccessTechnology?.values ?? [:].values
+        let technologies = network.serviceCurrentRadioAccessTechnology?.values ?? [:].values
         let names = technologies.compactMap { technology -> String? in
             switch technology {
             case CTRadioAccessTechnologyNR, CTRadioAccessTechnologyNRNSA: "5G"

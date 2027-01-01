@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// a per-selector correction the model proposes after the dynamic theme ran.
 nonisolated struct SiteDarkModeFixup: Codable, Equatable, Sendable {
@@ -275,6 +276,29 @@ enum SiteDarkModeStore {
 
     private static let supportedSchemes: Set<String> = ["http", "https"]
 
+    private struct CachedFixups {
+        var savedAt: Double
+        var fixups: [SiteDarkModeFixup]
+    }
+
+    private struct Cache {
+        let defaults: UserDefaults
+        let generation: UInt64
+        var enabled: Set<String>?
+        var fixups: [String: CachedFixups?] = [:]
+    }
+
+    private static var cache: Cache?
+
+    // any defaults write in the process drops the cache, including writes that bypass this type
+    private nonisolated static let defaultsGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    private static let defaultsObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+    ) { _ in
+        defaultsGeneration.withLock { $0 &+= 1 }
+    }
+
     static func hostKey(for url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), supportedSchemes.contains(scheme) else { return nil }
         guard let host = url.host(), !host.isEmpty else { return nil }
@@ -304,12 +328,17 @@ enum SiteDarkModeStore {
         guard changed else { return }
         var payload = storedPayload()
         payload[enabledKey] = hosts.sorted()
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         notify(key)
     }
 
     static func allEnabledHosts() -> [String] {
         enabledHosts().sorted()
+    }
+
+    /// true when no page in any session can be dark.
+    static var hasNoEnabledHosts: Bool {
+        privateOverrides.isEmpty && enabledHosts().isEmpty
     }
 
     /// in a private session the session's own toggle wins, and a host without one follows the persisted value.
@@ -363,8 +392,8 @@ enum SiteDarkModeStore {
     /// (nth-of-type) fixups recorded for that exact page are added.
     static func fixups(forHost host: String, path: String? = nil, now: Date = Date()) -> [SiteDarkModeFixup]? {
         let key = normalizedHost(host)
-        guard let hostEntry = storedFixups()[key], let anchored = decode(hostEntry, now: now) else { return nil }
-        guard let path, let pageEntry = storedFixups()[pathKey(key, path)], let structural = decode(pageEntry, now: now) else {
+        guard let anchored = unexpired(cachedFixups(forKey: key), now: now) else { return nil }
+        guard let path, let structural = unexpired(cachedFixups(forKey: pathKey(key, path)), now: now) else {
             return anchored
         }
         return anchored + structural
@@ -395,7 +424,7 @@ enum SiteDarkModeStore {
         }
         var payload = storedPayload()
         payload[fixupsKey] = all
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         notify(key)
     }
 
@@ -409,7 +438,7 @@ enum SiteDarkModeStore {
         for name in doomed { all.removeValue(forKey: name) }
         var payload = storedPayload()
         payload[fixupsKey] = all
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         notify(key)
     }
 
@@ -426,7 +455,7 @@ enum SiteDarkModeStore {
         let removedFixups = payload.removeValue(forKey: fixupsKey) != nil
         let removedPalettes = payload.removeValue(forKey: palettesKey) != nil
         guard removedFixups || removedPalettes else { return }
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         for host in hosts { notify(host) }
     }
 
@@ -458,7 +487,7 @@ enum SiteDarkModeStore {
         all[key] = [versionKey: paletteVersion, savedAtKey: now.timeIntervalSince1970, dataKey: text]
         var payload = storedPayload()
         payload[palettesKey] = all
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         notify(key)
     }
 
@@ -468,7 +497,7 @@ enum SiteDarkModeStore {
         guard all.removeValue(forKey: key) != nil else { return }
         var payload = storedPayload()
         payload[palettesKey] = all
-        defaults.set(payload, forKey: defaultsKey)
+        write(payload)
         notify(key)
     }
 
@@ -495,20 +524,25 @@ enum SiteDarkModeStore {
         ]
     }
 
-    private static func decode(_ entry: [String: Any], now: Date) -> [SiteDarkModeFixup]? {
+    private static func unexpired(_ entry: CachedFixups?, now: Date) -> [SiteDarkModeFixup]? {
+        guard let entry, now.timeIntervalSince1970 - entry.savedAt < fixupsLifetime else { return nil }
+        return entry.fixups
+    }
+
+    private static func decode(_ entry: [String: Any]) -> CachedFixups? {
         guard entry[versionKey] as? Int == fixupsVersion,
               let savedAt = entry[savedAtKey] as? Double,
-              now.timeIntervalSince1970 - savedAt < fixupsLifetime,
               let text = entry[dataKey] as? String,
               let data = text.data(using: .utf8),
               let decoded = try? JSONDecoder().decode([SiteDarkModeFixup].self, from: data)
         else { return nil }
-        return SiteDarkModeFixup.validated(decoded)
+        return CachedFixups(savedAt: savedAt, fixups: SiteDarkModeFixup.validated(decoded))
     }
 
     static func removeAll() {
         let hosts = Set(enabledHosts()).union(allFixupHosts())
         defaults.removeObject(forKey: defaultsKey)
+        cache = nil
         privateOverrides.removeAll()
         for host in hosts.sorted() { notify(host) }
     }
@@ -520,9 +554,33 @@ enum SiteDarkModeStore {
         defaults.dictionary(forKey: defaultsKey) ?? [:]
     }
 
+    private static func write(_ payload: [String: Any]) {
+        defaults.set(payload, forKey: defaultsKey)
+        cache = nil
+    }
+
+    private static func validateCache() {
+        _ = defaultsObserver
+        let generation = defaultsGeneration.withLock { $0 }
+        if let cache, cache.defaults === defaults, cache.generation == generation { return }
+        cache = Cache(defaults: defaults, generation: generation)
+    }
+
     private static func enabledHosts() -> Set<String> {
+        validateCache()
+        if let hosts = cache?.enabled { return hosts }
         let raw = storedPayload()[enabledKey] as? [String] ?? []
-        return Set(raw.map(normalizedHost).filter { !$0.isEmpty })
+        let hosts = Set(raw.map(normalizedHost).filter { !$0.isEmpty })
+        cache?.enabled = hosts
+        return hosts
+    }
+
+    private static func cachedFixups(forKey key: String) -> CachedFixups? {
+        validateCache()
+        if let known = cache?.fixups[key] { return known }
+        let decoded = storedFixups()[key].flatMap(decode)
+        cache?.fixups.updateValue(decoded, forKey: key)
+        return decoded
     }
 
     private static func storedFixups() -> [String: [String: Any]] {

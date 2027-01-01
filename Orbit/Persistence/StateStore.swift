@@ -92,35 +92,37 @@ nonisolated public enum StateBackupRetention {
 // MARK: - Write ordering
 
 /// `saveNow` runs on the main actor at termination while a debounced write runs on the actor's executor; without this the older debounced snapshot could land last.
-private final class WriteCoordinator: @unchecked Sendable {
+private nonisolated final class WriteCoordinator: @unchecked Sendable {
 
     private let lock = NSLock()
-    private var generation: UInt64 = 0
+    private let sequenceLock = NSLock()
+    private var writeSequence: UInt64 = 0
+    let queue = DispatchQueue(label: "com.orbit.state-store-writer", qos: .default)
 
-    func currentGeneration() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return generation
+    func reserve() -> UInt64 {
+        sequenceLock.withLock {
+            writeSequence += 1
+            return writeSequence
+        }
     }
 
-    func write(_ body: () throws -> Void) rethrows {
-        lock.lock()
-        defer { lock.unlock() }
-        generation &+= 1
-        try body()
+    func isCurrent(_ sequence: UInt64) -> Bool {
+        sequenceLock.withLock { sequence == writeSequence }
+    }
+
+    func writeImmediate(_ body: () throws -> Void) rethrows {
+        try lock.withLock {
+            _ = reserve()
+            try body()
+        }
     }
 
     func writeIfNotSuperseded(scheduledAt scheduledGeneration: UInt64, _ body: () throws -> Void) rethrows {
         lock.lock()
         defer { lock.unlock() }
-        guard scheduledGeneration == generation else { return }
+        guard isCurrent(scheduledGeneration) else { return }
         try body()
     }
-}
-
-/// Decodes only the top-level version key; other keys are skipped.
-private nonisolated struct SchemaVersionProbe: Decodable, Sendable {
-    let schemaVersion: Int
 }
 
 public enum StateStoreError: Error, LocalizedError, Sendable {
@@ -246,17 +248,11 @@ public actor StateStore {
             throw StateStoreError.ioFailed(reason: error.localizedDescription)
         }
 
-        // A current-version document needs no migration, so skip the parse + re-serialise passes (large states pay for them on every launch).
-        // Any probe failure (not an object, odd version type) falls through to the full path, which reports the same errors as before.
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let probe = try? decoder.decode(SchemaVersionProbe.self, from: data),
-           probe.schemaVersion == SchemaMigration.currentVersion {
-            do {
-                return try decoder.decode(OrbitState.self, from: data)
-            } catch {
-                throw StateStoreError.decodingFailed(reason: error.localizedDescription)
-            }
+        if let state = try? decoder.decode(OrbitState.self, from: data),
+           state.schemaVersion == SchemaMigration.currentVersion {
+            return state
         }
 
         let rawObject: Any
@@ -288,8 +284,17 @@ public actor StateStore {
     // MARK: - Debounced save
 
     public func scheduleSave(_ state: OrbitState) {
+        scheduleSave(state, sequence: reserveSave())
+    }
+
+    nonisolated func reserveSave() -> UInt64 {
+        writeCoordinator.reserve()
+    }
+
+    func scheduleSave(_ state: OrbitState, sequence: UInt64) {
+        guard writeCoordinator.isCurrent(sequence) else { return }
         pendingState = state
-        pendingGeneration = writeCoordinator.currentGeneration()
+        pendingGeneration = sequence
         let now = ContinuousClock.now
         let deadline = pendingDeadline ?? now.advanced(by: maximumSaveDelay)
         pendingDeadline = deadline
@@ -299,12 +304,12 @@ public actor StateStore {
         debounceTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await self?.flushPendingSave()
+            await self?.flushPendingSave(sequence: sequence)
         }
     }
 
-    private func flushPendingSave() async {
-        guard let toSave = pendingState else { return }
+    private func flushPendingSave(sequence: UInt64) async {
+        guard sequence == pendingGeneration, let toSave = pendingState else { return }
         pendingState = nil
         pendingDeadline = nil
         // Encoding the whole document, copying the backup and pruning old ones took the main thread for tens of
@@ -319,7 +324,7 @@ public actor StateStore {
         let onFailure = debouncedSaveFailureHandler
         let retention = temporaryTabRetention
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .default).async {
+            coordinator.queue.async {
                 do {
                     try coordinator.writeIfNotSuperseded(scheduledAt: generation) {
                         try Self.write(toSave, stateFileURL: fileURL, backupsDirectory: backups, maxBackups: keep, temporaryTabRetention: retention)
@@ -343,7 +348,7 @@ public actor StateStore {
 
     @discardableResult
     public nonisolated func saveNow(_ state: OrbitState) throws -> URL {
-        try writeCoordinator.write {
+        try writeCoordinator.writeImmediate {
             try Self.write(state, stateFileURL: stateFileURL, backupsDirectory: backupsDirectory, maxBackups: maxBackups, temporaryTabRetention: temporaryTabRetention)
         }
         return stateFileURL
@@ -378,8 +383,9 @@ public actor StateStore {
         let tempURL = directory.appendingPathComponent(".state-\(UUID().uuidString).tmp", isDirectory: false)
 
         do {
-            try data.write(to: tempURL, options: .atomic)
+            try data.write(to: tempURL, options: .withoutOverwriting)
         } catch {
+            try? FileManager.default.removeItem(at: tempURL)
             throw StateStoreError.ioFailed(reason: error.localizedDescription)
         }
 
@@ -399,15 +405,38 @@ public actor StateStore {
         }
     }
 
+    private nonisolated final class BackupTimestamp: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter = ISO8601DateFormatter()
+        private let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
+        init() {
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        }
+
+        func format(_ date: Date) -> String {
+            lock.withLock { formatter.string(from: date) }
+        }
+
+        func parse(_ stamp: String) -> Date? {
+            if stamp.utf8.count == 24, stamp.utf8.dropLast(4).last == 46, let parsed = try? style.parse(stamp) {
+                // the legacy formatter constructs dates from integer milliseconds since the unix epoch.
+                let milliseconds = (parsed.timeIntervalSince1970 * 1000).rounded()
+                return Date(timeIntervalSince1970: milliseconds / 1000)
+            }
+            return lock.withLock { formatter.date(from: stamp) }
+        }
+    }
+
+    private nonisolated static let backupTimestamp = BackupTimestamp()
+
     private nonisolated static func backupExistingStateFile(
         stateFileURL: URL,
         backupsDirectory: URL,
         maxBackups: Int
     ) throws {
         try FileManager.default.createDirectory(at: backupsDirectory, withIntermediateDirectories: true)
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = backupTimestamp.format(Date()).replacingOccurrences(of: ":", with: "-")
         var backupURL = backupsDirectory.appendingPathComponent("state-\(stamp).json", isDirectory: false)
         var disambiguator = 1
         while FileManager.default.fileExists(atPath: backupURL.path) {
@@ -467,9 +496,7 @@ public actor StateStore {
         let datePart = String(stamp[stamp.startIndex..<tIndex])
         let timePart = String(stamp[timeStart..<zIndex]).replacingOccurrences(of: "-", with: ":")
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: datePart + "T" + timePart + "Z")
+        return backupTimestamp.parse(datePart + "T" + timePart + "Z")
     }
 
     public nonisolated func decodeBackup(_ backup: StateBackup) throws -> OrbitState {

@@ -7,21 +7,44 @@ public final class BrowserStore {
 
     // MARK: - Persisted document
 
+    @ObservationIgnored private var document: OrbitState
+    @ObservationIgnored private var lastActiveTabBySpace: [SpaceID: TabID] = [:]
+    @ObservationIgnored var sortedSpaces: [Space]?
+    private(set) var libraryRevision = 0
+
     public internal(set) var state: OrbitState {
-        didSet {
-            archivedTabsCache = [:]
-            recordActiveTabTransitions(from: oldValue)
-            scheduleAutosave()
+        get {
+            access(keyPath: \.state)
+            return document
+        }
+        set {
+            let libraryChanged = document.boosts != newValue.boosts || document.notes != newValue.notes
+                || document.easels != newValue.easels
+            mutateState(spacesChanged: document.spaces != newValue.spaces) { current in
+                if !archivedTabsCache.isEmpty, current.tabs != newValue.tabs {
+                    archiveChecks.formUnion(archivedTabsCache.keys)
+                }
+                current = newValue
+            }
+            if libraryChanged { libraryRevision &+= 1 }
         }
     }
 
-    // MARK: - archivedTabs(in:) cache
-    //
-    // `state` is the one property every mutation anywhere in the app (archiving, restoring, the
-    // auto-archive sweep, iCloud sync) passes through, so invalidating here on its didSet is the
-    // only chokepoint that can't be missed by a call site this cache doesn't know about. Filtering
-    // and sorting state.tabs.values measured at tens of milliseconds with a few thousand archived
-    // tabs, and the Library window reads it more than once per redraw (badge count, then list).
+    // only known, non-library edits use this path. direct replacements check every derived value.
+    func mutateState(archiveChanged: Bool = false, spacesChanged: Bool = false, _ edit: (inout OrbitState) -> Void) {
+        withMutation(keyPath: \.state) {
+            edit(&document)
+            if archiveChanged {
+                archivedTabsCache.removeAll()
+                archiveChecks.removeAll()
+            }
+            if spacesChanged { sortedSpaces = nil }
+        }
+        recordActiveTabTransitions()
+        scheduleAutosave()
+    }
+
+    @ObservationIgnored var archiveChecks: Set<SpaceID?> = []
     @ObservationIgnored
     var archivedTabsCache: [SpaceID?: [Tab]] = [:]
 
@@ -50,12 +73,13 @@ public final class BrowserStore {
     // Per-space history of previously active tabs, oldest first; fallbackActiveTab uses it to
     // return to the tab the user came from. Populated automatically from every transition.
     var activationHistoryBySpace: [SpaceID: [TabID]] = [:]
-    private let activationHistoryCapacity = 25
+    let activationHistoryCapacity = 25
 
-    private func recordActiveTabTransitions(from oldValue: OrbitState) {
-        guard oldValue.activeTabBySpace != state.activeTabBySpace else { return }
-        for (spaceID, previouslyActiveID) in oldValue.activeTabBySpace
-        where state.activeTabBySpace[spaceID] != previouslyActiveID {
+    private func recordActiveTabTransitions() {
+        guard lastActiveTabBySpace != document.activeTabBySpace else { return }
+        defer { lastActiveTabBySpace = document.activeTabBySpace }
+        for (spaceID, previouslyActiveID) in lastActiveTabBySpace
+        where document.activeTabBySpace[spaceID] != previouslyActiveID {
             var history = activationHistoryBySpace[spaceID] ?? []
             history.removeAll { $0 == previouslyActiveID }
             history.append(previouslyActiveID)
@@ -70,7 +94,8 @@ public final class BrowserStore {
 
     let stateStore: StateStore
 
-    private var autosaveTask: Task<Void, Never>?
+    @ObservationIgnored private var autosaveTask: Task<Void, Never>?
+    @ObservationIgnored private var autosavePending = false
 
     // MARK: - Auto-archive
 
@@ -80,11 +105,8 @@ public final class BrowserStore {
 
     public init(stateStore: StateStore = .shared, autoArchiveInterval: TimeInterval? = 300) {
         self.stateStore = stateStore
-        if let loaded = try? stateStore.load() {
-            self.state = loaded
-        } else {
-            self.state = OrbitState()
-        }
+        self.document = (try? stateStore.load()) ?? OrbitState()
+        self.lastActiveTabBySpace = document.activeTabBySpace
         bootstrapIfNeeded()
         migrateRetiredDefaultSpaceIcon()
         migrateSpaceArchivePolicyToProfile()
@@ -186,18 +208,21 @@ public final class BrowserStore {
 
     // MARK: - Autosave
 
-    // Chained, not fire-and-forget: unstructured tasks reach the actor in no guaranteed order, so an older snapshot could arrive last and become the one written.
     private func scheduleAutosave() {
-        let snapshot = state
-        let store = stateStore
-        let previous = autosaveTask
+        autosavePending = true
+        guard autosaveTask == nil else { return }
         autosaveTask = Task {
-            await previous?.value
-            await store.scheduleSave(snapshot)
+            while autosavePending {
+                autosavePending = false
+                let sequence = stateStore.reserveSave()
+                await stateStore.scheduleSave(document, sequence: sequence)
+            }
+            autosaveTask = nil
         }
     }
 
     public func saveNow() throws {
+        autosavePending = false
         try stateStore.saveNow(state)
     }
 
@@ -271,40 +296,30 @@ public final class BrowserStore {
     public var onTabsAutoArchived: (([TabID]) -> Void)?
 
     public func runArchiveSweep(now: Date = Date()) {
-        var newState = state
-        var changed = false
         var archivedIDs: [TabID] = []
-
-        for space in newState.spaces where !space.isTemporary {
-            guard let profile = newState.profiles.first(where: { $0.id == space.profileID }),
-                  let interval = profile.archivePolicy.interval
-            else { continue }
-            let activeTabID = newState.activeTabBySpace[space.id]
-
-            for tabID in space.today {
-                guard let tab = newState.tabs[tabID] else { continue }
-                guard tabID != activeTabID else { continue }
-                guard tab.splitGroupID == nil else { continue }
-                guard !tabsPlayingMedia.contains(tabID) else { continue }
-                guard now.timeIntervalSince(tab.lastAccessedAt) > interval else { continue }
-
-                if let spaceIndex = newState.spaces.firstIndex(where: { $0.id == space.id }) {
-                    newState.spaces[spaceIndex].today.removeAll { $0 == tabID }
-                }
-                var archived = tab
-                archived.section = .archived
-                archived.archivedAt = now
-                archived.isUnloaded = true
-                newState.tabs[tabID] = archived
-                archivedIDs.append(tabID)
-                changed = true
+        let profiles = Dictionary(state.profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for space in state.spaces where !space.isTemporary {
+            guard let interval = profiles[space.profileID]?.archivePolicy.interval else { continue }
+            let active = state.activeTabBySpace[space.id]
+            for id in space.today where id != active && !tabsPlayingMedia.contains(id) {
+                guard let tab = state.tabs[id], tab.splitGroupID == nil,
+                      now.timeIntervalSince(tab.lastAccessedAt) > interval else { continue }
+                archivedIDs.append(id)
             }
         }
-
-        if changed {
-            state = newState
-            onTabsAutoArchived?(archivedIDs)
+        guard !archivedIDs.isEmpty else { return }
+        let removed = Set(archivedIDs)
+        mutateState(archiveChanged: true, spacesChanged: true) { state in
+            for index in state.spaces.indices where !state.spaces[index].isTemporary {
+                state.spaces[index].today.removeAll { removed.contains($0) }
+            }
+            for id in archivedIDs {
+                state.tabs[id]?.section = .archived
+                state.tabs[id]?.archivedAt = now
+                state.tabs[id]?.isUnloaded = true
+            }
         }
+        onTabsAutoArchived?(archivedIDs)
     }
 
     private func startAutoArchiveTimer(interval: TimeInterval) {

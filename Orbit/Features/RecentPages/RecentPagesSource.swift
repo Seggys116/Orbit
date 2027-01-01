@@ -58,23 +58,46 @@ public enum RecentPagesHistoryConnection {
 
     public static var databaseURL: URL = HistoryStore.defaultDatabaseURL
 
-    private static var store: HistoryStore?
-    private static var didAttemptOpen = false
+    private static var overrideStore: HistoryStore?
+    private static var isOverridden = false
+    private static var opener = RecentPagesHistoryOpener()
 
     public static func override(_ store: HistoryStore?) {
-        Self.store = store
-        didAttemptOpen = true
+        overrideStore = store
+        isOverridden = true
     }
+
+    static func reset() {
+        overrideStore = nil
+        isOverridden = false
+        opener = RecentPagesHistoryOpener()
+    }
+
+    // opening runs schema setup and a checkpoint, so it waits for the first query and stays off the main actor
+    public static func source() -> RecentPagesSource {
+        if isOverridden {
+            guard let overrideStore else { return .unavailable }
+            return .live(historyStore: overrideStore)
+        }
+        let url = databaseURL
+        let opener = opener
+        return RecentPagesSource { service, query in
+            guard let store = await opener.store(at: url) else { return [] }
+            return await RecentPagesSource.live(historyStore: store).historyEntries(service, query)
+        }
+    }
+}
+
+private actor RecentPagesHistoryOpener {
+
+    private var opened: HistoryStore?
 
     // Not latched on failure: latching would let one transient SQLITE_BUSY disable the card for
     // the rest of the session instead of just retrying on the next hover.
-    public static func source() -> RecentPagesSource {
-        if !didAttemptOpen {
-            store = try? HistoryStore(databaseURL: databaseURL)
-            didAttemptOpen = store != nil
-        }
-        guard let store else { return .unavailable }
-        return .live(historyStore: store)
+    func store(at url: URL) -> HistoryStore? {
+        if let opened { return opened }
+        opened = try? HistoryStore(databaseURL: url)
+        return opened
     }
 }
 

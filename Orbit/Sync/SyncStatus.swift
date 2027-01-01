@@ -66,6 +66,22 @@ nonisolated public enum SyncStatus: Equatable, Sendable {
         return false
     }
 
+    private final class RelativeTime: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter = RelativeDateTimeFormatter()
+
+        init() {
+            formatter.unitsStyle = .abbreviated
+            formatter.locale = .autoupdatingCurrent
+        }
+
+        func string(for date: Date) -> String {
+            lock.withLock { formatter.localizedString(for: date, relativeTo: Date()) }
+        }
+    }
+
+    private static let relativeTime = RelativeTime()
+
     public var userFacingMessage: String {
         switch self {
         case .disabled:
@@ -76,9 +92,7 @@ nonisolated public enum SyncStatus: Equatable, Sendable {
             return reason.userFacingMessage
         case .idle(let lastSyncedAt):
             guard let lastSyncedAt else { return "Waiting to sync with iCloud…" }
-            let formatter = RelativeDateTimeFormatter()
-            formatter.unitsStyle = .abbreviated
-            return "Synced \(formatter.localizedString(for: lastSyncedAt, relativeTo: Date()))."
+            return "Synced \(Self.relativeTime.string(for: lastSyncedAt))."
         case .syncing:
             return "Syncing with iCloud…"
         case .error(let message):

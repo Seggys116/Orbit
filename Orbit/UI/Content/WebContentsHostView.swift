@@ -58,6 +58,12 @@ final class PageVisibilityCheckSequence {
         cancel()
     }
 
+    func stopWatching() {
+        cancel()
+        subject = nil
+        check = nil
+    }
+
     func restart() {
         cancel()
         guard isInWindow, check != nil else { return }
@@ -89,6 +95,32 @@ final class PageVisibilityCheckSequence {
 private final class WebContentsHostContainerView: NSView {
     // Re-runs the embed on window join/leave: SwiftUI builds a representable's view detached, so joining a window is the first reliable on-screen signal.
     var windowDidChange: (() -> Void)?
+    private weak var pendingVisibleSlot: PageSlotView?
+
+    func show(_ slot: PageSlotView, hostID: UUID) {
+        if window != nil {
+            pendingVisibleSlot = nil
+            slot.contents?.setVisible(true)
+            return
+        }
+        // swiftui usually attaches this pane in the same turn. only a windowless host needs the stand-in.
+        guard pendingVisibleSlot !== slot else { return }
+        pendingVisibleSlot = slot
+        DispatchQueue.main.async { [weak self, weak slot] in
+            guard let self, let slot, self.pendingVisibleSlot === slot else { return }
+            self.pendingVisibleSlot = nil
+            guard self.window == nil, !self.isHidden, slot.superview === self, !slot.isHidden,
+                  let page = slot.contents, !page.isClosed, !page.mediaState.isFullscreen, slot.holds(page),
+                  WebContentsPresentation.shared.isOwner(hostID, of: page) else { return }
+            page.setVisible(true)
+        }
+    }
+
+    func stopShowingPage() {
+        pendingVisibleSlot = nil
+        windowDidChange = nil
+        visibilityChecks.stopWatching()
+    }
 
     let visibilityChecks = PageVisibilityCheckSequence()
     private var visibilityObservers: [NSObjectProtocol] = []
@@ -146,6 +178,7 @@ private final class WebContentsHostContainerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        pendingVisibleSlot = nil
         followWindow()
         windowDidChange?()
     }
@@ -265,7 +298,7 @@ final class PageSlotView: NSView {
 
     private static func wait(for event: @escaping @MainActor () async -> Void, atMost limit: Duration) async {
         let (signal, continuation) = AsyncStream<Void>.makeStream()
-        Task { @MainActor in
+        let waiter = Task { @MainActor in
             await event()
             continuation.finish()
         }
@@ -275,6 +308,7 @@ final class PageSlotView: NSView {
         }
         for await _ in signal {}
         timeout.cancel()
+        waiter.cancel()
     }
 
     // Tracking areas deliver pointer moves and cursor updates whatever hitTest answers.
@@ -360,7 +394,7 @@ struct PageOverlays: View {
 }
 
 struct WebContentsHostView: View {
-    var contents: any WebContents
+    var contents: (any WebContents)?
 
     var environment: AppEnvironment?
 
@@ -371,10 +405,16 @@ struct WebContentsHostView: View {
     @Environment(\.controlActiveState) private var controlActiveState
 
     private var presentation: WebContentsPresentation { .shared }
+    private var presentationRequest: Int { contents.map { presentation.presentationRequest(for: $0) } ?? 0 }
+
+    private var showsLiveHost: Bool {
+        guard let contents else { return true }
+        return presentation.isOwner(hostID, of: contents) || presentation.isUnclaimed(contents)
+    }
 
     @ViewBuilder
     private func inspectSplit<Page: View>(@ViewBuilder page: @escaping () -> Page) -> some View {
-        if let session = OrbitDevToolsStore.shared.session(for: contents), session.isPresented {
+        if let contents, let session = OrbitDevToolsStore.shared.session(for: contents), session.isPresented {
             if session.dock == .undocked {
                 OrbitDeviceViewport(model: session.device, page: page)
             } else {
@@ -390,8 +430,8 @@ struct WebContentsHostView: View {
         inspectSplit {
             ZStack {
                 // Unclaimed: the frame between this host being built (or switching pages) and its claim shows the page, not a dimmed grey freeze.
-                if presentation.isOwner(hostID, of: contents) || presentation.isUnclaimed(contents) {
-                    if let session = DevToolsDockState.shared.session(for: contents) {
+                if showsLiveHost {
+                    if let contents, let session = DevToolsDockState.shared.session(for: contents) {
                         DevToolsDockedPane(
                             page: contents,
                             session: session,
@@ -403,10 +443,10 @@ struct WebContentsHostView: View {
                             contents: contents,
                             environment: environment,
                             hostID: hostID,
-                            presentationRequest: presentation.presentationRequest(for: contents)
+                            presentationRequest: presentationRequest
                         )
                     }
-                } else {
+                } else if let contents {
                     FrozenWebContentsView(image: presentation.frozenFrame(for: contents))
                         // A frozen pane with no picture is a grey screen with nothing behind it, and no live pane in this key window is showing the page. It is never a state to stay in: this window's pane takes the page back.
                         .task(id: contents.id) {
@@ -420,25 +460,25 @@ struct WebContentsHostView: View {
                 }
             }
         }
-        .onAppear { presentation.claim(hostID, of: contents) }
-        .onDisappear { presentation.unregister(hostID, for: contents) }
+        .onAppear { if let contents { presentation.claim(hostID, of: contents) } }
+        .onDisappear { if let contents { presentation.unregister(hostID, for: contents) } }
         // A rematerialised WebContents is a different object behind the same pane.
-        .onChange(of: contents.id) { previous, _ in
-            presentation.unregister(hostID, forContentsKey: previous)
-            presentation.claim(hostID, of: contents)
+        .onChange(of: contents?.id) { previous, _ in
+            if let previous { presentation.unregister(hostID, forContentsKey: previous) }
+            if let contents { presentation.claim(hostID, of: contents) }
         }
         .onChange(of: controlActiveState) { _, state in
-            if state == .key { presentation.claim(hostID, of: contents) }
+            if state == .key, let contents { presentation.claim(hostID, of: contents) }
         }
         // A reload or reselect in this window brings the page back to this pane, even if another host had taken it.
-        .onChange(of: presentation.presentationRequest(for: contents)) { _, _ in
-            if controlActiveState == .key { presentation.claim(hostID, of: contents) }
+        .onChange(of: presentationRequest) { _, _ in
+            if controlActiveState == .key, let contents { presentation.claim(hostID, of: contents) }
         }
     }
 }
 
 struct LiveWebContentsHostView: NSViewRepresentable {
-    var contents: any WebContents
+    var contents: (any WebContents)?
 
     var environment: AppEnvironment?
 
@@ -458,6 +498,10 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let container = WebContentsHostContainerView()
         container.wantsLayer = true
+        guard contents != nil else {
+            container.isHidden = true
+            return container
+        }
         container.setPlaceholderColor(placeholderColor)
         // Not embedded here: SwiftUI can discard a built NSView, and embedding from makeNSView could move the engine view into a container never installed.
         container.windowDidChange = { [weak container] in
@@ -470,6 +514,21 @@ struct LiveWebContentsHostView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let container = nsView as? WebContentsHostContainerView else { return }
+        let coordinator = context.coordinator
+        guard let contents else {
+            container.stopShowingPage()
+            coordinator.lastContentsID = nil
+            if let window = container.window, let responder = window.firstResponder as? NSView,
+               responder.isDescendant(of: container) {
+                window.makeFirstResponder(nil)
+            }
+            let slots = dropSlotsNoLongerHeld(in: container)
+            for slot in slots where !slot.isHidden { conceal(slot) }
+            evictColdPages(among: slots, in: container)
+            container.isHidden = true
+            return
+        }
+        container.isHidden = false
         container.windowDidChange = { [weak container] in
             guard let container else { return }
             onWindowChange(of: container)
@@ -477,22 +536,26 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         container.setPlaceholderColor(placeholderColor)
         installWatchdog(on: container)
         embedIfEntitled(in: container)
-        let coordinator = context.coordinator
         if coordinator.lastContentsID != contents.id {
             // The pane switched pages; the embed above has just shown the incoming one.
             coordinator.lastContentsID = contents.id
             coordinator.lastPresentationRequest = presentationRequest
         } else if coordinator.lastPresentationRequest != presentationRequest {
             coordinator.lastPresentationRequest = presentationRequest
-            reassertVisible(in: nsView)
+            reassertVisible(in: container)
         }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        guard let container = nsView as? WebContentsHostContainerView, container.window == nil else { return }
+        container.stopShowingPage()
     }
 
     private static let presentationLogger = Logger(subsystem: "com.orbit.browser", category: "PagePresentation")
 
     /// Offered on every update so it always checks the page this pane is showing now.
     private func installWatchdog(on container: WebContentsHostContainerView) {
-        let page = contents
+        guard let page = contents else { return }
         let host = hostID
         container.visibilityChecks.watch(page: page.id, host: host) { [weak container, weak page] in
             guard let container, let page, let window = container.window, window.isVisible, !container.isHiddenOrHasHiddenAncestor,
@@ -515,12 +578,15 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     }
 
     /// A page left hidden or marked occluded paints nothing, and a reload of it changes nothing on screen.
-    private func reassertVisible(in container: NSView) {
-        guard WebContentsPresentation.shared.isOwner(hostID, of: contents),
-              let slot = pageSlot(for: contents, in: container), slot.holds(contents) else { return }
-        if slot.isHidden { reveal(slot, in: container) }
-        contents.view.isHidden = false
-        contents.setVisible(true)
+    private func reassertVisible(in container: WebContentsHostContainerView) {
+        guard let contents, WebContentsPresentation.shared.isOwner(hostID, of: contents),
+              let slot = pageSlot(for: contents, among: pageSlots(in: container)), slot.holds(contents) else { return }
+        if slot.isHidden {
+            reveal(slot, in: container)
+        } else {
+            contents.view.isHidden = false
+            container.show(slot, hostID: hostID)
+        }
         contents.view.needsDisplay = true
     }
 
@@ -528,7 +594,7 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     /// colour of its own that is the window's tinted backdrop, which reads as a grey flash on every tab swap.
     /// The page's own background colour makes the swap read as the page arriving rather than a screen in between.
     private var placeholderColor: NSColor {
-        guard let environment, let tabID = environment.tabID(for: contents) else { return .textBackgroundColor }
+        guard let contents, let environment, let tabID = environment.tabID(for: contents) else { return .textBackgroundColor }
         let resolver = PaneHeaderColorResolver.shared
         let known = environment.documentColors[tabID]
             ?? resolver.documentColor(forTab: tabID)
@@ -537,7 +603,7 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     }
 
     // A container that has lost its window must never re-adopt: the replacing pane may already hold the engine view.
-    private func onWindowChange(of container: NSView) {
+    private func onWindowChange(of container: WebContentsHostContainerView) {
         guard container.window != nil else {
             // Warm pages leave the window with the container; only pages still in it are told, never one another pane holds.
             for slot in pageSlots(in: container) {
@@ -552,30 +618,30 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         embedIfEntitled(in: container, joinedWindow: true)
     }
 
-    private func embedIfEntitled(in container: NSView, joinedWindow: Bool = false) {
+    private func embedIfEntitled(in container: WebContentsHostContainerView, joinedWindow: Bool = false) {
         // Element fullscreen: WebKit moved the page into its own window and restores it on exit; taking it now would end the fullscreen.
-        guard !contents.mediaState.isFullscreen else { return }
-        dropSlotsNoLongerHeld(in: container)
+        guard let contents, !contents.mediaState.isFullscreen else { return }
+        // read once here and passed along, rather than walking the container again in each step
+        var slots = dropSlotsNoLongerHeld(in: container)
         let presentation = WebContentsPresentation.shared
         guard presentation.isOwner(hostID, of: contents) else {
             // Unclaimed is the moment between this pane switching to the page and its claim: keep the screen as it is until then.
-            if !presentation.isUnclaimed(contents) { releasePage(from: container) }
+            if !presentation.isUnclaimed(contents) { releasePage(from: container, slots: slots) }
             return
         }
         let slot: PageSlotView
         let isNewlyShown: Bool
         var isReturning = false
         // The page sits in an InspectorDockHost inside its slot; treating that as "not embedded" rebuilt the host on every SwiftUI update.
-        if let held = pageSlot(for: contents, in: container) {
+        if let held = pageSlot(for: contents, among: slots) {
             slot = held
             isReturning = held.isFadingOut
             isNewlyShown = held.isHidden || isReturning
             if isReturning { held.endFade() }
             if held.isHidden {
                 reveal(held, in: container)
-            } else if joinedWindow || container.window == nil {
-                // Reassert after a window change or while the container is waiting to join a window.
-                contents.setVisible(true)
+            } else if joinedWindow {
+                container.show(held, hostID: hostID)
             }
             #if DEBUG
             LiveWebContentsHostView.logSelfCheck(webView: contents.view, container: container, label: "update-already-matched")
@@ -583,15 +649,16 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         } else {
             isNewlyShown = true
             slot = addSlot(for: contents, in: container)
-            embed(contents.view, in: slot, container: container)
+            slots.append(slot)
+            embed(contents, in: slot, container: container)
         }
         let tabID = environment?.tabID(for: contents)
         slot.spaceID = tabID.flatMap { environment?.tab($0)?.spaceID }
         let hasBeenShown = slot.lastShown > 0
         if isNewlyShown { slot.markShown() }
         // A page caught on its way out comes back as it was; the one it covered never got to be the picture on screen.
-        concealPages(otherThan: slot, in: container, switched: isNewlyShown, mayFade: !isReturning, hasBeenShown: hasBeenShown)
-        evictColdPages(in: container)
+        concealPages(otherThan: slot, among: slots, in: container, switched: isNewlyShown, mayFade: !isReturning, hasBeenShown: hasBeenShown)
+        evictColdPages(among: slots, in: container)
         installDropCatcherIfNeeded(in: container, tabID: tabID)
         installLinkDropCatcherIfNeeded(in: container, tabID: tabID)
         installOverlayIfNeeded(in: container)
@@ -603,21 +670,23 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         container.subviews.compactMap { $0 as? PageSlotView }
     }
 
-    private func pageSlot(for page: any WebContents, in container: NSView) -> PageSlotView? {
-        pageSlots(in: container).first { $0.contentsID == page.id && $0.contents === page }
+    private func pageSlot(for page: any WebContents, among slots: [PageSlotView]) -> PageSlotView? {
+        slots.first { $0.contentsID == page.id && $0.contents === page }
     }
 
     /// Forgets slots whose page is gone, closed or now shown by another host. A page that moved is not touched:
     /// its new host has already made it visible there.
-    private func dropSlotsNoLongerHeld(in container: NSView) {
-        for slot in pageSlots(in: container) {
+    private func dropSlotsNoLongerHeld(in container: NSView) -> [PageSlotView] {
+        pageSlots(in: container).filter { slot in
             guard let page = slot.contents, !page.isClosed, page.id == slot.contentsID else {
+                LinkHoverStatus.shared.forget(contentsID: slot.contentsID)
                 slot.removeFromSuperview()
-                continue
+                return false
             }
             // WebKit left a placeholder here while the page is fullscreen and puts the page back on exit.
-            if page.mediaState.isFullscreen { continue }
-            if !slot.holds(page) { slot.removeFromSuperview() }
+            if page.mediaState.isFullscreen || slot.holds(page) { return true }
+            slot.removeFromSuperview()
+            return false
         }
     }
 
@@ -633,18 +702,19 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     }
 
     // No layout pass: the page is already laid out in this window, and only a size change since it was hidden needs work.
-    private func reveal(_ slot: PageSlotView, in container: NSView) {
+    private func reveal(_ slot: PageSlotView, in container: WebContentsHostContainerView) {
         slot.autoresizingMask = [.width, .height]
         if slot.frame != container.bounds { slot.frame = container.bounds }
         slot.isHidden = false
-        contents.view.isHidden = false
-        contents.setVisible(true)
+        slot.contents?.view.isHidden = false
+        container.show(slot, hostID: hostID)
     }
 
     private func concealPages(
-        otherThan shown: PageSlotView, in container: NSView, switched: Bool, mayFade: Bool, hasBeenShown: Bool
+        otherThan shown: PageSlotView, among slots: [PageSlotView], in container: NSView, switched: Bool, mayFade: Bool,
+        hasBeenShown: Bool
     ) {
-        for slot in pageSlots(in: container) where slot !== shown && !slot.isHidden {
+        for slot in slots where slot !== shown && !slot.isHidden {
             guard let outgoing = slot.contents else { continue }
             if slot.isFadingOut {
                 // Another switch ends it; an ordinary SwiftUI update leaves it to finish.
@@ -672,7 +742,7 @@ struct LiveWebContentsHostView: NSViewRepresentable {
             }, then: { [weak slot, weak container] in
                 guard let slot else { return }
                 conceal(slot)
-                if let container { evictColdPages(in: container) }
+                if let container { evictColdPages(among: pageSlots(in: container), in: container) }
             })
         }
     }
@@ -689,9 +759,10 @@ struct LiveWebContentsHostView: NSViewRepresentable {
         if slot.holds(page) { page.setVisible(false) }
     }
 
-    private func evictColdPages(in container: NSView) {
-        let warm = pageSlots(in: container)
-            .filter { $0.isHidden && !($0.contents?.mediaState.isFullscreen ?? false) }
+    private func evictColdPages(among slots: [PageSlotView], in container: NSView) {
+        // a closed page's slot has already left the container by the time it gets here
+        let warm = slots
+            .filter { $0.superview === container && $0.isHidden && !($0.contents?.mediaState.isFullscreen ?? false) }
         guard warm.count > PageSlotView.warmPageLimit else { return }
         let oldest = warm.sorted { $0.lastShown < $1.lastShown }
         for slot in oldest.prefix(warm.count - PageSlotView.warmPageLimit) {
@@ -739,6 +810,7 @@ struct LiveWebContentsHostView: NSViewRepresentable {
 
     // positioned: .above — kept explicitly topmost over every page slot and both drop catchers.
     private func installOverlayIfNeeded(in container: NSView) {
+        guard let contents else { return }
         let existing = container.subviews.compactMap { $0 as? PageOverlayHostingView<PageOverlays> }.first
         let overlay = existing ?? PageOverlayHostingView(
             rootView: PageOverlays(contentsID: contents.id, environment: environment, pointerInOverlay: { .zero })
@@ -767,14 +839,15 @@ struct LiveWebContentsHostView: NSViewRepresentable {
     }
 
     // Another host owns the page and is taking it; its slot, warm or showing, goes with it.
-    private func releasePage(from container: NSView) {
-        guard let slot = pageSlot(for: contents, in: container) else { return }
+    private func releasePage(from container: NSView, slots: [PageSlotView]) {
+        guard let contents, let slot = pageSlot(for: contents, among: slots) else { return }
         let holdsPage = slot.holds(contents)
         slot.removeFromSuperview()
         if holdsPage { contents.setVisible(false) }
     }
 
-    private func embed(_ webView: NSView, in slot: NSView, container: NSView) {
+    private func embed(_ contents: any WebContents, in slot: PageSlotView, container: WebContentsHostContainerView) {
+        let webView = contents.view
         // Moved out of a hidden slot in this same window, the view gets no unhide of its own and WebKit keeps the page hidden.
         let leavesHiddenTree = webView.window != nil && webView.isHiddenOrHasHiddenAncestor
         webView.isHidden = false
@@ -795,9 +868,8 @@ struct LiveWebContentsHostView: NSViewRepresentable {
             webView.isHidden = true
             webView.isHidden = false
         }
-        container.layoutSubtreeIfNeeded()
-        // After addSubview, never before: AppKit delivers the engine view's viewDidMoveToWindow synchronously inside it, which answers HIDDEN for a windowless container.
-        contents.setVisible(true)
+        if container.window != nil { container.layoutSubtreeIfNeeded() }
+        container.show(slot, hostID: hostID)
         #if DEBUG
         LiveWebContentsHostView.logSelfCheck(webView: webView, container: container, label: "immediate")
         if DiagnosticChannel.webContentsAttachment.isEnabled {

@@ -250,13 +250,13 @@ private struct ScreenGeometryProbe: UIViewRepresentable {
 
     func updateUIView(_ uiView: ScreenGeometryProbeView, context: Context) {
         uiView.onChange = onChange
-        uiView.report()
     }
 }
 
 final class ScreenGeometryProbeView: UIView {
     var onChange: ((ScreenGeometry, DuoPosture) -> Void)?
     private let hingeObserver = DuoHingeObserver()
+    private var lastReported: (geometry: ScreenGeometry, posture: DuoPosture)?
 
     static let remeasure = Notification.Name("OrbitScreenGeometryRemeasure")
     private var remeasureObserver: NSObjectProtocol?
@@ -264,9 +264,16 @@ final class ScreenGeometryProbeView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         hingeObserver.install(on: self) { [weak self] in self?.report() }
+        // turning a phone from one landscape to the other can lay nothing out again, yet moves its island across,
+        // so the scene delegate posts this with its scene. a post with no object is meant for every window.
         if remeasureObserver == nil {
-            remeasureObserver = NotificationCenter.default.addObserver(forName: Self.remeasure, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.report() }
+            remeasureObserver = NotificationCenter.default.addObserver(forName: Self.remeasure, object: nil, queue: .main) { [weak self] note in
+                let scene = (note.object as? UIWindowScene).map(ObjectIdentifier.init)
+                let isForEveryScene = note.object == nil
+                MainActor.assumeIsolated {
+                    guard let self, isForEveryScene || scene == self.window?.windowScene.map(ObjectIdentifier.init) else { return }
+                    self.report()
+                }
             }
         }
         report()
@@ -311,6 +318,8 @@ final class ScreenGeometryProbeView: UIView {
         }
         // the inner display gives up the vertical bar (see BrowserHostingController), so nothing is laid out for one there.
         if posture.hinge != .unknown, geometry.isOnLargeDisplay { geometry.railEdge = .none }
+        if let lastReported, lastReported.geometry == geometry, lastReported.posture == posture { return }
+        lastReported = (geometry, posture)
         let callback = onChange
         DispatchQueue.main.async { callback?(geometry, posture) }
     }
@@ -374,7 +383,14 @@ extension View {
     func stepsAroundCutouts() -> some View { modifier(StepsAroundCutouts()) }
 }
 
-enum CutoutClearance {
+nonisolated struct CutoutInsets: Equatable, Sendable {
+    var leading: CGFloat = 0
+    var trailing: CGFloat = 0
+
+    static let zero = CutoutInsets()
+}
+
+nonisolated enum CutoutClearance {
     // how far a row spanning `band` (window y) must start in from `minX` to clear the cut-outs beside it. the system's
     // frames already hold their margins, so nothing is added to them.
     static func leadingInset(for band: ClosedRange<CGFloat>, from minX: CGFloat, cutouts: [CGRect]) -> CGFloat {
@@ -387,18 +403,20 @@ enum CutoutClearance {
 
 private struct StepsAroundCutouts: ViewModifier {
     @Environment(\.cutoutClearance) private var cutouts
-    @State private var frame: CGRect = .zero
+    // the answer rather than the frame is kept, so scrolling redraws a row only as it passes a cut-out.
+    @State private var insets = CutoutInsets.zero
 
     func body(content: Content) -> some View {
+        let cutouts = cutouts
         content
-            .padding(.leading, inset)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
-            .animation(.snappy(duration: 0.2), value: inset)
-    }
-
-    // the outer frame does not move with the padding, so the inset never feeds back into itself.
-    private var inset: CGFloat {
-        guard frame.width > 0 else { return 0 }
-        return CutoutClearance.leadingInset(for: frame.minY...frame.maxY, from: frame.minX, cutouts: cutouts)
+            .padding(.leading, insets.leading)
+            // the outer frame does not move with the padding, so the inset never feeds back into itself.
+            .onGeometryChange(for: CutoutInsets.self) { proxy in
+                guard !cutouts.isEmpty else { return .zero }
+                let frame = proxy.frame(in: .global)
+                guard frame.width > 0 else { return .zero }
+                return CutoutInsets(leading: CutoutClearance.leadingInset(for: frame.minY...frame.maxY, from: frame.minX, cutouts: cutouts))
+            } action: { insets = $0 }
+            .animation(.snappy(duration: 0.2), value: insets)
     }
 }

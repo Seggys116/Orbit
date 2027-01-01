@@ -127,6 +127,13 @@ nonisolated struct OrbitProcessMonitor {
         )
     }
 
+    @concurrent static func sampleConcurrently(
+        against baseline: Baseline,
+        attribution: WebKitProcessAttribution
+    ) async -> Sample {
+        sample(against: baseline, attribution: attribution)
+    }
+
     // 0 (never a lifetime average) with no previous reading, no elapsed time, or a backwards
     // counter (a recycled pid between samples). Not clamped to 100: a multi-threaded renderer can exceed one core.
     static func cpuPercent(
@@ -234,9 +241,23 @@ nonisolated struct OrbitProcessMonitor {
         guard result == 0 else { return nil }
         return ResourceUsage(
             physicalFootprintBytes: usage.ri_phys_footprint,
-            userTimeNanoseconds: usage.ri_user_time,
-            systemTimeNanoseconds: usage.ri_system_time
+            userTimeNanoseconds: nanoseconds(fromMachTicks: usage.ri_user_time, numer: timebase.numer, denom: timebase.denom),
+            systemTimeNanoseconds: nanoseconds(fromMachTicks: usage.ri_system_time, numer: timebase.numer, denom: timebase.denom)
         )
+    }
+
+    // ri_user_time and ri_system_time count mach absolute time ticks, which are not nanoseconds on apple silicon
+    private static let timebase: (numer: UInt32, denom: UInt32) = {
+        var info = mach_timebase_info_data_t()
+        guard mach_timebase_info(&info) == KERN_SUCCESS, info.denom != 0 else { return (1, 1) }
+        return (info.numer, info.denom)
+    }()
+
+    static func nanoseconds(fromMachTicks ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
+        let product = ticks.multipliedFullWidth(by: UInt64(numer))
+        let divisor = UInt64(denom)
+        guard product.high < divisor else { return .max }
+        return divisor.dividingFullWidth(product).quotient
     }
 
     // PROC_PIDPATHINFO_MAXSIZE, not imported by Swift.

@@ -72,6 +72,24 @@ actor SystemPasswordsSession {
         var continuation: CheckedContinuation<Data, Error>
     }
 
+    private nonisolated struct ReplyExpectation {
+        let replies: Set<Int>
+        let account: String?
+
+        func overlaps(_ other: ReplyExpectation) -> Bool {
+            guard !replies.isDisjoint(with: other.replies) else { return false }
+            guard let account, !account.isEmpty, let otherAccount = other.account, !otherAccount.isEmpty else { return true }
+            return account == otherAccount
+        }
+    }
+
+    private nonisolated struct Abandoned {
+        var transactionID: String
+        var expected: ReplyExpectation
+        var isFinal: ([String: Any]) -> Bool
+        var expires: ContinuousClock.Instant
+    }
+
     private let locate: @Sendable () -> URL?
 
     private var state: SystemPasswordsState = .notStarted
@@ -87,6 +105,9 @@ actor SystemPasswordsSession {
     private var waiter: Waiter?
     private var waiterSerial = 0
     private var waiterTimer: Task<Void, Never>?
+    private var activeExchange: ReplyExpectation?
+    private var abandoned: [Abandoned] = []
+    private var abandonedPairings: Set<String> = []
 
     private var busy = false
     private var gateQueue: [CheckedContinuation<Void, Never>] = []
@@ -142,6 +163,8 @@ actor SystemPasswordsSession {
         transport = launched
         terminationError = nil
         inbox.removeAll()
+        abandoned.removeAll()
+        abandonedPairings.removeAll()
         Task { [weak self] in
             for await event in launched.events {
                 await self?.handle(event, generation: current)
@@ -151,7 +174,8 @@ actor SystemPasswordsSession {
         // A helper killed at launch may already be gone; its exit, not this write, says why.
         try? launched.send(SystemPasswordsMessages.capabilitiesRequest())
         do {
-            let reply = try await awaitCommand([SystemPasswordsCommand.getCapabilities.rawValue], timeout: .seconds(10))
+            // every later request depends on this answer, so one caller cancelling does not abandon it
+            let reply = try await awaitCommand([SystemPasswordsCommand.getCapabilities.rawValue], timeout: .seconds(10), cancellable: false)
             capabilities = SystemPasswordsMessages.capabilities(from: reply)
         } catch {
             if transport === launched {
@@ -198,6 +222,7 @@ actor SystemPasswordsSession {
             failWaiter(.notPaired)
             return
         }
+        if isAbandonedReply(data) { return }
         if let current = waiter {
             waiter = nil
             waiterTimer?.cancel()
@@ -207,6 +232,53 @@ actor SystemPasswordsSession {
             inbox.append(data)
             if inbox.count > 32 { inbox.removeFirst() }
         }
+    }
+
+    private func isAbandonedReply(_ data: Data) -> Bool {
+        guard !abandoned.isEmpty || !abandonedPairings.isEmpty,
+              let message = SystemPasswordsMessages.object(from: data),
+              let command = SystemPasswordsMessages.command(of: message)
+        else { return false }
+        if command == SystemPasswordsCommand.handshake.rawValue {
+            guard let payload = SystemPasswordsMessages.nestedObject(message["payload"]),
+                  let encoded = payload["PAKE"] as? String,
+                  let pake = Data(base64Encoded: encoded).flatMap(SystemPasswordsMessages.object(from:)),
+                  let transactionID = pake["TID"] as? String
+            else { return false }
+            return abandonedPairings.contains(transactionID)
+        }
+
+        let now = ContinuousClock.now
+        abandoned.removeAll { $0.expires <= now }
+        guard abandoned.contains(where: { $0.expected.replies.contains(command) }),
+              let channel,
+              let reply = SystemPasswordsMessages.encryptedReply(from: message),
+              reply.transactionID == channel.transactionID,
+              let sealed = capabilities.encoding.decode(reply.sdata),
+              let plain = try? channel.cipher.open(Data(sealed), layout: .helperToClient),
+              let body = SystemPasswordsMessages.object(from: plain),
+              SystemPasswordsMessages.status(of: body) != .invalidSession
+        else { return false }
+
+        var named = SystemPasswordsMessages.entries(of: body).compactMap { ($0["USR"] ?? $0["username"]) as? String }
+        if let user = (body["USR"] ?? body["username"]) as? String { named.append(user) }
+        guard let index = abandoned.firstIndex(where: { request in
+            let expected = request.expected
+            guard request.transactionID == reply.transactionID, expected.replies.contains(command) else { return false }
+            if command == SystemPasswordsCommand.getLoginNamesForURL.rawValue,
+               expected.replies.contains(SystemPasswordsCommand.setPasswordForLoginNameAndURL.rawValue),
+               named.isEmpty || SystemPasswordsMessages.status(of: body) == .noResults { return false }
+            if let activeExchange, activeExchange.replies.contains(command) {
+                guard let active = activeExchange.account, !active.isEmpty,
+                      let account = expected.account, !account.isEmpty, account != active else { return false }
+                return !named.isEmpty && named.allSatisfy { $0 == account }
+            }
+            guard let account = expected.account, !named.isEmpty else { return true }
+            return named.contains(account)
+        }) else { return false }
+        // a "not included" answer is followed by another once the person has authenticated
+        if abandoned[index].isFinal(body) { abandoned.remove(at: index) }
+        return true
     }
 
     private func endPairing() {
@@ -241,6 +313,15 @@ actor SystemPasswordsSession {
         current.continuation.resume(throwing: error)
     }
 
+    private func cancelWaiter(_ serial: Int) {
+        guard waiter?.serial == serial else { return }
+        failWaiter(.cancelled)
+    }
+
+    private func checkCancellation() throws {
+        if Task.isCancelled { throw SystemPasswordsError.cancelled }
+    }
+
     private func expireWaiter(_ serial: Int) {
         guard let current = waiter, current.serial == serial else { return }
         waiter = nil
@@ -248,26 +329,33 @@ actor SystemPasswordsSession {
         current.continuation.resume(throwing: SystemPasswordsError.timedOut)
     }
 
-    private func nextMessage(until deadline: ContinuousClock.Instant) async throws -> Data {
+    private func nextMessage(until deadline: ContinuousClock.Instant, cancellable: Bool) async throws -> Data {
+        if cancellable { try checkCancellation() }
         if !inbox.isEmpty { return inbox.removeFirst() }
         guard transport != nil else { throw terminationError ?? SystemPasswordsError.sessionEnded }
         guard ContinuousClock.now < deadline else { throw SystemPasswordsError.timedOut }
         waiterSerial += 1
         let serial = waiterSerial
-        return try await withCheckedThrowingContinuation { continuation in
-            waiter = Waiter(serial: serial, continuation: continuation)
-            waiterTimer = Task { [weak self] in
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                guard !Task.isCancelled else { return }
-                await self?.expireWaiter(serial)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiter = Waiter(serial: serial, continuation: continuation)
+                waiterTimer = Task { [weak self] in
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    guard !Task.isCancelled else { return }
+                    await self?.expireWaiter(serial)
+                }
             }
+        } onCancel: {
+            guard cancellable else { return }
+            // queued behind this job, so the waiter is in place by the time it runs
+            Task { await self.cancelWaiter(serial) }
         }
     }
 
-    private func awaitCommand(_ commands: Set<Int>, timeout: Duration) async throws -> [String: Any] {
+    private func awaitCommand(_ commands: Set<Int>, timeout: Duration, cancellable: Bool = true) async throws -> [String: Any] {
         let deadline = ContinuousClock.now + timeout
         while true {
-            let data = try await nextMessage(until: deadline)
+            let data = try await nextMessage(until: deadline, cancellable: cancellable)
             guard let message = SystemPasswordsMessages.object(from: data),
                   let command = SystemPasswordsMessages.command(of: message),
                   commands.contains(command)
@@ -291,7 +379,9 @@ actor SystemPasswordsSession {
     func beginPairing() async throws {
         await acquire()
         defer { release() }
+        try checkCancellation()
         try await ensureRunning()
+        try checkCancellation()
         channel = nil
         pairing = nil
         let encoding = capabilities.encoding
@@ -318,6 +408,10 @@ actor SystemPasswordsSession {
             setState(.awaitingPIN)
         } catch {
             pairing = nil
+            if case SystemPasswordsError.cancelled = error {
+                abandonedPairings.insert(transactionID)
+                if Task.isCancelled { try? send(SystemPasswordsMessages.cancelPairingRequest()) }
+            }
             if transport != nil { setState(.notPaired) }
             throw error
         }
@@ -326,6 +420,7 @@ actor SystemPasswordsSession {
     func submitPIN(_ pin: String) async throws {
         await acquire()
         defer { release() }
+        try checkCancellation()
         guard let pending = pairing else { throw SystemPasswordsError.notPaired }
         setState(.verifyingPIN)
         inbox.removeAll()
@@ -358,6 +453,10 @@ actor SystemPasswordsSession {
             setState(.paired)
         } catch {
             pairing = nil
+            if case SystemPasswordsError.cancelled = error {
+                abandonedPairings.insert(pending.transactionID)
+                if Task.isCancelled { try? send(SystemPasswordsMessages.cancelPairingRequest()) }
+            }
             if transport != nil { setState(.notPaired) }
             throw error
         }
@@ -381,8 +480,11 @@ actor SystemPasswordsSession {
         query: String,
         body: Data,
         timeout: Duration,
-        isFinal: ([String: Any]) -> Bool = { _ in true }
+        account: String? = nil,
+        cancellable: Bool = true,
+        isFinal: @escaping ([String: Any]) -> Bool = { _ in true }
     ) async throws -> [String: Any] {
+        if cancellable { try checkCancellation() }
         guard transport != nil, let channel else { throw SystemPasswordsError.notPaired }
         let encoding = capabilities.encoding
         let sealed: Data
@@ -399,9 +501,25 @@ actor SystemPasswordsSession {
             transactionID: channel.transactionID,
             sdata: encoding.encode([UInt8](sealed), hexPrefix: false)
         ))
+        // the helper echoes only the channel id, so a retry owns any ambiguous reply
+        let expected = ReplyExpectation(replies: replies, account: account)
+        abandoned.removeAll { $0.transactionID == channel.transactionID && $0.expected.overlaps(expected) }
+        activeExchange = expected
+        defer { activeExchange = nil }
         let deadline = ContinuousClock.now + timeout
         while true {
-            let data = try await nextMessage(until: deadline)
+            let data: Data
+            do {
+                data = try await nextMessage(until: deadline, cancellable: cancellable)
+            } catch SystemPasswordsError.cancelled {
+                abandoned.append(Abandoned(
+                    transactionID: channel.transactionID,
+                    expected: expected,
+                    isFinal: isFinal,
+                    expires: deadline
+                ))
+                throw SystemPasswordsError.cancelled
+            }
             guard let message = SystemPasswordsMessages.object(from: data),
                   let replyCommand = SystemPasswordsMessages.command(of: message),
                   replies.contains(replyCommand),
@@ -460,6 +578,7 @@ actor SystemPasswordsSession {
             query: SystemPasswordsMessages.passwordQuery,
             body: SystemPasswordsMessages.passwordBody(host: host, username: username),
             timeout: .seconds(120),
+            account: username,
             isFinal: { SystemPasswordsMessages.password(from: $0, username: username) != .pending }
         )
         switch SystemPasswordsMessages.password(from: body, username: username) {
@@ -478,7 +597,8 @@ actor SystemPasswordsSession {
                 host: host,
                 query: SystemPasswordsMessages.saveQuery,
                 body: SystemPasswordsMessages.saveBody(host: host, username: username, password: password),
-                timeout: .seconds(60)
+                timeout: .seconds(60),
+                account: username
             )
             switch SystemPasswordsMessages.status(of: body) {
             case .duplicate: return .alreadySaved
@@ -541,6 +661,7 @@ actor SystemPasswordsSession {
             query: SystemPasswordsMessages.oneTimeCodesQuery,
             body: SystemPasswordsMessages.oneTimeCodeSearchBody(pageURL: pageURL, username: username),
             timeout: .seconds(120),
+            account: username,
             isFinal: { SystemPasswordsMessages.revealedOneTimeCode(from: $0, username: username) != .pending }
         )
         switch SystemPasswordsMessages.revealedOneTimeCode(from: body, username: username) {
@@ -560,7 +681,8 @@ actor SystemPasswordsSession {
             host: Self.host(of: pageURL),
             query: SystemPasswordsMessages.didFillOneTimeCodeQuery,
             body: SystemPasswordsMessages.didFillOneTimeCodeBody(pageURL: pageURL, username: username),
-            timeout: .seconds(5)
+            timeout: .seconds(5),
+            cancellable: false
         )
     }
 }

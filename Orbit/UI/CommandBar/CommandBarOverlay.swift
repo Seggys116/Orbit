@@ -215,6 +215,7 @@ struct CommandBarOverlay: View {
     @Environment(AppEnvironment.self) private var env
 
     @State private var panelFrame: CGRect?
+    @State private var openingSeed = CommandBarView.OpeningSeed()
 
     var anchors: [CommandBarAnchorID: CGRect] = [:]
     var passthroughLeadingWidth: CGFloat = 0
@@ -244,7 +245,7 @@ struct CommandBarOverlay: View {
             // Both paths dismiss, because AppKit resolves a click over the page two different ways. When the walk lands on the hosting view itself (the normal case, SwiftUI having claimed the dimmed region) only this tap sees the click; the AppKit catcher below is for the walks that resolve to it directly. dismissCommandBar() is idempotent, so a click that somehow reached both is harmless.
             onScrimTap: dismissFromScrim
         ) { width in
-            CommandBarView(width: width, seededFrom: env)
+            CommandBarView(width: width, seededFrom: env, seed: openingSeed)
         }
         .onPreferenceChange(CommandBarPanelFrameKey.self) { frame in
             panelFrame = frame.isNull ? nil : frame

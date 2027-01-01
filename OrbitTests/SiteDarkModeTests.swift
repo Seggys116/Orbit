@@ -188,6 +188,50 @@ final class SiteDarkModeStoreTests: XCTestCase {
         XCTAssertTrue(SiteDarkModeStore.isEnabled(forHost: "example.com"))
     }
 
+    // MARK: caching
+
+    func test_aWriteThatBypassesTheStoreIsSeenByTheNextRead() {
+        SiteDarkModeStore.setEnabled(true, forHost: "a.com")
+        XCTAssertTrue(SiteDarkModeStore.isEnabled(forHost: "a.com"))
+
+        suite.set(["enabled": ["b.com"]], forKey: SiteDarkModeStore.defaultsKey)
+        XCTAssertFalse(SiteDarkModeStore.isEnabled(forHost: "a.com"))
+        XCTAssertTrue(SiteDarkModeStore.isEnabled(forHost: "b.com"))
+
+        suite.removeObject(forKey: SiteDarkModeStore.defaultsKey)
+        XCTAssertFalse(SiteDarkModeStore.isEnabled(forHost: "b.com"))
+        XCTAssertTrue(SiteDarkModeStore.hasNoEnabledHosts)
+    }
+
+    func test_switchingSuitesNeverAnswersFromThePreviousOne() throws {
+        SiteDarkModeStore.setEnabled(true, forHost: "a.com")
+        SiteDarkModeStore.setFixups([fixup(".x")], forHost: "a.com", now: t0)
+        XCTAssertEqual(SiteDarkModeStore.fixups(forHost: "a.com", now: t0), [fixup(".x")])
+
+        let otherName = suiteName + "-other"
+        let other = try XCTUnwrap(UserDefaults(suiteName: otherName))
+        defer { other.removePersistentDomain(forName: otherName) }
+        SiteDarkModeStore.defaults = other
+
+        XCTAssertFalse(SiteDarkModeStore.isEnabled(forHost: "a.com"))
+        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "a.com", now: t0))
+        XCTAssertTrue(SiteDarkModeStore.hasNoEnabledHosts)
+
+        SiteDarkModeStore.defaults = suite
+        XCTAssertTrue(SiteDarkModeStore.isEnabled(forHost: "a.com"))
+        XCTAssertEqual(SiteDarkModeStore.fixups(forHost: "a.com", now: t0), [fixup(".x")])
+    }
+
+    func test_cachedFixupsFollowEveryMutationAndStillExpire() {
+        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "a.com", path: "/p", now: t0))
+        SiteDarkModeStore.setFixups([fixup(".x"), fixup("p:nth-of-type(2)")], forHost: "a.com", path: "/p", now: t0)
+        XCTAssertEqual(SiteDarkModeStore.fixups(forHost: "a.com", path: "/p", now: t0)?.count, 2)
+        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "a.com", path: "/p", now: t0.addingTimeInterval(SiteDarkModeStore.fixupsLifetime)))
+
+        SiteDarkModeStore.clearFixups(forHost: "a.com")
+        XCTAssertNil(SiteDarkModeStore.fixups(forHost: "a.com", path: "/p", now: t0))
+    }
+
     // MARK: notifications
 
     func test_changingTheEnabledStatePostsTheNormalisedHostOnce() {

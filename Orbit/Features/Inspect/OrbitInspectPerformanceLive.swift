@@ -120,6 +120,10 @@ nonisolated enum OrbitGPUStatistics {
         return best
     }
 
+    @concurrent static func deviceUtilizationPercentConcurrently() async -> Double? {
+        deviceUtilizationPercent()
+    }
+
     private static func utilization(of entry: io_registry_entry_t) -> Double? {
         var properties: Unmanaged<CFMutableDictionary>?
         guard IORegistryEntryCreateCFProperties(entry, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
@@ -182,17 +186,20 @@ final class OrbitPerformanceLiveModel {
 
     private func tick(session: OrbitInspectSession, runID: UUID) async {
         guard let webView = session.contents?.webView else { return }
-        sampleProcesses(webView: webView)
-        gpuDevice.append(OrbitGPUStatistics.deviceUtilizationPercent())
+        let attribution = WebKitProcessAttribution.gather(from: [webView])
+        let previous = baseline
+        async let processes = OrbitProcessMonitor.sampleConcurrently(against: previous, attribution: attribution)
+        async let utilization = OrbitGPUStatistics.deviceUtilizationPercentConcurrently()
+        let (sample, gpuUtilization) = await (processes, utilization)
+        guard !Task.isCancelled, session.contents?.isClosed == false else { return }
+        record(sample, attribution: attribution, first: previous.isEmpty)
+        gpuDevice.append(gpuUtilization)
         await samplePage(session: session, runID: runID)
         guard !Task.isCancelled else { return }
         tickCount += 1
     }
 
-    private func sampleProcesses(webView: WKWebView) {
-        let attribution = WebKitProcessAttribution.gather(from: [webView])
-        let first = baseline.isEmpty
-        let sample = OrbitProcessMonitor.sample(against: baseline, attribution: attribution)
+    private func record(_ sample: OrbitProcessMonitor.Sample, attribution: WebKitProcessAttribution, first: Bool) {
         baseline = sample.baseline
 
         webProcessID = attribution.processIdentifiers.first { attribution.roles[$0] == .webContent }

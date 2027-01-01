@@ -6,12 +6,12 @@ import SQLite3
 
 // MARK: - Profile discovery
 
-struct ChromiumProfile: Sendable, Hashable {
+nonisolated struct ChromiumProfile: Sendable, Hashable {
     var directory: URL
     var displayName: String
 }
 
-enum ChromiumProfileLocator {
+nonisolated enum ChromiumProfileLocator {
 
     /// The user-data directory itself is included because Opera stores its profile files there directly, not in a Default subfolder.
     static func profiles(in userDataDirectory: URL) -> [ChromiumProfile] {
@@ -58,7 +58,7 @@ enum ChromiumProfileLocator {
 
 // MARK: - Reader
 
-enum ChromiumImportReader {
+nonisolated enum ChromiumImportReader {
 
     // MARK: Bookmarks
 

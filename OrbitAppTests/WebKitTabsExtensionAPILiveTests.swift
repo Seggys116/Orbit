@@ -366,4 +366,32 @@ final class WebKitTabsExtensionAPILiveTests: LiveEnvironmentTestCase {
         }
     }
 
+    func testExtensionCreatingABlankTabReceivesALiveTab() throws {
+        try WebKitLiveEngineHost.runLive {
+            let env = self.env
+            env._test_engineOverride = await WebKitLiveEngineHost.sharedEngine()
+            let page = try XCTUnwrap(env.extensionOpenTab(
+                url: nil, windowIndex: nil, active: true, pinned: false, muted: false
+            ))
+            let id = try XCTUnwrap(env.tabID(for: page))
+            defer { env.closeTab(id) }
+            XCTAssertEqual(env.tab(id)?.url, NewTabPageModel.url)
+            XCTAssertTrue(env.extensionActiveContents === page)
+            XCTAssertTrue(env.extensionTabContents().listed.contains { $0 === page })
+        }
+    }
+
+    func testAJustOpenedNativeTabIsTheExtensionActiveTab() throws {
+        try WebKitLiveEngineHost.runLive {
+            let env = self.env
+            env._test_engineOverride = await WebKitLiveEngineHost.sharedEngine()
+            env.openNewTabPage()
+            let id = try XCTUnwrap(env.activeTabID)
+            defer { env.closeTab(id) }
+            XCTAssertNil(env.webContents[id])
+            let page = try XCTUnwrap(env.extensionActiveContents)
+            XCTAssertTrue(env.webContents[id] === page)
+        }
+    }
+
 }

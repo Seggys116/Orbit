@@ -26,34 +26,105 @@ final class PaneHeaderColorResolver {
         var color: ThemeColor?
     }
 
+    // one observable per tab, so a reading landing in one pane does not re-render every other pane's header
+    @Observable
+    final class TabColors {
+        var live: Reading?
+        var document: ThemeColor?
+        // moves when the tab is forgotten, so whoever read this box looks up its successor
+        var evictions = 0
+    }
+
     // Keyed by tab, not URL: a tab that navigates while a read is in flight must land its answer under the old URL, and color(forTab:url:) declines a reading taken from a different URL than the caller believes it's showing.
-    private var liveByTab: [TabID: Reading] = [:]
+    @ObservationIgnored private var colorsByTab: [TabID: TabColors] = [:]
+    // moves when a tab gets its first box, so readers that found none look again
+    private var boxesAdded = 0
+
+    static let maximumHints = 512
 
     private var hintByURL: [URL: ThemeColor] = [:]
+    @ObservationIgnored private var hintLastUsed: [URL: UInt64] = [:]
+    @ObservationIgnored private var hintClock: UInt64 = 0
 
     // Latest sample wins. A navigation flips ToolbarView's task id while the
     // previous read is still awaiting JavaScript; dropping the new call because
     // the old one is in flight is how a finished page never paints its colour.
     @ObservationIgnored private var sampleGeneration: [TabID: UInt] = [:]
 
-    private var documentByTab: [TabID: ThemeColor?] = [:]
+    // a load finishing changes the key, so only calls asking about the same page state share a read
+    private struct ReadKey: Equatable {
+        var url: URL
+        var contents: UUID
+        var isLoading: Bool
+    }
+
+    private final class Read {
+        let key: ReadKey
+        var task: Task<ThemeColor?, Never>?
+        var waiters = 0
+        init(key: ReadKey) { self.key = key }
+    }
+
+    @ObservationIgnored private var reads: [TabID: Read] = [:]
+
+    // a read never creates a box, or a view tearing down would bring a forgotten tab's back for good
+    private func existingColors(_ tab: TabID) -> TabColors? {
+        guard let colors = colorsByTab[tab] else {
+            _ = boxesAdded
+            return nil
+        }
+        _ = colors.evictions
+        return colors
+    }
+
+    private func writableColors(_ tab: TabID) -> TabColors {
+        if let colors = colorsByTab[tab] { return colors }
+        let colors = TabColors()
+        colorsByTab[tab] = colors
+        boxesAdded += 1
+        return colors
+    }
+
+    #if DEBUG
+    var _test_trackedTabs: Int { colorsByTab.count }
+    #endif
 
     func documentColor(forTab tab: TabID) -> ThemeColor? {
-        documentByTab[tab] ?? nil
+        existingColors(tab)?.document
     }
 
     func color(forTab tab: TabID, url: URL) -> ThemeColor? {
-        if let live = liveByTab[tab], live.url == url {
+        if let live = existingColors(tab)?.live, live.url == url {
             return live.color
         }
-        return hintByURL[url]
+        return cachedColor(for: url)
     }
 
-    func cachedColor(for url: URL) -> ThemeColor? { hintByURL[url] }
+    func cachedColor(for url: URL) -> ThemeColor? {
+        guard let hint = hintByURL[url] else { return nil }
+        touchHint(url)
+        return hint
+    }
+
+    private func touchHint(_ url: URL) {
+        hintClock += 1
+        hintLastUsed[url] = hintClock
+    }
+
+    private func recordHint(_ color: ThemeColor, for url: URL) {
+        touchHint(url)
+        guard hintByURL[url] != color else { return }
+        hintByURL[url] = color
+        while hintByURL.count > Self.maximumHints,
+              let oldest = hintLastUsed.min(by: { $0.value < $1.value })?.key {
+            hintByURL.removeValue(forKey: oldest)
+            hintLastUsed.removeValue(forKey: oldest)
+        }
+    }
 
     /// A read of this tab at this URL finished, with or without a colour. A failed or unfinished read leaves this false.
     func hasSettledReading(forTab tab: TabID, url: URL) -> Bool {
-        liveByTab[tab]?.url == url
+        existingColors(tab)?.live?.url == url
     }
 
     static func foreground(for background: ThemeColor) -> PaneHeaderForeground {
@@ -112,9 +183,35 @@ final class PaneHeaderColorResolver {
 
     @discardableResult
     func sample(tab: TabID, url: URL, contents: any WebContents) async -> ThemeColor? {
-        let generation = (sampleGeneration[tab] ?? 0) &+ 1
-        sampleGeneration[tab] = generation
+        let key = ReadKey(url: url, contents: contents.id, isLoading: contents.navigationState.isLoading)
+        let current: Read
+        if let running = reads[tab], running.key == key, running.task?.isCancelled == false {
+            current = running
+        } else {
+            current = Read(key: key)
+            let generation = (sampleGeneration[tab] ?? 0) &+ 1
+            sampleGeneration[tab] = generation
+            reads[tab] = current
+            current.task = Task {
+                defer { if reads[tab] === current { reads.removeValue(forKey: tab) } }
+                return await read(tab: tab, url: url, contents: contents, generation: generation)
+            }
+        }
+        guard let task = current.task else { return nil }
+        current.waiters += 1
+        return await withTaskCancellationHandler {
+            let color = await task.value
+            return Task.isCancelled ? nil : color
+        } onCancel: {
+            // the read is abandoned only once nobody is waiting for it
+            Task { @MainActor in
+                current.waiters -= 1
+                if current.waiters == 0 { task.cancel() }
+            }
+        }
+    }
 
+    private func read(tab: TabID, url: URL, contents: any WebContents, generation: UInt) async -> ThemeColor? {
         for attempt in 0..<Self.maximumReadAttempts {
             if sampleGeneration[tab] != generation || Task.isCancelled { return nil }
             let raw = try? await contents.evaluateJavaScript(PageThemeColorScript.source)
@@ -130,18 +227,16 @@ final class PaneHeaderColorResolver {
             }
 
             guard sampleGeneration[tab] == generation, !Task.isCancelled else { return nil }
-            // Same reason as record(): documentByTab is observed by the toolbar and the content card, so rewriting an unchanged colour re-renders both while the page is still painting its first frames.
+            // Same reason as record(): the document colour is observed by the toolbar and the content card, so rewriting an unchanged colour re-renders both while the page is still painting its first frames.
             let documentColor = reading.documentColor.map(ThemeColor.init)
-            if let known = documentByTab[tab], known == documentColor {
-                // Unchanged.
-            } else {
-                documentByTab[tab] = documentColor
+            if colorsByTab[tab]?.document != documentColor {
+                writableColors(tab).document = documentColor
             }
 
             if let color = reading.color {
                 let resolved = ThemeColor(color)
                 record(Reading(url: url, color: resolved), for: tab)
-                hintByURL[url] = resolved
+                recordHint(resolved, for: url)
                 return resolved
             }
             if reading.isReady {
@@ -156,23 +251,32 @@ final class PaneHeaderColorResolver {
         return nil
     }
 
-    // Guard is not a micro-optimisation: liveByTab is observed by every pane header, so writing an identical value re-invalidates them all and re-runs the .task(id:) that calls sample() — a repeated read of an unchanging page must terminate here.
+    // Guard is not a micro-optimisation: the reading is observed by the pane's header, so writing an identical value re-invalidates it and re-runs the .task(id:) that calls sample() — a repeated read of an unchanging page must terminate here.
     private func record(_ reading: Reading, for tab: TabID) {
-        guard liveByTab[tab] != reading else { return }
-        liveByTab[tab] = reading
+        guard colorsByTab[tab]?.live != reading else { return }
+        writableColors(tab).live = reading
     }
 
     func forget(tab: TabID) {
-        liveByTab.removeValue(forKey: tab)
-        documentByTab.removeValue(forKey: tab)
+        reads.removeValue(forKey: tab)?.task?.cancel()
         sampleGeneration.removeValue(forKey: tab)
+        if let colors = colorsByTab.removeValue(forKey: tab) { evict(colors) }
+    }
+
+    private func evict(_ colors: TabColors) {
+        colors.live = nil
+        colors.document = nil
+        colors.evictions += 1
     }
 
     #if DEBUG
     func _test_reset() {
-        liveByTab.removeAll()
-        documentByTab.removeAll()
+        for read in reads.values { read.task?.cancel() }
+        reads.removeAll()
+        colorsByTab.values.forEach(evict)
+        colorsByTab.removeAll()
         hintByURL.removeAll()
+        hintLastUsed.removeAll()
         sampleGeneration.removeAll()
     }
     #endif

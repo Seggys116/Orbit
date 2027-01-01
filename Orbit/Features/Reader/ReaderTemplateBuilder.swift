@@ -307,8 +307,22 @@ nonisolated enum ReaderTemplateBuilder {
         return nil
     }
 
-    private static func firstCapture(_ pattern: String, in text: String, group: Int = 1) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    private static func compile(_ pattern: String) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    private static let yieldRegex = compile(
+        "\\b(?:serves|servings?|makes|yields?)\\s*:?\\s*(\\d{1,3})(?:\\s*(?:-|\u{2013}|to)\\s*\\d{1,3})?\\b"
+    )
+
+    private static let timeRegexes: [(label: String, regex: NSRegularExpression?)] = [
+        ("Prep", "prep(?:aration)?"), ("Cook", "cook(?:ing)?"), ("Total", "total")
+    ].map { label, key in
+        (label, compile("\\b\(key)\\s*time\\s*:?\\s*((?:\\d+\\s*(?:hrs?|hours?|mins?|minutes?)\\s*(?:and\\s*)?)+)"))
+    }
+
+    private static func firstCapture(_ regex: NSRegularExpression?, in text: String, group: Int = 1) -> String? {
+        guard let regex else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, options: [], range: range), match.numberOfRanges > group,
               let found = Range(match.range(at: group), in: text) else { return nil }
@@ -400,16 +414,14 @@ nonisolated enum ReaderTemplateBuilder {
         let text = document.plainText
         var servings: Int?
         var yieldText: String?
-        let yieldPattern = "\\b(?:serves|servings?|makes|yields?)\\s*:?\\s*(\\d{1,3})(?:\\s*(?:-|\u{2013}|to)\\s*\\d{1,3})?\\b"
-        if let number = firstCapture(yieldPattern, in: text).flatMap({ Int($0) }), (1...100).contains(number),
-           let phrase = firstCapture(yieldPattern, in: text, group: 0) {
+        if let number = firstCapture(yieldRegex, in: text).flatMap({ Int($0) }), (1...100).contains(number),
+           let phrase = firstCapture(yieldRegex, in: text, group: 0) {
             servings = number
             yieldText = collapse(phrase)
         }
         var times: [ReaderLabeledValue] = []
-        for (label, key) in [("Prep", "prep(?:aration)?"), ("Cook", "cook(?:ing)?"), ("Total", "total")] {
-            let pattern = "\\b\(key)\\s*time\\s*:?\\s*((?:\\d+\\s*(?:hrs?|hours?|mins?|minutes?)\\s*(?:and\\s*)?)+)"
-            if let value = firstCapture(pattern, in: text) {
+        for (label, regex) in timeRegexes {
+            if let value = firstCapture(regex, in: text) {
                 let cleaned = collapse(value).replacingOccurrences(of: " and", with: "", options: [.anchored, .backwards])
                 times.append(ReaderLabeledValue(label: label, value: cleaned))
             }
@@ -1135,17 +1147,9 @@ nonisolated enum ReaderTemplateBuilder {
         let length = hasTime ? (text.count >= 19 ? 19 : 16) : 10
         let prefix = String(text.prefix(length))
 
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.timeZone = TimeZone(identifier: "UTC")
-        parser.dateFormat = length == 19 ? "yyyy-MM-dd'T'HH:mm:ss" : (length == 16 ? "yyyy-MM-dd'T'HH:mm" : "yyyy-MM-dd")
-        guard let date = parser.date(from: prefix) else { return raw }
-
-        let formatter = DateFormatter()
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateStyle = .medium
-        formatter.timeStyle = hasTime ? .short : .none
-        return formatter.string(from: date)
+        let format = length == 19 ? "yyyy-MM-dd'T'HH:mm:ss" : (length == 16 ? "yyyy-MM-dd'T'HH:mm" : "yyyy-MM-dd")
+        guard let date = ReaderDateFormatters.parser(format).date(from: prefix) else { return raw }
+        return ReaderDateFormatters.display(date: .medium, time: hasTime ? .short : .none).string(from: date)
     }
 
     // MARK: - length caps
@@ -1420,6 +1424,46 @@ nonisolated enum ReaderTemplateBuilder {
             }
         }
         return links
+    }
+}
+
+nonisolated enum ReaderDateFormatters {
+
+    // bounded because the locale can come from any page's lang attribute
+    private static let cache: NSCache<NSString, DateFormatter> = {
+        let cache = NSCache<NSString, DateFormatter>()
+        cache.countLimit = 32
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: nil) { _ in
+            removeAll()
+        }
+        return cache
+    }()
+
+    static func removeAll() { cache.removeAllObjects() }
+
+    static func parser(_ format: String) -> DateFormatter {
+        cached("parse \(format)") { formatter in
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "UTC")
+            formatter.dateFormat = format
+        }
+    }
+
+    static func display(date: DateFormatter.Style, time: DateFormatter.Style, locale: Locale? = nil) -> DateFormatter {
+        cached("show \(date.rawValue) \(time.rawValue) \(locale?.identifier ?? "")") { formatter in
+            if let locale { formatter.locale = locale }
+            formatter.timeZone = TimeZone(identifier: "UTC")
+            formatter.dateStyle = date
+            formatter.timeStyle = time
+        }
+    }
+
+    private static func cached(_ key: String, _ configure: (DateFormatter) -> Void) -> DateFormatter {
+        if let found = cache.object(forKey: key as NSString) { return found }
+        let formatter = DateFormatter()
+        configure(formatter)
+        cache.setObject(formatter, forKey: key as NSString)
+        return formatter
     }
 }
 

@@ -18,6 +18,14 @@ final class SiteIconCache {
     private var entries: [String: Entry] = [:]
     private var missing: Set<String> = []
     private var inFlight: Set<String> = []
+    private var harvested: Set<String> = []
+    private var harvesting: Set<String> = []
+    // the newest page to ask while its host was already being read.
+    private var nextPages: [String: PageReference] = [:]
+
+    private struct PageReference {
+        weak var webView: WKWebView?
+    }
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.requestCachePolicy = .returnCacheDataElseLoad
@@ -25,6 +33,19 @@ final class SiteIconCache {
         configuration.urlCache = URLCache(memoryCapacity: 4 << 20, diskCapacity: 40 << 20)
         return URLSession(configuration: configuration)
     }()
+
+    init() {
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trim() }
+        }
+    }
+
+    // icons come back from disk when next drawn. an entry still waiting for one is kept, as a view is watching it.
+    private func trim() {
+        entries = entries.filter { $0.value.image == nil }
+        missing.removeAll()
+        harvested.removeAll()
+    }
 
     func image(for host: String?) -> UIImage? {
         guard let host = host?.lowercased() else { return nil }
@@ -48,13 +69,13 @@ final class SiteIconCache {
         let file = Self.file(for: host)
         Task {
             var found = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                guard let data = try? Data(contentsOf: file), let image = UIImage(data: data) else { return nil }
-                return image.preparingForDisplay() ?? image
+                guard let data = try? Data(contentsOf: file) else { return nil }
+                return Self.decoded(data)
             }.value
             for url in candidates where found == nil {
                 guard let (data, response) = try? await session.data(from: url),
                       (response as? HTTPURLResponse)?.statusCode == 200,
-                      let image = UIImage(data: data), image.size.width >= 16 else { continue }
+                      let image = await Self.decode(data), image.size.width >= 16 else { continue }
                 found = image
                 break
             }
@@ -70,23 +91,32 @@ final class SiteIconCache {
     func harvest(from webView: WKWebView, pageURL: URL) {
         guard let scheme = pageURL.scheme, ["http", "https"].contains(scheme), let host = pageURL.host()?.lowercased() else { return }
         guard !harvested.contains(host) else { return }
-        Task { @MainActor [weak webView] in
-            // a script may add its icon well after load, so the page is read a few times before giving up.
-            for delay in [0.0, 1.5, 4.0, 8.0] {
-                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-                guard let webView, webView.url?.host()?.lowercased() == host else { return }
-                if let image = await pageIcon(in: webView) {
-                    harvested.insert(host)
-                    entry(host).image = image
-                    missing.remove(host)
-                    Self.save(image, for: host)
-                    return
-                }
+        nextPages[host] = PageReference(webView: webView)
+        guard harvesting.insert(host).inserted else { return }
+        Task { @MainActor in
+            // one read of a host at a time; a page that asked meanwhile gets its turn if this one found nothing.
+            while !harvested.contains(host), let next = nextPages.removeValue(forKey: host) {
+                await readIcon(of: next, host: host)
             }
+            nextPages[host] = nil
+            harvesting.remove(host)
         }
     }
 
-    private var harvested: Set<String> = []
+    // a script may add its icon well after load, so the page is read a few times before giving up.
+    private func readIcon(of page: PageReference, host: String) async {
+        for delay in [0.0, 1.5, 4.0, 8.0] {
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard let webView = page.webView, webView.url?.host()?.lowercased() == host else { return }
+            if let image = await pageIcon(in: webView) {
+                harvested.insert(host)
+                entry(host).image = image
+                missing.remove(host)
+                Self.save(image, for: host)
+                return
+            }
+        }
+    }
 
     private func pageIcon(in webView: WKWebView) async -> UIImage? {
         let result = try? await webView.callAsyncJavaScript(Self.harvestScript, in: nil, contentWorld: .world(name: "OrbitChrome"))
@@ -107,7 +137,7 @@ final class SiteIconCache {
         if let href = info["href"] as? String, let url = URL(string: href),
            let (data, response) = try? await session.data(from: url),
            (response as? HTTPURLResponse)?.statusCode == 200,
-           let image = UIImage(data: data), image.size.width >= 16 {
+           let image = await Self.decode(data), image.size.width >= 16 {
             return image
         }
         return nil
@@ -174,6 +204,15 @@ final class SiteIconCache {
         return UIImage(data: data)
     }
 
+    @concurrent nonisolated private static func decode(_ data: Data) async -> UIImage? {
+        decoded(data)
+    }
+
+    nonisolated private static func decoded(_ data: Data) -> UIImage? {
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+    }
+
     private static var folder: URL { URL.cachesDirectory.appendingPathComponent("SiteIcons") }
 
     private static func file(for host: String) -> URL {
@@ -182,9 +221,9 @@ final class SiteIconCache {
     }
 
     private static func save(_ image: UIImage, for host: String) {
-        guard let data = image.pngData() else { return }
         let url = file(for: host)
         Task.detached(priority: .utility) {
+            guard let data = image.pngData() else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }

@@ -21,12 +21,13 @@ enum ToolbarAddressCopyGlyph: Equatable {
 }
 
 
-final class ToolbarAddressCopyClickCatchingNSView: NSView, OrbitClickCatching {
+final class ToolbarAddressCopyClickCatchingNSView: NSView, OrbitClickCatching, OrbitHoverSurface {
     var onClick: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
 
     private(set) var isHovering = false
-    private var monitor: Any?
+
+    var followsDrags: Bool { false }
 
     override func mouseDown(with event: NSEvent) {
         onClick?()
@@ -43,40 +44,27 @@ final class ToolbarAddressCopyClickCatchingNSView: NSView, OrbitClickCatching {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        detachMonitor()
+        OrbitHoverCoordinator.shared.detach(self)
         guard let window else { return }
         // acceptsMouseMovedEvents is off by default on a fresh NSWindow; without it AppKit never generates .mouseMoved events at all.
         window.acceptsMouseMovedEvents = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            self?.handle(event)
-            return event
-        }
+        OrbitHoverCoordinator.shared.attach(self)
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil { detachMonitor() }
-    }
-
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-    }
-
-    private func detachMonitor() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-    }
-
-    private func handle(_ event: NSEvent) {
-        guard let window, event.window === window else { return }
-        updateHover(atLocationInView: convert(event.locationInWindow, from: nil))
+        if newWindow == nil { OrbitHoverCoordinator.shared.detach(self) }
     }
 
     func updateHover(atLocationInView point: NSPoint) {
-        let inside = bounds.contains(point)
-        guard inside != isHovering else { return }
-        isHovering = inside
-        onHoverChanged?(inside)
+        setHovering(bounds.contains(point))
+    }
+
+    func setHovering(_ hovering: Bool) {
+        guard hovering != isHovering else { return }
+        isHovering = hovering
+        OrbitHoverCoordinator.shared.hoverChanged(self)
+        onHoverChanged?(hovering)
     }
 }
 

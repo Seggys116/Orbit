@@ -1,6 +1,7 @@
 //  With "webNavigation" the extension sees real onCompleted events, proven against a real navigation rather than a synthetic event.
 
 import Foundation
+import WebKit
 import XCTest
 @testable import Orbit
 
@@ -15,6 +16,36 @@ final class WebKitExtensionWebNavigationPermissionLiveTests: XCTestCase {
         }
         tempDirectories.removeAll()
         super.tearDown()
+    }
+
+    func testTheNavigationObserverReportsOnceAndNoCommitForADocumentAlreadyUp() throws {
+        try WebKitLiveEngineHost.runLive {
+            let source = WebKitNavigationEventBridge.userScript.source
+            let late = NavigationMessageRecorder()
+            let running = try await self.loadObserved(late, atStart: false)
+            _ = try await running.evaluateJavaScript(source + "\ntrue")
+            _ = try await running.evaluateJavaScript(source + "\ntrue")
+            _ = try await running.evaluateJavaScript("location.hash = 'moved'; true")
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(late.kinds, ["fragment"])
+
+            let early = NavigationMessageRecorder()
+            let fresh = try await self.loadObserved(early, atStart: true)
+            _ = try await fresh.evaluateJavaScript(source + "\ntrue")
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(early.kinds.filter { $0 == "commit" }.count, 1, "\(early.kinds)")
+        }
+    }
+
+    private func loadObserved(_ recorder: NavigationMessageRecorder, atStart: Bool) async throws -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(recorder, name: WebKitNavigationEventBridge.handlerName)
+        if atStart { configuration.userContentController.addUserScript(WebKitNavigationEventBridge.userScript) }
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.loadHTMLString("<html><body>nav</body></html>", baseURL: URL(string: "https://orbit.test/"))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while webView.isLoading, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        return webView
     }
 
     private func writeWebNavigationExtension(named name: String) throws -> URL {
@@ -165,5 +196,13 @@ final class WebKitExtensionWebNavigationPermissionLiveTests: XCTestCase {
                 return snapshot.count > afterFirst.count
             }
         }
+    }
+}
+
+private final class NavigationMessageRecorder: NSObject, WKScriptMessageHandler {
+    private(set) var kinds: [String] = []
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if let kind = (message.body as? [String: Any])?["kind"] as? String { kinds.append(kind) }
     }
 }

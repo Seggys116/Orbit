@@ -2,7 +2,7 @@
 
 import Foundation
 
-public struct BrowserDataReader: Sendable {
+nonisolated public struct BrowserDataReader: Sendable {
 
     public let homeDirectory: URL
 
@@ -89,22 +89,17 @@ public struct BrowserDataReader: Sendable {
         var zen: ZenStructure?
 
         for profile in profiles {
-            if browser.importsWorkspaces {
-                let profileZen = try ZenImportReader.read(profile: profile)
+            let contents = try readFirefoxProfile(browser, profile: profile, historyLimit: historyLimit)
+            if let profileZen = contents.zen {
                 zen = zen.map { $0.appending(profileZen) } ?? profileZen
             }
-            let profileFolders = try FirefoxImportReader.readBookmarks(browser: browser, profile: profile)
             if profiles.count > 1 {
-                let wrapped = ImportedBookmarkFolder(name: profile.displayName, subfolders: profileFolders)
+                let wrapped = ImportedBookmarkFolder(name: profile.displayName, subfolders: contents.folders)
                 if !wrapped.isEmpty { folders.append(wrapped) }
             } else {
-                folders.append(contentsOf: profileFolders)
+                folders.append(contentsOf: contents.folders)
             }
-            visits.append(contentsOf: try FirefoxImportReader.readHistory(
-                browser: browser,
-                profile: profile,
-                limit: historyLimit
-            ))
+            visits.append(contentsOf: contents.visits)
         }
 
         visits.sort { $0.visitedAt > $1.visitedAt }
@@ -113,6 +108,26 @@ public struct BrowserDataReader: Sendable {
         }
 
         return (folders, visits, zen.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    private func readFirefoxProfile(
+        _ browser: ImportableBrowser,
+        profile: FirefoxProfile,
+        historyLimit: Int
+    ) throws -> (folders: [ImportedBookmarkFolder], visits: [ImportedVisit], zen: ZenStructure?) {
+        var zen: ZenStructure?
+        let places = profile.directory.appendingPathComponent("places.sqlite", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: places.path) else {
+            if browser.importsWorkspaces { zen = try ZenImportReader.read(profile: profile) }
+            return ([], [], zen)
+        }
+
+        return try ImportSQLiteSnapshot.withReadOnlyCopy(of: places, browser: browser) { handle in
+            if browser.importsWorkspaces { zen = try ZenImportReader.read(profile: profile, places: handle) }
+            let folders = try FirefoxImportReader.readBookmarks(browser: browser, places: handle)
+            let visits = try FirefoxImportReader.readHistory(browser: browser, places: handle, limit: historyLimit)
+            return (folders, visits, zen)
+        }
     }
 
     // MARK: - Chromium family

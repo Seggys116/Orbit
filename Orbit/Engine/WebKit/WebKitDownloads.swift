@@ -625,13 +625,27 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
     }
 
-    // savePage calls sanitizedBaseName, then createWebArchiveData, then uniqueFileURL.
-    // A second save must not start an archive until the first has finished: WebKit rejects
-    // the overlapping operation and the page is torn down.
-    private static var saveSlotTaken = false
+    // webkit rejects overlapping archive requests on the same view
+    private static var archiveQueues: [ObjectIdentifier: [CheckedContinuation<Void, Never>]] = [:]
+
+    static func withArchiveSlot<T>(for view: WKWebView, operation: @MainActor () async throws -> T) async rethrows -> T {
+        let key = ObjectIdentifier(view)
+        if archiveQueues[key] == nil {
+            archiveQueues[key] = []
+        } else {
+            await withCheckedContinuation { archiveQueues[key, default: []].append($0) }
+        }
+        defer {
+            if archiveQueues[key]?.isEmpty == false {
+                archiveQueues[key]?.removeFirst().resume()
+            } else {
+                archiveQueues.removeValue(forKey: key)
+            }
+        }
+        return try await operation()
+    }
 
     static func uniqueFileURL(inDirectory directory: URL, baseName: String, pathExtension: String) -> URL {
-        defer { saveSlotTaken = false }
         var candidate = directory.appendingPathComponent(baseName).appendingPathExtension(pathExtension)
         var counter = 2
         while FileManager.default.fileExists(atPath: candidate.path) {
@@ -643,11 +657,6 @@ final class WebKitDownloads: NSObject, WKDownloadDelegate {
 
     static func sanitizedBaseName(from title: String) -> String {
         let name = cleanedPageName(from: title)
-        let deadline = Date().addingTimeInterval(20)
-        while saveSlotTaken, Date() < deadline {
-            CFRunLoopRunInMode(.defaultMode, 0.02, false)
-        }
-        saveSlotTaken = true
         for contents in WebKitLiveContents.all where !contents.isClosed {
             let raw = contents.navigationState.title.isEmpty
                 ? (contents.navigationState.url?.host ?? "page")

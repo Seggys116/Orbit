@@ -145,6 +145,7 @@ final class SiteDarkModeRuntime {
             let live = Set(WebKitLiveContents.all.map(\.id))
             installation.pages = installation.pages.filter { live.contains($0.key) }
         }
+        if installation.scripts.isEmpty, SiteDarkModeStore.hasNoEnabledHosts { return }
         apply(installation, to: controller, privateSession: privateSession)
     }
 

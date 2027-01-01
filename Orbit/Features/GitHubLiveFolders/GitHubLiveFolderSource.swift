@@ -184,10 +184,10 @@ nonisolated public enum GitHubLiveFolderTitle {
         return result
     }
 
+    private static let numericReference = try? NSRegularExpression(pattern: #"&#x?[0-9A-Fa-f]+;"#, options: [.caseInsensitive])
+
     private static func decodeNumericReferences(_ string: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"&#x?[0-9A-Fa-f]+;"#, options: [.caseInsensitive]) else {
-            return string
-        }
+        guard let regex = numericReference else { return string }
         let ns = string as NSString
         var result = ""
         var lastEnd = 0

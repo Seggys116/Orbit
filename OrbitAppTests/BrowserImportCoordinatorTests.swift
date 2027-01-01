@@ -142,6 +142,94 @@ final class BrowserImportCoordinatorTests: XCTestCase {
         XCTAssertEqual(found.map(\.url.absoluteString), ["https://github.com/"])
     }
 
+    func testImportedBookmarkTabsCarryExactlyTheFieldsAPinnedTabNeeds() async throws {
+        try writeChromeFixture()
+
+        _ = try await BrowserImportCoordinator.performImport(
+            .chrome, into: spaceID, env: env, reader: reader(), historyStore: try makeHistoryStore()
+        )
+
+        let root = try XCTUnwrap(rootImportFolder(named: "Imported From Google Chrome"))
+        let bar = try XCTUnwrap(root.allDescendantFolders.first { $0.name == "Bookmarks Bar" })
+        guard case .tab(let firstID) = bar.children.first, case .folder(let work) = bar.children.last else {
+            return XCTFail("Bookmarks come before subfolders, got \(bar.children).")
+        }
+        XCTAssertEqual(work.name, "Work")
+        let tab = try XCTUnwrap(env.state.tabs[firstID])
+        XCTAssertEqual(tab.section, .pinned)
+        XCTAssertEqual(tab.pinnedURL, tab.url)
+        XCTAssertEqual(tab.customTitle, "GitHub")
+        XCTAssertEqual(tab.title, "")
+        XCTAssertNil(tab.pinnedTitle)
+        XCTAssertTrue(Set(root.allTabIDs).isDisjoint(with: env.store.space(spaceID)?.today ?? []))
+    }
+
+    func testImportingIntoATemporarySpaceSendsTabsToTodayBecauseItPinsNone() async throws {
+        try writeChromeFixture()
+        let temporary = env.store.ensureTemporarySpace()
+        defer { env.store.removeTemporarySpace() }
+
+        let summary = try await BrowserImportCoordinator.performImport(
+            .chrome, into: temporary, env: env, reader: reader(), historyStore: try makeHistoryStore()
+        )
+
+        XCTAssertEqual(summary.bookmarksImported, 3)
+        XCTAssertEqual(summary.foldersCreated, 4)
+        let space = try XCTUnwrap(env.store.space(temporary))
+        XCTAssertEqual(space.today.compactMap { env.state.tabs[$0]?.customTitle }, ["GitHub", "Linear", "Wikipedia"])
+        XCTAssertTrue(space.today.allSatisfy { env.state.tabs[$0]?.section == .today && env.state.tabs[$0]?.pinnedURL == nil })
+        XCTAssertTrue(space.pinned.flatMap(\.allTabIDs).isEmpty)
+    }
+
+    // MARK: - history batches
+
+    func testALongHistoryIsRecordedInFullAndReportsEachStep() async throws {
+        try writeChromeFixture(includeHistory: false)
+        try writeChromeHistory(visits: 120)
+        let historyStore = try makeHistoryStore()
+        var advanced: [Int] = []
+
+        let summary = try await BrowserImportCoordinator.performImport(
+            .chrome, into: spaceID, env: env, reader: reader(), historyStore: historyStore
+        ) { event in
+            if case .advanced(.history, let completed) = event { advanced.append(completed) }
+        }
+
+        XCTAssertEqual(summary.historyEntriesImported, 120)
+        XCTAssertEqual(advanced, [50, 100])
+        let entries = try await historyStore.entries(in: Date(timeIntervalSince1970: 0)...Date(timeIntervalSince1970: 4_000_000_000), limit: 500)
+        XCTAssertEqual(Set(entries.map(\.url.absoluteString)).count, 120)
+    }
+
+    func testAVisitTheStoreRejectsCostsOnlyItselfNotItsBatch() async throws {
+        try writeChromeFixture(includeHistory: false)
+        try writeChromeHistory(visits: 60)
+        let databaseURL = scratch.appendingPathComponent("history-poisoned.sqlite3", isDirectory: false)
+        let historyStore = try HistoryStore(databaseURL: databaseURL)
+        // a row no upsert will overwrite and no reader accepts, so recording this one address fails
+        try execute("""
+        INSERT INTO urls (url, title, host, visit_count, typed_count, last_visit_time, profile_id)
+        VALUES ('https://example.com/7', 'poisoned', 'example.com', 1, 0, 1e12, 'not-a-profile');
+        """, at: databaseURL)
+
+        let summary = try await BrowserImportCoordinator.performImport(
+            .chrome, into: spaceID, env: env, reader: reader(), historyStore: historyStore
+        )
+
+        XCTAssertEqual(summary.historyEntriesImported, 59)
+    }
+
+    func testWithNoStorePassedTheEnvironmentsOwnHistoryIsWritten() async throws {
+        let shared = try XCTUnwrap(env.browserHistory)
+        try writeChromeFixture()
+
+        let summary = try await BrowserImportCoordinator.performImport(.chrome, into: spaceID, env: env, reader: reader())
+
+        XCTAssertEqual(summary.historyEntriesImported, 2)
+        let found = try await shared.search("linear", limit: 10)
+        XCTAssertEqual(found.map(\.url.absoluteString), ["https://linear.app/"])
+    }
+
     // MARK: - Re-importing
 
     func testImportingTwiceCreatesASecondNumberedFolderRatherThanDuplicatingIntoTheFirst() async throws {
@@ -217,6 +305,36 @@ final class BrowserImportCoordinatorTests: XCTestCase {
             if case .folder(let folder) = node, folder.name == name { return folder }
         }
         return nil
+    }
+
+    private func execute(_ sql: String, at databaseURL: URL) throws {
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            throw NSError(domain: "BrowserImportCoordinatorTests", code: 3)
+        }
+        defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+            throw NSError(domain: "BrowserImportCoordinatorTests", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle)),
+            ])
+        }
+    }
+
+    private func writeChromeHistory(visits: Int) throws {
+        let databaseURL = home
+            .appendingPathComponent("Library/Application Support/Google/Chrome/Default/History", isDirectory: false)
+        let rows = (0..<visits).map { index in
+            "('https://example.com/\(index)', 'Page \(index)', 1, 0, \(13_322_774_400_000_000 - index * 1_000_000), 0)"
+        }
+        try execute("""
+        CREATE TABLE urls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, url LONGVARCHAR, title LONGVARCHAR,
+            visit_count INTEGER DEFAULT 0 NOT NULL, typed_count INTEGER DEFAULT 0 NOT NULL,
+            last_visit_time INTEGER NOT NULL, hidden INTEGER DEFAULT 0 NOT NULL
+        );
+        INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES \(rows.joined(separator: ","));
+        """, at: databaseURL)
     }
 
     private func writeChromeFixture(includeHistory: Bool = true) throws {

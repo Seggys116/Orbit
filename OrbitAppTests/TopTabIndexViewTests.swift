@@ -387,7 +387,8 @@ final class TopTabIndexViewTests: XCTestCase {
             })
         }
         quiet()
-        XCTAssertTrue(Set(ids).isSubset(of: Set(SidebarRowEvaluations.counts.keys)))
+        XCTAssertTrue(Set(ids.prefix(20)).isSubset(of: Set(SidebarRowEvaluations.counts.keys)))
+        XCTAssertTrue(Set(ids.suffix(11)).isDisjoint(with: SidebarRowEvaluations.counts.keys))
         let changes: [(String, () -> Void)] = [
             ("hover", { self.model.hover(watched) }),
             ("progress", { self.env.setNavigationState(NavigationState(isLoading: true, progress: 0.8), for: watched) }),
@@ -400,6 +401,11 @@ final class TopTabIndexViewTests: XCTestCase {
             quiet()
             XCTAssertEqual(Set(SidebarRowEvaluations.counts.keys), [watched], name)
         }
+        SidebarRowEvaluations.counts = [:]
+        try XCTUnwrap(model.todayTrack).scroll(to: 2000)
+        quiet()
+        XCTAssertNotNil(SidebarRowEvaluations.counts[ids[43]])
+        XCTAssertNotNil(env.topTabs.frame(ofItem: ids[43]))
     }
 
     // ORBIT-HOSTED-RUNNER: CANNOT-RUN testRenderIndexAtWindowWidthsAndTabCounts

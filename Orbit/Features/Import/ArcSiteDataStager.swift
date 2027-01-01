@@ -3,7 +3,7 @@
 import Foundation
 import OSLog
 
-struct PendingSiteDataManifest: Codable, Sendable, Hashable {
+nonisolated struct PendingSiteDataManifest: Codable, Sendable, Hashable {
     var formatVersion: Int
     var source: String
     var stagedAt: Date
@@ -15,7 +15,7 @@ struct PendingSiteDataManifest: Codable, Sendable, Hashable {
     static let currentFormatVersion = 1
 }
 
-struct SiteDataStagingSummary: Sendable, Hashable {
+nonisolated struct SiteDataStagingSummary: Sendable, Hashable {
     var localStorageOrigins = 0
     var localStorageEntries = 0
     var indexedDBOrigins = 0
@@ -24,7 +24,7 @@ struct SiteDataStagingSummary: Sendable, Hashable {
     var isEmpty: Bool { localStorageOrigins == 0 && indexedDBOrigins == 0 }
 }
 
-enum ArcSiteDataError: Error, LocalizedError {
+nonisolated enum ArcSiteDataError: Error, LocalizedError {
     case noSiteData(String)
 
     var errorDescription: String? {
@@ -35,7 +35,7 @@ enum ArcSiteDataError: Error, LocalizedError {
 }
 
 /// Storage keys as Chromium serialises them into the Local Storage database.
-enum LocalStorageKey {
+nonisolated enum LocalStorageKey {
     static let versionKey = Data("VERSION".utf8)
     static let metaPrefixes = ["METAACCESS:", "META:"]
 
@@ -83,7 +83,7 @@ enum LocalStorageKey {
     }
 }
 
-enum ArcSiteDataStager {
+nonisolated enum ArcSiteDataStager {
 
     static let manifestName = "manifest.json"
     static let localStorageEntriesName = "LocalStorage.entries"

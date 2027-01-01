@@ -1,6 +1,8 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 #if DEBUG
 import OSLog
 #endif
@@ -20,6 +22,8 @@ public final class FaviconCache {
     private var negativeHosts: Set<String> = []
     private var diskLoads: [String: Task<NSImage?, Never>] = [:]
     private var storeGeneration = 0
+    private var clearGeneration = 0
+    private var clearingDisk = false
 
     public init(
         diskDirectory: URL = FaviconCache.defaultDiskDirectory,
@@ -55,7 +59,7 @@ public final class FaviconCache {
     public func cachedImage(forHost host: String) -> NSImage? {
         if let cached = memoryCachedImage(forHost: host) { return cached }
         let key = host.lowercased()
-        guard !negativeHosts.contains(key) else { return nil }
+        guard !clearingDisk, !negativeHosts.contains(key) else { return nil }
         let url = diskURL(forHost: key)
         guard FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url), FaviconCache.hasVisiblePixels(image) else {
             if FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.removeItem(at: url) }
@@ -70,8 +74,12 @@ public final class FaviconCache {
     public func loadImage(forHost host: String) async -> NSImage? {
         if let cached = memoryCachedImage(forHost: host) { return cached }
         let key = host.lowercased()
-        guard !negativeHosts.contains(key) else { return nil }
-        if let existing = diskLoads[key] { return await existing.value }
+        guard !clearingDisk, !negativeHosts.contains(key) else { return nil }
+        let cleared = clearGeneration
+        if let existing = diskLoads[key] {
+            let result = await existing.value
+            return cleared == clearGeneration ? result : nil
+        }
         let url = diskURL(forHost: key)
         let generation = storeGeneration
         let task = Task.detached(priority: .userInitiated) { () -> NSImage? in
@@ -87,6 +95,7 @@ public final class FaviconCache {
         }
         diskLoads[key] = task
         let loaded = await task.value
+        guard cleared == clearGeneration else { return nil }
         diskLoads[key] = nil
         if let current = memoryCache.object(forKey: key as NSString) { return current }
         guard let loaded else {
@@ -101,7 +110,7 @@ public final class FaviconCache {
     public func hasImage(forHost host: String) -> Bool {
         if memoryCachedImage(forHost: host) != nil { return true }
         let key = host.lowercased()
-        guard !negativeHosts.contains(key) else { return false }
+        guard !clearingDisk, !negativeHosts.contains(key) else { return false }
         if FileManager.default.fileExists(atPath: diskURL(forHost: key).path) { return true }
         negativeHosts.insert(key)
         return false
@@ -233,9 +242,9 @@ public final class FaviconCache {
     }()
 
     public func image(for faviconURL: URL?, host: String) async -> NSImage {
-        if let cached = await loadImage(forHost: host) {
-            return cached
-        }
+        let cleared = clearGeneration
+        if let cached = await loadImage(forHost: host) { return cached }
+        guard cleared == clearGeneration else { return Self.fallbackIcon(forHost: host) }
 
         let key = host.lowercased()
         if let existing = inFlightTasks[key] {
@@ -247,7 +256,9 @@ public final class FaviconCache {
 
         let task = Task<NSImage, Never> { [weak self] in
             guard let self else { return FaviconCache.fallbackIcon(forHost: host) }
-            if let resolved = await self.resolve(faviconURL: faviconURL, host: host) {
+            let resolved = await self.resolve(faviconURL: faviconURL, host: host)
+            guard !Task.isCancelled, cleared == self.clearGeneration else { return Self.fallbackIcon(forHost: host) }
+            if let resolved {
                 self.store(resolved, forHost: host)
                 return resolved
             }
@@ -256,7 +267,7 @@ public final class FaviconCache {
         }
         inFlightTasks[key] = task
         let result = await task.value
-        inFlightTasks[key] = nil
+        if cleared == clearGeneration { inFlightTasks[key] = nil }
         return result
     }
 
@@ -265,7 +276,7 @@ public final class FaviconCache {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
-    private func resolve(faviconURL: URL?, host: String) async -> NSImage? {
+    @concurrent private nonisolated func resolve(faviconURL: URL?, host: String) async -> NSImage? {
         guard !FaviconCache.isHostingTests else { return nil }
         for candidate in FaviconCache.wellKnownIconURLs(faviconURL: faviconURL, host: host) {
             if let image = await download(candidate) { return image }
@@ -292,15 +303,15 @@ public final class FaviconCache {
         return candidates.filter { seen.insert($0.absoluteString).inserted }
     }
 
-    private nonisolated func declaredIconURLs(forHost host: String) async -> [URL] {
+    @concurrent private nonisolated func declaredIconURLs(forHost host: String) async -> [URL] {
         guard let home = URL(string: "https://\(host)/"), home.host() != nil else { return [] }
         guard let html = await FaviconCache.fetchDocumentHead(home) else { return [] }
-        return FaviconCache.iconURLs(inHTML: html, relativeTo: home)
+        return await FaviconCache.iconURLs(inHTML: html, relativeTo: home)
     }
 
     nonisolated static let downloadTimeout: TimeInterval = 6
 
-    private func download(_ url: URL) async -> NSImage? {
+    @concurrent private nonisolated func download(_ url: URL) async -> NSImage? {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = FaviconCache.downloadTimeout
@@ -322,35 +333,95 @@ public final class FaviconCache {
 
     private nonisolated static let maximumDocumentHeadBytes = 512 * 1024
 
-    private nonisolated static func fetchDocumentHead(_ url: URL) async -> String? {
+    @concurrent nonisolated static func fetchDocumentHead(
+        _ url: URL, configuration: URLSessionConfiguration = networkSession.configuration
+    ) async -> String? {
         var request = URLRequest(url: url)
         request.timeoutInterval = downloadTimeout
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-        do {
-            let (stream, response) = try await FaviconCache.networkSession.bytes(for: request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return nil
+        let (stream, result) = AsyncStream<Data>.makeStream()
+        let reader = HeadReader(result: result)
+        let session = URLSession(configuration: configuration, delegate: reader, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        defer { session.invalidateAndCancel() }
+        task.resume()
+        for await data in stream { return String(decoding: data, as: UTF8.self) }
+        return nil
+    }
+
+    // the session delivers callbacks on one serial delegate queue.
+    private nonisolated final class HeadReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let result: AsyncStream<Data>.Continuation
+        private var buffer = Data()
+        private var finished = false
+
+        init(result: AsyncStream<Data>.Continuation) {
+            self.result = result
+        }
+
+        private static func accepts(_ response: URLResponse) -> Bool {
+            guard let http = response as? HTTPURLResponse else { return true }
+            return (200..<300).contains(http.statusCode)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard !finished, Self.accepts(response) else {
+                finished = true
+                result.finish()
+                completionHandler(.cancel)
+                return
             }
-            var buffer = Data()
-            buffer.reserveCapacity(64 * 1024)
-            for try await byte in stream {
-                buffer.append(byte)
-                if buffer.count >= maximumDocumentHeadBytes { break }
-                if buffer.count % 1024 == 0, FaviconCache.containsHeadTerminator(buffer) { break }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !finished else { return }
+            let start = max(0, buffer.count - 5)
+            buffer.append(data.prefix(FaviconCache.maximumDocumentHeadBytes - buffer.count))
+            if FaviconCache.containsHeadTerminator(buffer, startingAt: start)
+                || buffer.count == FaviconCache.maximumDocumentHeadBytes {
+                finished = true
+                result.yield(buffer)
+                result.finish()
+                dataTask.cancel()
             }
-            return String(data: buffer, encoding: .utf8) ?? String(decoding: buffer, as: UTF8.self)
-        } catch {
-            return nil
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard !finished else { return }
+            finished = true
+            if error == nil, let response = task.response, Self.accepts(response) {
+                result.yield(buffer)
+            }
+            result.finish()
         }
     }
 
-    private nonisolated static func containsHeadTerminator(_ data: Data) -> Bool {
-        guard let text = String(data: data.suffix(2048), encoding: .utf8) else { return false }
-        let lowered = text.lowercased()
-        return lowered.contains("</head") || lowered.contains("<body")
+    nonisolated static func containsHeadTerminator(_ data: Data, startingAt start: Int) -> Bool {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard start >= 0, start < bytes.count else { return false }
+            for i in start..<bytes.count where bytes[i] == 60 && i + 4 < bytes.count {
+                if bytes[i + 1] | 32 == 98, bytes[i + 2] | 32 == 111,
+                   bytes[i + 3] | 32 == 100, bytes[i + 4] | 32 == 121 { return true }
+                if i + 5 < bytes.count, bytes[i + 1] == 47, bytes[i + 2] | 32 == 104,
+                   bytes[i + 3] | 32 == 101, bytes[i + 4] | 32 == 97, bytes[i + 5] | 32 == 100 { return true }
+            }
+            return false
+        }
+    }
+
+    @concurrent nonisolated static func iconURLs(inHTML html: String, relativeTo base: URL) async -> [URL] {
+        parseIconURLs(inHTML: html, relativeTo: base)
     }
 
     nonisolated static func iconURLs(inHTML html: String, relativeTo base: URL) -> [URL] {
+        parseIconURLs(inHTML: html, relativeTo: base)
+    }
+
+    private nonisolated static func parseIconURLs(inHTML html: String, relativeTo base: URL) -> [URL] {
         var candidates: [(url: URL, weight: Int, order: Int)] = []
         var seen = Set<String>()
 
@@ -373,10 +444,11 @@ public final class FaviconCache {
             .map(\.url)
     }
 
+    private nonisolated static let linkRegex = try? NSRegularExpression(pattern: "<link\\b[^>]*>", options: [.caseInsensitive])
+    private nonisolated static let attributeRegex = try? NSRegularExpression(pattern: "([a-zA-Z-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\">]+))")
+
     private nonisolated static func linkTags(in html: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: "<link\\b[^>]*>", options: [.caseInsensitive]) else {
-            return []
-        }
+        guard let regex = linkRegex else { return [] }
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
         return regex.matches(in: html, range: range).compactMap { match in
             Range(match.range, in: html).map { String(html[$0]) }
@@ -384,8 +456,7 @@ public final class FaviconCache {
     }
 
     private nonisolated static func attributes(inTag tag: String) -> [String: String] {
-        let pattern = "([a-zA-Z-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\">]+))"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [:] }
+        guard let regex = attributeRegex else { return [:] }
         let range = NSRange(tag.startIndex..<tag.endIndex, in: tag)
         var attributes: [String: String] = [:]
         for match in regex.matches(in: tag, range: range) {
@@ -494,10 +565,26 @@ public final class FaviconCache {
     // MARK: - Bulk clear
 
     public func removeAll() {
+        storeGeneration &+= 1
+        clearGeneration &+= 1
+        for task in inFlightTasks.values { task.cancel() }
+        for task in diskLoads.values { task.cancel() }
         inFlightTasks.removeAll()
+        diskLoads.removeAll()
+        negativeHosts.removeAll()
+        failedHosts.removeAll()
+        clearingDisk = true
         removeAllIcons()
         let manifestURL = importManifestURL
-        enqueueDiskWork { try? FileManager.default.removeItem(at: manifestURL) }
+        let generation = clearGeneration
+        enqueueDiskWork { [weak self] in
+            try? FileManager.default.removeItem(at: manifestURL)
+            await self?.finishClearing(generation)
+        }
+    }
+
+    private func finishClearing(_ generation: Int) {
+        if generation == clearGeneration { clearingDisk = false }
     }
 
     private func removeAllIcons() {
@@ -508,36 +595,44 @@ public final class FaviconCache {
 
     // MARK: - Generated fallback icon
 
+    private nonisolated final class FallbackCache: @unchecked Sendable {
+        let images = NSCache<NSString, NSImage>()
+        init() { images.countLimit = 300 }
+    }
+
+    private nonisolated static let fallbacks = FallbackCache()
+
     public nonisolated static func fallbackIcon(forHost host: String, size: CGFloat = 32) -> NSImage {
+        let key = "\(size.bitPattern):\(host)" as NSString
+        if let cached = fallbacks.images.object(forKey: key) { return cached }
         let displayHost = host.isEmpty ? "?" : host
         let letter = String(displayHost.first ?? "?").uppercased()
         let color = deterministicColor(for: displayHost)
 
-        let image = NSImage(size: NSSize(width: size, height: size))
-        image.lockFocus()
-        defer { image.unlockFocus() }
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { _ in
+            let bounds = NSRect(x: 0, y: 0, width: size, height: size)
+            let path = NSBezierPath(roundedRect: bounds, xRadius: size * 0.22, yRadius: size * 0.22)
+            color.setFill()
+            path.fill()
 
-        let bounds = NSRect(x: 0, y: 0, width: size, height: size)
-        let path = NSBezierPath(roundedRect: bounds, xRadius: size * 0.22, yRadius: size * 0.22)
-        color.setFill()
-        path.fill()
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .center
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: size * 0.52, weight: .semibold),
-            .foregroundColor: color.contrastingForegroundColor,
-            .paragraphStyle: paragraphStyle,
-        ]
-        let textSize = letter.size(withAttributes: attributes)
-        let textRect = NSRect(
-            x: (size - textSize.width) / 2,
-            y: (size - textSize.height) / 2 - size * 0.02,
-            width: textSize.width,
-            height: textSize.height
-        )
-        letter.draw(in: textRect, withAttributes: attributes)
-
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.alignment = .center
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: size * 0.52, weight: .semibold),
+                .foregroundColor: color.contrastingForegroundColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+            let textSize = letter.size(withAttributes: attributes)
+            let textRect = NSRect(
+                x: (size - textSize.width) / 2,
+                y: (size - textSize.height) / 2 - size * 0.02,
+                width: textSize.width,
+                height: textSize.height
+            )
+            letter.draw(in: textRect, withAttributes: attributes)
+            return true
+        }
+        fallbacks.images.setObject(image, forKey: key)
         return image
     }
 
@@ -629,9 +724,13 @@ private actor FaviconDiskStore {
     /// Returns whether a file was written; identical bytes already on disk are left alone.
     @discardableResult
     func write(_ image: NSImage, forHost host: String) -> Bool {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else { return false }
+        let bytes = NSMutableData()
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let destination = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
+        else { return false }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return false }
+        let png = bytes as Data
         let url = FaviconDiskStore.diskURL(forHost: host, in: diskDirectory)
         let digest = SHA256.hash(data: png)
         if writtenDigests[host] == digest, FileManager.default.fileExists(atPath: url.path) { return false }
@@ -685,7 +784,7 @@ private actor FaviconDiskStore {
 }
 
 private extension NSColor {
-    var contrastingForegroundColor: NSColor {
+    nonisolated var contrastingForegroundColor: NSColor {
         let rgb = usingColorSpace(.sRGB) ?? self
         let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
         return luminance > 0.6 ? NSColor(white: 0.1, alpha: 1.0) : NSColor.white

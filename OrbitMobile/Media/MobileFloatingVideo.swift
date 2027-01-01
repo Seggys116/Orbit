@@ -18,8 +18,37 @@ final class MobileFloatingVideo {
     @ObservationIgnored private var video: VideoSource?
     @ObservationIgnored private var system: VideoSource?
     @ObservationIgnored private var activatedAudio = false
+    // what the audio session was last set up for; video progress reports arrive far more often than this changes.
+    @ObservationIgnored private var lastPlaying: Bool?
+    @ObservationIgnored private var isReadAloudActive = false
+    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
 
-    private init() {}
+    private init() {
+        let center = NotificationCenter.default
+        // someone else changing the session's category has to be answered again while a video plays. a route change
+        // leaves the session active, so it stays ours to deactivate.
+        sessionObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lastPlaying = nil }
+        })
+        // a call, siri or an alarm takes the session away.
+        sessionObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            let resumes = type == .ended && options.contains(.shouldResume)
+            MainActor.assumeIsolated { self?.forgetAudioSession(restoring: resumes) }
+        })
+        sessionObservers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.forgetAudioSession(restoring: true) }
+        })
+        // reading aloud holds the session while it runs; once it lets go, a playing video needs it back.
+        sessionObservers.append(center.addObserver(forName: ReadAloudController.audioSessionDidChange, object: nil, queue: .main) { [weak self] note in
+            let isReading = note.userInfo?[ReadAloudController.audioSessionIsActiveKey] as? Bool == true
+            MainActor.assumeIsolated {
+                self?.isReadAloudActive = isReading
+                self?.forgetAudioSession(restoring: !isReading)
+            }
+        })
+    }
 
     func register(_ host: FloatingVideoHost, for browser: MobileBrowser) {
         hosts.setObject(host, forKey: browser.id as NSUUID)
@@ -88,6 +117,21 @@ final class MobileFloatingVideo {
             .removeScriptMessageHandler(forName: FloatingVideoScript.message, contentWorld: FloatingVideoScript.world)
     }
 
+    // drops a page being replaced under the same tab id. nothing a view watches changes, so a view body may ask;
+    // `release` does the rest on a later turn.
+    func detach(_ tab: WebTab) {
+        if system?.tab === tab { system = nil }
+        guard pages[tab.id]?.tab === tab else { return }
+        pages.removeValue(forKey: tab.id)
+        tab.webView.configuration.userContentController
+            .removeScriptMessageHandler(forName: FloatingVideoScript.message, contentWorld: FloatingVideoScript.world)
+    }
+
+    func release(_ tab: WebTab) {
+        if video?.tab === tab { releasePlayer(returning: false) }
+        updateAudio()
+    }
+
     func close() {
         video?.command("pause")
         releasePlayer(returning: false)
@@ -130,12 +174,20 @@ final class MobileFloatingVideo {
         }
     }
 
+    private func forgetAudioSession(restoring: Bool) {
+        lastPlaying = nil
+        activatedAudio = false
+        if restoring { updateAudio() }
+    }
+
     private func updateAudio() {
+        guard !isReadAloudActive else { return }
         let playing = pages.values.contains { page in page.sources.values.contains { $0.playing && $0.eligible } }
+        guard playing != lastPlaying else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             if playing {
-                if session.category != .playback {
+                if session.category != .playback || session.mode != .moviePlayback {
                     try session.setCategory(.playback, mode: .moviePlayback)
                     activatedAudio = false
                 }
@@ -147,6 +199,7 @@ final class MobileFloatingVideo {
                 activatedAudio = false
                 try session.setActive(false, options: .notifyOthersOnDeactivation)
             }
+            lastPlaying = playing
         } catch {
             Self.log.error("audio session: \(error.localizedDescription, privacy: .public)")
         }

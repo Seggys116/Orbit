@@ -44,6 +44,11 @@ final class WebKitExtensionSystemAPIs {
         updateIdlePolling()
     }
 
+    func stopObserving() {
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
+    }
+
     func startObserving() {
         guard observers.isEmpty else { return }
         let distributed = DistributedNotificationCenter.default()

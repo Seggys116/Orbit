@@ -254,17 +254,18 @@ enum PasswordAutofillScript {
         return 'currentPassword';
       }
 
-      // { kind, scope, fields } for a field this script acts on, null for anything else.
+      // { kind, scope, fields, inScope } for a field this script acts on, null for anything else.
       function classify(el) {
         if (!isCandidate(el) || !isUsable(el)) { return null; }
         var scope = scopeOf(el);
-        var fields = fieldsIn(scope);
-        if (fields.indexOf(el) < 0) { fields = [el]; }
+        var inScope = fieldsIn(scope);
+        var fields = inScope.indexOf(el) < 0 ? [el] : inScope;
         var passwords = fields.filter(isPasswordInput);
-        if (isPasswordInput(el)) { return { kind: passwordKind(el, passwords, scope), scope: scope, fields: fields }; }
+        function found(kind) { return { kind: kind, scope: scope, fields: fields, inScope: inScope }; }
+        if (isPasswordInput(el)) { return found(passwordKind(el, passwords, scope)); }
         var role = textRole(el, fields, passwords, scope);
-        if (role === 'username') { return { kind: 'username', scope: scope, fields: fields }; }
-        if (role === 'otp' && isCodeField(el, fields)) { return { kind: 'oneTimeCode', scope: scope, fields: fields }; }
+        if (role === 'username') { return found('username'); }
+        if (role === 'otp' && isCodeField(el, fields)) { return found('oneTimeCode'); }
         return null;
       }
 
@@ -274,8 +275,8 @@ enum PasswordAutofillScript {
       }
 
       // What the scope's fields currently hold: one password (a new one in preference to the one being replaced) and one username.
-      function collect(scope) {
-        var fields = fieldsIn(scope);
+      function collect(scope, known) {
+        var fields = known || fieldsIn(scope);
         var passwords = fields.filter(isPasswordInput);
         var kinds = passwords.map(function (field) { return passwordKind(field, passwords, scope); });
         var out = { username: '', password: '', newPassword: false, autofilled: false, step: 'full', usernameEl: null, passwordEl: null };
@@ -514,13 +515,16 @@ enum PasswordAutofillScript {
         updateRemovalObserver();
       }
 
-      function startWatch(info, el) {
-        var data = collect(info.scope);
+      function startWatch(info, el, known) {
+        var data = collect(info.scope, known);
         var userEl = data.usernameEl || (isPasswordInput(el) ? null : el);
         var passEl = data.passwordEl || (isPasswordInput(el) ? el : null);
         if (!userEl && !passEl) { return; }
+        var blank = inputsIn(info.scope).filter(function (field) {
+          return field !== userEl && field !== passEl && isCandidate(field) && !field.value;
+        });
         watch = {
-          scope: info.scope, usernameEl: userEl, passwordEl: passEl, newPassword: data.newPassword,
+          scope: info.scope, usernameEl: userEl, passwordEl: passEl, newPassword: data.newPassword, blank: blank,
           last: { username: data.username, password: data.password }, time: Date.now(), submitted: false
         };
         if (!attributeObserver) {
@@ -534,9 +538,23 @@ enum PasswordAutofillScript {
         if (!event.isTrusted || filling || seen.has(event)) { return; }
         seen.add(event);
         var target = eventTarget(event);
-        if (!isCandidate(target)) { return; }
+        if (!isCandidate(target) || followWatch(target)) { return; }
         var info = classify(target);
-        if (info && info.kind !== 'oneTimeCode') { startWatch(info, target); }
+        if (info && info.kind !== 'oneTimeCode') { startWatch(info, target, info.inScope); }
+      }
+
+      // more typing in a watched field changes only its value. the scope is measured again when a watched field empties or another one gains a value.
+      function followWatch(target) {
+        if (!watch) { return false; }
+        var user = watch.usernameEl;
+        var pass = watch.passwordEl;
+        if (target !== (isPasswordInput(target) ? pass : user)) { return false; }
+        if ((user && !user.value) || (pass && !pass.value)) { return false; }
+        if (watch.blank.some(function (field) { return field.value; })) { return false; }
+        watch.last = { username: user ? String(user.value).trim() : '', password: pass ? pass.value : '' };
+        watch.time = Date.now();
+        watch.submitted = false;
+        return true;
       }
 
       function scheduleWatchCheck() {
@@ -601,13 +619,22 @@ enum PasswordAutofillScript {
         return null;
       }
 
+      function holdsText(root) {
+        var inputs = root.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          var type = inputs[i].type;
+          if ((type === 'password' || type === 'text' || type === 'email' || type === 'tel' || type === 'number') && inputs[i].value) { return true; }
+        }
+        return false;
+      }
+
       function onClick(event) {
         if (!event.isTrusted || filling || seen.has(event)) { return; }
         seen.add(event);
         var target = eventTarget(event);
         if (isCandidate(target)) { scheduleReport(target, 'click'); return; }
         var control = submitControl(event);
-        if (!control) { return; }
+        if (!control || !holdsText(control.getRootNode())) { return; }
         var scope = control.form || scopeAround(control);
         if (scope) { emit('click', collect(scope)); }
       }
@@ -716,7 +743,8 @@ enum PasswordAutofillScript {
 
       function announce() {
         if (window !== window.top) { return; }
-        var first = inputsIn(document).filter(isPasswordInput).filter(isUsable)[0];
+        var passwords = document.querySelectorAll('input[type="password"]');
+        var first = Array.prototype.find.call(passwords, isUsable);
         if (!first) { return; }
         var info = classify(first);
         if (info && info.kind !== 'newPassword') { send({ t: 'page', loginForm: true }); }

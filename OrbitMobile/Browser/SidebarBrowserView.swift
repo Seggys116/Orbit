@@ -129,10 +129,7 @@ struct SidebarBrowserView: View {
 
             }
             .simultaneousGesture(edgeDrag, including: sidebarIsPinned ? .subviews : .all)
-            // a drag cut short (the command bar taking over, the system claiming the touch) never reports its end, so
-            // a sidebar or a page left part-way settles by itself once nothing has moved it for a moment.
-            .task(id: browser.sidebarRevealProgress) { await settleStrandedReveal() }
-            .task(id: browser.barSwipeOffset) { await settleStrandedSwipe() }
+            .background(StrandedGestureSettler(docksByDefault: docksByDefault))
             .sensoryFeedback(.selection, trigger: browser.selectionTick)
         }
     }
@@ -249,22 +246,6 @@ struct SidebarBrowserView: View {
         return [screen.landscapeIsland(onLeft: onLeft, fallbackHeight: height)]
     }
 
-    private func settleStrandedReveal() async {
-        let progress = browser.sidebarRevealProgress
-        guard !docksByDefault, progress > 0, progress < 1 else { return }
-        try? await Task.sleep(for: .milliseconds(700))
-        guard !Task.isCancelled, browser.sidebarRevealProgress == progress else { return }
-        browser.commitSidebarReveal(open: progress > 0.5)
-    }
-
-    private func settleStrandedSwipe() async {
-        let offset = browser.barSwipeOffset
-        guard offset != 0 else { return }
-        try? await Task.sleep(for: .seconds(2))
-        guard !Task.isCancelled, browser.barSwipeOffset == offset else { return }
-        browser.cancelBarSwipe()
-    }
-
     private func toggleSidebar() {
         if docksByDefault {
             withAnimation(MobileMotion.standard) { browser.isSidebarCollapsed.toggle() }
@@ -299,6 +280,51 @@ struct SidebarBrowserView: View {
         let velocity = value.velocity.width / sidebarWidth
         let open = velocity > 0.8 || (browser.sidebarRevealProgress > 0.4 && velocity > -0.8)
         browser.commitSidebarReveal(open: open, velocity: velocity)
+    }
+}
+
+// a drag cut short (the command bar taking over, the system claiming the touch) never reports its end, so a sidebar
+// or a page left part-way settles by itself once nothing has moved it for a moment. its tasks start and stop as a
+// gesture does, not on every frame of one.
+private struct StrandedGestureSettler: View {
+    @Environment(MobileBrowser.self) private var browser
+    var docksByDefault: Bool
+
+    private static let sample: Duration = .milliseconds(100)
+
+    var body: some View {
+        let revealing = !docksByDefault && browser.sidebarRevealProgress > 0 && browser.sidebarRevealProgress < 1
+        let swiping = browser.barSwipeOffset != 0
+        Color.clear
+            .allowsHitTesting(false)
+            .task(id: revealing) {
+                guard revealing, let progress = await restingValue(for: .milliseconds(700), of: { browser.sidebarRevealProgress }),
+                      progress > 0, progress < 1 else { return }
+                browser.commitSidebarReveal(open: progress > 0.5)
+            }
+            .task(id: swiping) {
+                guard swiping, let offset = await restingValue(for: .seconds(2), of: { browser.barSwipeOffset }),
+                      offset != 0 else { return }
+                browser.cancelBarSwipe()
+            }
+    }
+
+    // the value once it has stayed unchanged for `quiet`, nil when the gesture ends first.
+    private func restingValue(for quiet: Duration, of value: () -> CGFloat) async -> CGFloat? {
+        var last = value()
+        var since = ContinuousClock.now
+        while !Task.isCancelled {
+            try? await Task.sleep(for: Self.sample)
+            guard !Task.isCancelled else { break }
+            let now = value()
+            if now != last {
+                last = now
+                since = .now
+            } else if ContinuousClock.now - since >= quiet {
+                return now
+            }
+        }
+        return nil
     }
 }
 
@@ -689,7 +715,7 @@ private struct PageCard: View {
                 ContentAreaOverview(space: space, width: pageFrame.width, showsControls: !hasRail)
                     .environment(\.overviewZoomsIntoCards, true)
                     .environment(\.pageAspect, PhoneBrowserView.aspect(width: pageFrame.width, height: pageFrame.height))
-                    .modifier(OverviewRevealEffect(progress: browser.overviewPullProgress))
+                    .modifier(RevealsWithOverviewPull())
                     .allowsHitTesting(showsOverview)
                     .accessibilityHidden(!showsOverview)
 
@@ -709,18 +735,13 @@ private struct PageCard: View {
                     .overlay(alignment: .leading) {
                         if let edgeStrip { edgeStrip }
                     }
-                    .modifier(PageZoomEffect(
-                        progress: browser.overviewPullProgress,
-                        source: pageFrame,
-                        target: browser.activeCardFrame,
-                        reduceMotion: reduceMotion
-                    ))
-                    .offset(x: browser.barSwipeOffset)
+                    .modifier(ZoomsWithOverviewPull(source: pageFrame, reduceMotion: reduceMotion))
+                    .modifier(SlidesWithBarSwipe())
                     .allowsHitTesting(!showsOverview)
                     .accessibilityHidden(showsOverview)
 
-                if browser.barSwipeOffset != 0, !showsOverview {
-                    SwipeNeighbourCard(space: space, offset: browser.barSwipeOffset, width: pageFrame.width + Self.swipeGap)
+                if !showsOverview {
+                    SwipeNeighbourCard(space: space, width: pageFrame.width + Self.swipeGap)
                 }
             }
             // a sliding page and its neighbour stay inside the page's area, with room left for the card's shadow.
@@ -946,12 +967,12 @@ private struct PageToolbar: View {
 private struct SwipeNeighbourCard: View {
     @Environment(MobileBrowser.self) private var browser
     var space: Space
-    var offset: CGFloat
     // the page's width plus the gap between cards.
     var width: CGFloat
 
     var body: some View {
-        let neighbour = browser.adjacentTab(offset: offset < 0 ? 1 : -1)
+        let offset = browser.barSwipeOffset
+        let neighbour = offset == 0 ? nil : browser.adjacentTab(offset: offset < 0 ? 1 : -1)
         let opensNewTab = offset < 0 && browser.swipeOpensNewTab(toward: 1)
         Group {
             if let neighbour {

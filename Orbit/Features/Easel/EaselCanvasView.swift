@@ -11,6 +11,7 @@ struct EaselCanvasView: View {
     @State private var showWebCaptureSheet = false
     @State private var newTextEditingID: UUID?
     @State private var lastDragTranslation: CGSize = .zero
+    @State private var pinchStartZoom: Double?
     @State private var showColorPalette = false
     @State private var shapeDragStart: CGPoint?
     @State private var shapeDragCurrent: CGPoint?
@@ -99,9 +100,12 @@ struct EaselCanvasView: View {
             .gesture(backgroundDragGesture(model))
             .gesture(MagnificationGesture()
                 .onChanged { value in
-                    model.viewportZoom = min(3.0, max(0.15, model.viewportZoom * value))
+                    let base = pinchStartZoom ?? model.viewportZoom
+                    pinchStartZoom = base
+                    model.viewportZoom = min(3.0, max(0.15, base * value))
                 }
                 .onEnded { _ in
+                    pinchStartZoom = nil
                     model.persistViewport()
                 }
             )

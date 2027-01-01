@@ -2,12 +2,12 @@
 
 import Foundation
 
-struct LevelDBRecord: Sendable, Hashable {
+nonisolated struct LevelDBRecord: Sendable, Hashable {
     var key: Data
     var value: Data
 }
 
-enum LevelDBReadError: Error, LocalizedError {
+nonisolated enum LevelDBReadError: Error, LocalizedError {
     case unreadable(String, reason: String)
     case malformed(String)
     case unsupportedCompression(UInt8)
@@ -21,7 +21,7 @@ enum LevelDBReadError: Error, LocalizedError {
     }
 }
 
-enum LevelDBReader {
+nonisolated enum LevelDBReader {
 
     struct Manifest {
         var logNumbers: Set<UInt64> = []

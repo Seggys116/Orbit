@@ -9,7 +9,13 @@ final class TopTabIndexTrack {
         let request: Int
     }
 
-    var offset: CGFloat = 0
+    var offset: CGFloat = 0 {
+        didSet {
+            let next = Int(max(0, offset) / TopTabIndexLayout.row)
+            if next != line { line = next }
+        }
+    }
+    private(set) var line = 0
     private(set) var target: Target?
     @ObservationIgnored private var requests = 0
 

@@ -251,6 +251,47 @@ final class FirefoxImportReaderTests: XCTestCase {
         }
     }
 
+    // MARK: - One snapshot for every read
+
+    func testReadingFromOneSharedSnapshotMatchesReadingEachFromItsOwnCopy() throws {
+        try writeFirefoxFixture(profiles: [("default-release", "abcd1234.default-release")])
+        let root = FirefoxProfileLocator.rootDirectory(homeDirectory: home)
+        let profile = try XCTUnwrap(FirefoxProfileLocator.profiles(in: root).first)
+        let places = profile.directory.appendingPathComponent("places.sqlite", isDirectory: false)
+        do {
+            let handle = try openDatabase(at: places)
+            defer { sqlite3_close(handle) }
+            try exec(handle, """
+            CREATE TABLE zen_workspaces (uuid TEXT, name TEXT, position INTEGER);
+            CREATE TABLE zen_pins (uuid TEXT, title TEXT, url TEXT, workspace_uuid TEXT, is_essential INTEGER, is_group INTEGER, position INTEGER);
+            INSERT INTO zen_workspaces VALUES ('w1', 'Work', 0);
+            INSERT INTO zen_pins VALUES ('p1', 'Pinned', 'https://pinned.example.com/', 'w1', 0, 0, 0);
+            """)
+        }
+
+        let separateBookmarks = try FirefoxImportReader.readBookmarks(browser: .firefox, profile: profile)
+        let separateHistory = try FirefoxImportReader.readHistory(browser: .firefox, profile: profile, limit: 100)
+        let separateZen = try ZenImportReader.read(profile: profile)
+
+        let shared = try ImportSQLiteSnapshot.withReadOnlyCopy(of: places, browser: .firefox) { handle in
+            let zen = try ZenImportReader.read(profile: profile, places: handle)
+            let bookmarks = try FirefoxImportReader.readBookmarks(browser: .firefox, places: handle)
+            let history = try FirefoxImportReader.readHistory(browser: .firefox, places: handle, limit: 100)
+            return (zen: zen, bookmarks: bookmarks, history: history)
+        }
+
+        XCTAssertFalse(separateBookmarks.isEmpty)
+        XCTAssertEqual(separateHistory.count, 5)
+        XCTAssertEqual(separateZen.tabs.map(\.url.absoluteString), ["https://pinned.example.com/"])
+        XCTAssertEqual(shared.bookmarks, separateBookmarks)
+        XCTAssertEqual(shared.history, separateHistory)
+        XCTAssertEqual(shared.zen, separateZen)
+
+        let payload = try BrowserDataReader(homeDirectory: home).read(.firefox)
+        XCTAssertEqual(payload.bookmarkRoot.subfolders, separateBookmarks)
+        XCTAssertEqual(payload.visits, separateHistory)
+    }
+
     // MARK: - Fixtures
 
     private func allBookmarks(_ folder: ImportedBookmarkFolder) -> [ImportedBookmark] {

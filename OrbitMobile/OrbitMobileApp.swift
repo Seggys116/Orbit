@@ -192,6 +192,7 @@ final class OrbitSceneDelegate: UIResponder, UIWindowSceneDelegate {
     // a rotation resizes every window to the scene; a demo window frame goes back to its own part of the screen. a
     // change of screen can also change whether ios opens further windows.
     func windowScene(_ windowScene: UIWindowScene, didUpdateEffectiveGeometry previousEffectiveGeometry: UIWindowScene.Geometry) {
+        defer { NotificationCenter.default.post(name: ScreenGeometryProbeView.remeasure, object: windowScene) }
         services?.refreshWindowCapability()
         guard let frame = browser?.launch.windowFrame, let demoScreen, let window else { return }
         window.frame = DemoScreenWindow.clamp(frame, to: demoScreen.bounds)
@@ -428,19 +429,31 @@ extension View {
 }
 
 private struct StatusBarStyleDriver: ViewModifier {
-    @Environment(MobileBrowser.self) private var browser
     @Environment(StatusBarAppearance.self) private var appearance
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.duoPosture) private var posture
     @Environment(\.screenGeometry) private var screen
 
     func body(content: Content) -> some View {
         let isDuo = posture.hinge != .unknown
         content
-            .onChange(of: desiredStyle, initial: true) { _, style in appearance.style = style }
+            .background(StatusBarStyleFollower())
             .onChange(of: isDuo && screen.isOnLargeDisplay, initial: true) { _, inner in appearance.isHidden = inner }
             .onChange(of: isDuo && screen.isOnLargeDisplay, initial: true) { _, inner in appearance.disablesVerticalBar = inner }
+    }
+}
+
+// a view of its own, so following a bar swipe redraws this and nothing of the browser.
+private struct StatusBarStyleFollower: View {
+    @Environment(MobileBrowser.self) private var browser
+    @Environment(StatusBarAppearance.self) private var appearance
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.duoPosture) private var posture
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: desiredStyle, initial: true) { _, style in appearance.style = style }
     }
 
     private var desiredStyle: UIStatusBarStyle {

@@ -39,6 +39,12 @@ extension AppEnvironment {
         moveMirrorMembership(id, from: source, keyPath: \.unresponsiveTabs)
         moveMirrorMembership(id, from: source, keyPath: \.dismissedMiniPlayerTabIDs)
         moveMirrorMembership(id, from: source, keyPath: \.orbitPausedMediaTabIDs)
+        moveMirrorMembership(id, from: source, keyPath: \.tabsHoldingUnsavedInput)
+        if source.unsavedInputCheckGeneration.removeValue(forKey: id) != nil { checkForUnsavedInput(in: id) }
+
+        moveMirrorMembership(id, from: source, keyPath: \.unfinishedNativePages)
+        moveMirrorEntry(id, from: source, keyPath: \.loadsAwaitingNativePage)
+        adoptDeferredNativePage(id, from: source)
 
         registerExtensionTab(id)
         if pendingDownloadDiscards[id] != nil {

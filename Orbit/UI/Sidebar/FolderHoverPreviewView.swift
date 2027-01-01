@@ -78,11 +78,16 @@ struct FolderHoverPreviewRow: View {
         }
     }
 
+    private static let visitFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        formatter.locale = .autoupdatingCurrent
+        return formatter
+    }()
+
     static func relativeVisitDescription(for date: Date, now: Date = Date()) -> String {
         let elapsed = now.timeIntervalSince(date)
         if elapsed < 60 { return "Just now" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: now)
+        return visitFormatter.localizedString(for: date, relativeTo: now)
     }
 }

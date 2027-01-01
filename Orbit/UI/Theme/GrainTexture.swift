@@ -1,34 +1,65 @@
-import CoreImage
-import CoreImage.CIFilterBuiltins
+import CoreGraphics
 import SwiftUI
 
 enum GrainTexture {
     static let tile: CGImage? = generate(size: 256)
 
-    // Software, not GPU: a one-time 256x256 tile isn't worth a slow Metal device negotiation.
+    // softened grey noise, computed directly: a core image context for one small tile stalled the first paint
     private static func generate(size: Int) -> CGImage? {
-        let context = CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: true])
-        let generator = CIFilter.randomGenerator()
-        guard let noise = generator.outputImage else { return nil }
-
-        let rect = CGRect(x: 0, y: 0, width: size, height: size)
-        let cropped = noise.cropped(to: rect)
-
-        let controls = CIFilter.colorControls()
-        controls.inputImage = cropped
-        controls.saturation = 0
-        controls.brightness = 0
-        controls.contrast = 0.18
-
-        let clamped = (controls.outputImage ?? cropped).clampedToExtent() // avoids sampling transparent tile edges
-        let blur = CIFilter.gaussianBlur()
-        blur.inputImage = clamped
-        blur.radius = 0.6
-
-        guard let softened = blur.outputImage?.cropped(to: rect) else {
-            return context.createCGImage(controls.outputImage ?? cropped, from: rect)
+        var seed: UInt64 = 0x4F72_6269_7447_7261
+        func random() -> UInt64 {
+            seed &+= 0x9E37_79B9_7F4A_7C15
+            var value = seed
+            value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+            return value ^ (value >> 31)
         }
-        return context.createCGImage(softened, from: rect)
+
+        var grey = [Float](repeating: 0, count: size * size)
+        var alpha = grey
+        for index in grey.indices {
+            let bits = random()
+            let red = Float(bits & 0xFF) / 255
+            let green = Float((bits >> 8) & 0xFF) / 255
+            let blue = Float((bits >> 16) & 0xFF) / 255
+            let coverage = Float((bits >> 24) & 0xFF) / 255
+            grey[index] = 0.41 * coverage + 0.18 * (0.2125 * red + 0.7154 * green + 0.0721 * blue)
+            alpha[index] = coverage
+        }
+        grey = softened(grey, size: size)
+        alpha = softened(alpha, size: size)
+
+        guard let context = CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let pixels = context.data?.bindMemory(to: UInt8.self, capacity: size * size * 4) else { return nil }
+        for index in grey.indices {
+            let alphaByte = UInt8((alpha[index] * 255).rounded())
+            // premultiplied pixels cannot be brighter than they are opaque
+            let level = min(alphaByte, UInt8((grey[index] * 255).rounded()))
+            pixels[index * 4] = level
+            pixels[index * 4 + 1] = level
+            pixels[index * 4 + 2] = level
+            pixels[index * 4 + 3] = alphaByte
+        }
+        return context.makeImage()
+    }
+
+    private static func softened(_ values: [Float], size: Int) -> [Float] {
+        let weights: [Float] = [0.0062, 0.19621, 0.59518, 0.19621, 0.0062]
+        func pass(_ input: [Float], step: (_ x: Int, _ y: Int, _ offset: Int) -> Int) -> [Float] {
+            var output = [Float](repeating: 0, count: input.count)
+            for y in 0..<size {
+                for x in 0..<size {
+                    var total: Float = 0
+                    for offset in -2...2 { total += input[step(x, y, offset)] * weights[offset + 2] }
+                    output[y * size + x] = min(total, 1)
+                }
+            }
+            return output
+        }
+        let across = pass(values) { x, y, offset in y * size + min(max(x + offset, 0), size - 1) }
+        return pass(across) { x, y, offset in min(max(y + offset, 0), size - 1) * size + x }
     }
 
     // Screening grey noise over an opaque surface equals drawing white at the noise's own brightness.

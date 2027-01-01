@@ -201,6 +201,7 @@ nonisolated private final class BoundedFetchDelegate: NSObject, URLSessionDataDe
     private var dedicatedSession: URLSession?
     private var expectedContentLength: Int64 = 0
     private var lastReportedBytes: Int64 = 0
+    private var isCancelled = false
 
     init(maxBytes: Int, onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) {
         self.maxBytes = maxBytes
@@ -208,14 +209,38 @@ nonisolated private final class BoundedFetchDelegate: NSObject, URLSessionDataDe
     }
 
     func run(session configurationSource: URLSession, request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            self.continuation = continuation
-            let dedicated = URLSession(configuration: configurationSource.configuration, delegate: self, delegateQueue: nil)
-            self.dedicatedSession = dedicated
-            lock.unlock()
-            dedicated.dataTask(with: request).resume()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                guard !isCancelled else {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                let dedicated = URLSession(configuration: configurationSource.configuration, delegate: self, delegateQueue: nil)
+                self.dedicatedSession = dedicated
+                // made under the lock: asking an invalidated session for a task raises an exception
+                let task = dedicated.dataTask(with: request)
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            cancel()
         }
+    }
+
+    private func cancel() {
+        lock.lock()
+        isCancelled = true
+        let continuation = self.continuation
+        self.continuation = nil
+        let dedicated = dedicatedSession
+        dedicatedSession = nil
+        lock.unlock()
+
+        dedicated?.invalidateAndCancel()
+        continuation?.resume(throwing: CancellationError())
     }
 
     private func fail(_ error: ChromeWebStoreError) {
@@ -258,7 +283,7 @@ nonisolated private final class BoundedFetchDelegate: NSObject, URLSessionDataDe
         // Throttled to roughly 1% steps (or 64KB, whichever is larger) so a large download
         // doesn't flood the reporter with hundreds of near-identical updates.
         let threshold = max(65_536, total / 100)
-        let shouldReport = !exceeded && (received - lastReportedBytes >= threshold || received == total)
+        let shouldReport = !exceeded && !isCancelled && (received - lastReportedBytes >= threshold || received == total)
         if shouldReport { lastReportedBytes = received }
         lock.unlock()
         if exceeded {

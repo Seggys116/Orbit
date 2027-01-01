@@ -32,7 +32,11 @@ struct ReadAloudMiniPlayerHost: View {
         }
         .allowsHitTesting(shows)
         .animation(MobileMotion.reduceMotion ? MobileMotion.crossfade : MobileMotion.standard, value: shows)
-        .task { await KokoroModelStore.shared.refresh() }
+        // voices settings and the engine scan for themselves, so disk is only read once there is something to play.
+        .task(id: shows) {
+            guard shows else { return }
+            await KokoroModelStore.shared.refresh()
+        }
         .onChange(of: announcement) { _, text in
             guard shows, let text else { return }
             UIAccessibility.post(notification: .announcement, argument: text)

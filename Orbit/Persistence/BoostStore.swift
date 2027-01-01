@@ -78,7 +78,10 @@ public final class BoostStore {
 
     public func deleteAllBoosts() {
         guard !boosts.isEmpty else { return }
-        for id in boosts.map(\.id) { deleteBoost(id) }
+        for boost in boosts { deletions.record(boost.id, at: now()) }
+        saveDeletionsNow()
+        boosts.removeAll()
+        persist()
     }
 
     // MARK: - Changes from the synced document
@@ -128,9 +131,15 @@ public final class BoostStore {
         return boosts(forHost: host).filter(\.isEnabled).flatMap(BoostCompiler.compile)
     }
 
+    @ObservationIgnored private var compiled: (revision: Int, enabled: Bool, scripts: [UserScript])?
+
     public func allCompiledScripts() -> [UserScript] {
-        guard BoostsGlobalSettings.isEnabled else { return [] }
-        return boosts.filter(\.isEnabled).flatMap(BoostCompiler.compile)
+        let enabled = BoostsGlobalSettings.isEnabled
+        _ = boosts
+        if let compiled, compiled.revision == revision, compiled.enabled == enabled { return compiled.scripts }
+        let scripts = enabled ? boosts.filter(\.isEnabled).flatMap(BoostCompiler.compile) : []
+        compiled = (revision, enabled, scripts)
+        return scripts
     }
 
     // MARK: - Persistence

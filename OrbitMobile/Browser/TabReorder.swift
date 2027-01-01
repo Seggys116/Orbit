@@ -20,6 +20,12 @@ enum ReorderContainer: Hashable {
     case pinned(SpaceID)
     case today(SpaceID)
     case favorites(SpaceID)
+
+    var spaceID: SpaceID {
+        switch self {
+        case .pinned(let id), .today(let id), .favorites(let id): id
+        }
+    }
 }
 
 // where the dragged item would land: back where it came from, or beside a neighbour.
@@ -95,6 +101,7 @@ final class TabReorderSession {
         var item: ReorderItem
         var windowID: UUID
         var height: CGFloat
+        weak var store: BrowserStore?
     }
 
     private static let settleTime = Duration.milliseconds(250)
@@ -141,6 +148,29 @@ final class TabReorderSession {
         return section
     }
 
+    // slots and sections outlive the views that ask for them, so those of closed tabs, deleted folders, favorites and
+    // spaces are let go. ones still in the store may be watched by a view and are kept.
+    func forgetIfGone(_ id: UUID, in store: BrowserStore) {
+        guard slots[id] != nil, !Self.exists(id, in: store) else { return }
+        slots[id] = nil
+    }
+
+    func forgetIfGone(_ container: ReorderContainer, in store: BrowserStore) {
+        guard store.space(container.spaceID) == nil else { return }
+        sections[container] = nil
+    }
+
+    private func prune(keeping store: BrowserStore) {
+        slots = slots.filter { Self.exists($0.key, in: store) }
+        sections = sections.filter { store.space($0.key.spaceID) != nil }
+    }
+
+    private static func exists(_ id: UUID, in store: BrowserStore) -> Bool {
+        store.tab(id) != nil || store.spaces.contains { space in
+            space.favorites.contains { $0.id == id } || store.folder(id, in: space.id) != nil
+        }
+    }
+
     // a grid's order with the dragged item already at its new place.
     func arranged(_ ids: [UUID], in container: ReorderContainer) -> [UUID] {
         guard let placement = section(container).placement else { return ids }
@@ -156,7 +186,7 @@ final class TabReorderSession {
         } else {
             end()
             token += 1
-            drag = Drag(token: token, item: item, windowID: browser.id, height: slot(item.id).height)
+            drag = Drag(token: token, item: item, windowID: browser.id, height: slot(item.id).height, store: browser.store)
         }
         let current = token
         // the system lets go of the provider when the drag is over, however it ended.
@@ -176,6 +206,7 @@ final class TabReorderSession {
 
     private func end(animated: Bool = true) {
         show(nil, nil, animated: animated)
+        if let store = drag?.store { prune(keeping: store) }
         drag = nil
         hoveredZone = nil
         tilesMovedAt = nil
@@ -493,6 +524,7 @@ private struct ReorderableRow: ViewModifier {
             }
             .contentShape(.interaction, .rect)
             .onDrop(of: TabReorderSession.dropTypes, delegate: ReorderDropDelegate(zone: zone, browser: browser))
+            .onDisappear { TabReorderSession.shared.forgetIfGone(id, in: browser.store) }
     }
 
     private var placeholder: some View {
@@ -515,6 +547,7 @@ private struct ReorderableTile: ViewModifier {
             .opacity(opacity(for: TabReorderSession.shared.slot(id).lift))
             .contentShape(.interaction, .rect)
             .onDrop(of: TabReorderSession.dropTypes, delegate: ReorderDropDelegate(zone: .tile(id, container), browser: browser))
+            .onDisappear { TabReorderSession.shared.forgetIfGone(id, in: browser.store) }
     }
 
     private func opacity(for lift: ReorderSlot.Lift?) -> Double {
@@ -551,6 +584,7 @@ private struct ReorderDropZone: ViewModifier {
 }
 
 private struct ReorderSectionHighlight: View {
+    @Environment(MobileBrowser.self) private var browser
     var container: ReorderContainer
     var chrome: SpaceChrome
 
@@ -561,5 +595,6 @@ private struct ReorderSectionHighlight: View {
             .padding(-6)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+            .onDisappear { TabReorderSession.shared.forgetIfGone(container, in: browser.store) }
     }
 }

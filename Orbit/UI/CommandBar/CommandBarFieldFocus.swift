@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 
 @MainActor
 enum CommandBarFieldFocus {
@@ -119,7 +120,7 @@ enum CommandBarFieldFocus {
         if let field = view as? NSTextField, field.accessibilityIdentifier() == identifier {
             return field
         }
-        for subview in view.subviews {
+        for subview in view.subviews where !subview.isHidden && !(subview is WKWebView) {
             if let found = textField(identifier: identifier, in: subview) { return found }
         }
         return nil

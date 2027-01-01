@@ -38,8 +38,9 @@ struct IslandRail: View {
         }
         .task { await followOwnActivities() }
         // another app's live activity can come and go with nothing in orbit laid out again, so while the rail shows
-        // the island is read again every second.
-        .task {
+        // the island is read again every second, where the os can report it.
+        .task(id: screen.reportsOcclusions) {
+            guard screen.reportsOcclusions else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 NotificationCenter.default.post(name: ScreenGeometryProbeView.remeasure, object: nil)

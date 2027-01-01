@@ -43,7 +43,7 @@ struct PageScrollerColorScheme: ViewModifier {
 
     @State private var darkModeRevision = 0
 
-    private var contents: (any WebContents)? { env.webContents[tab.id] }
+    private var contents: (any WebContents)? { OrbitScheme.parse(tab.url).isNative ? nil : env.webContents[tab.id] }
 
     private var pageColor: ThemeColor? {
         if let live = env.themeColors[tab.id] { return live }
@@ -128,8 +128,6 @@ struct ContentCardView: View {
             }
 
             SplitDropZoneOverlay()
-
-            LinkPreviewOverlayView()
 
             ReadAloudMiniPlayerHost()
         }
@@ -265,8 +263,10 @@ struct SingleTabContentView: View {
 
     @ViewBuilder
     private var paneContent: some View {
+        let route = OrbitScheme.parse(tab.url)
         ZStack {
-            switch OrbitScheme.parse(tab.url) {
+            webLayer(isNative: route.isNative)
+            switch route {
             case .note(let id):
                 surface(env.extensionPoints.notesEditor?(id))
                     .id(OrbitScheme.documentSurfaceIdentity(kind: "note", id: id))
@@ -276,7 +276,7 @@ struct SingleTabContentView: View {
             case .newTab:
                 NewTabPlaceholder(tab: tab)
             case .viewSource, .web:
-                webLayer
+                EmptyView()
             }
         }
     }
@@ -289,22 +289,26 @@ struct SingleTabContentView: View {
     }
 
     @ViewBuilder
-    private var webLayer: some View {
-        if env.crashedTabs.contains(tab.id) {
+    private func webLayer(isNative: Bool) -> some View {
+        let contents = isNative ? nil : env.webContents[tab.id]
+        if !isNative, env.crashedTabs.contains(tab.id) {
             CrashedTabView { env.reloadTab(tab.id, ignoringCache: false) }
-        } else if let problem = env.certificateProblems[tab.id] {
+        } else if !isNative, let problem = env.certificateProblems[tab.id] {
             CertificateInterstitialView(tabID: tab.id, problem: problem)
-        } else if let error = env.tabErrors[tab.id] {
+        } else if !isNative, let error = env.tabErrors[tab.id] {
             ErrorPageView(error: error) { env.reloadTab(tab.id, ignoringCache: false) }
-        } else if let contents = env.webContents[tab.id] {
-            // No per-tab identity: the pane's host stays and swaps pages, keeping recent ones warm in its window.
+        } else if isNative || contents != nil {
             WebContentsHostView(contents: contents, environment: env)
                 .pageScrollerColorScheme(tab: tab)
                 .overlay {
-                    // Per renderer, so a page swapped into this pane starts its own wait for its own load.
-                    ReleasedTabSnapshotOverlay(tabID: tab.id, contentsID: contents.id)
-                        .id(contents.id)
+                    if let contents {
+                        ReleasedTabSnapshotOverlay(tabID: tab.id, contentsID: contents.id)
+                            .id(contents.id)
+                    }
                 }
+                .allowsHitTesting(!isNative)
+                .accessibilityHidden(isNative)
+                .opacity(isNative ? 0 : 1)
         } else {
             // A released tab shows its last picture rather than a blank pane while its page is rebuilt.
             Group {
@@ -416,6 +420,13 @@ enum OrbitScheme {
     case newTab
     case viewSource
     case web
+
+    var isNative: Bool {
+        switch self {
+        case .newTab, .note, .easel: true
+        case .web, .viewSource: false
+        }
+    }
 
     static func parse(_ url: URL) -> OrbitScheme {
         if url.scheme == "view-source" { return .viewSource }

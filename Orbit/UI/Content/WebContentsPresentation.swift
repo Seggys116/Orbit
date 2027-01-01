@@ -10,28 +10,59 @@ final class WebContentsPresentation {
 
     static let shared = WebContentsPresentation()
 
-    private var ownerByContents: [UUID: UUID] = [:]
+    // one observable per page, so a claim or a frozen frame for one page does not re-render every other pane
+    @Observable
+    final class PageState {
+        var owner: UUID?
+        var frozenFrame: NSImage?
+        // Bumped when the user asks for the page (reload, reopen, selecting its tab); the host in the key window takes it.
+        var requests = 0
+        // moves when the page's state is dropped, so whoever read it looks up its successor
+        var evictions = 0
+    }
 
-    private var frozenFrameByContents: [UUID: NSImage] = [:]
+    @ObservationIgnored private var states: [UUID: PageState] = [:]
 
     // Oldest-first, so ownership falls back to a still-on-screen host.
-    private var claimantsByContents: [UUID: [UUID]] = [:]
-
-    // Bumped when the user asks for the page (reload, reopen, selecting its tab); the host in the key window takes it.
-    private var presentationRequests: [UUID: Int] = [:]
+    @ObservationIgnored private var claimantsByContents: [UUID: [UUID]] = [:]
 
     private init() {}
+
+    // moves when a page gets its first state, so readers that found none look again
+    private var statesAdded = 0
+
+    // a read never creates state, or a view tearing down would bring a released page's back for good
+    private func existingState(_ key: UUID) -> PageState? {
+        guard let state = states[key] else {
+            _ = statesAdded
+            return nil
+        }
+        _ = state.evictions
+        return state
+    }
+
+    private func writableState(_ key: UUID) -> PageState {
+        if let state = states[key] { return state }
+        let state = PageState()
+        states[key] = state
+        statesAdded += 1
+        return state
+    }
+
+    #if DEBUG
+    var _test_trackedPages: Int { states.count }
+    #endif
 
     // MARK: - Ownership
 
     func isOwner(_ host: UUID, of contents: any WebContents) -> Bool {
-        ownerByContents[contents.id] == host
+        existingState(contents.id)?.owner == host
     }
 
     /// No host holds the page yet. The first host to draw it shows it live instead of a dimmed frozen frame
     /// for the moment between building the view and its onAppear claim.
     func isUnclaimed(_ contents: any WebContents) -> Bool {
-        ownerByContents[contents.id] == nil
+        existingState(contents.id)?.owner == nil
     }
 
     func register(_ host: UUID, for contents: any WebContents) {
@@ -41,8 +72,9 @@ final class WebContentsPresentation {
             claimants.append(host)
             claimantsByContents[key] = claimants
         }
-        if ownerByContents[key] == nil {
-            ownerByContents[key] = host
+        let state = writableState(key)
+        if state.owner == nil {
+            state.owner = host
         }
     }
 
@@ -53,14 +85,17 @@ final class WebContentsPresentation {
     // By key, for the one caller that has already lost the object itself.
     func unregister(_ host: UUID, forContentsKey key: UUID) {
         claimantsByContents[key]?.removeAll { $0 == host }
-        if ownerByContents[key] == host {
-            ownerByContents[key] = claimantsByContents[key]?.last
+        if let state = states[key], state.owner == host {
+            state.owner = claimantsByContents[key]?.last
         }
         if claimantsByContents[key]?.isEmpty ?? true {
             claimantsByContents.removeValue(forKey: key)
-            ownerByContents.removeValue(forKey: key)
-            frozenFrameByContents.removeValue(forKey: key)
-            presentationRequests.removeValue(forKey: key)
+            if let state = states.removeValue(forKey: key) {
+                state.owner = nil
+                state.frozenFrame = nil
+                state.requests = 0
+                state.evictions += 1
+            }
         }
     }
 
@@ -74,10 +109,10 @@ final class WebContentsPresentation {
 
     func claim(_ host: UUID, of contents: any WebContents) {
         let key = contents.id
-        guard ownerByContents[key] != host else { return }
-        let previousOwner = ownerByContents[key]
+        let previousOwner = states[key]?.owner
+        guard previousOwner != host else { return }
         register(host, for: contents)
-        ownerByContents[key] = host
+        writableState(key).owner = host
         // Only a host losing the page shows the freeze. A first claim has no such host, and a full-size snapshot
         // then would only compete with the page's first paint.
         guard previousOwner != nil else { return }
@@ -87,13 +122,13 @@ final class WebContentsPresentation {
             guard let contents, !contents.isClosed, size.width > 0, size.height > 0 else { return }
             if let image = await contents.capturePreview(rect: nil, size: size),
                self.claimantsByContents[contents.id] != nil {
-                self.frozenFrameByContents[contents.id] = image
+                self.writableState(contents.id).frozenFrame = image
             }
         }
     }
 
     func frozenFrame(for contents: any WebContents) -> NSImage? {
-        frozenFrameByContents[contents.id]
+        existingState(contents.id)?.frozenFrame
     }
 
     // MARK: - Explicit requests
@@ -101,11 +136,11 @@ final class WebContentsPresentation {
     func requestPresentation(of contents: any WebContents) {
         // A page no host has drawn yet is claimed by the first one to appear; there is nothing to recover.
         guard claimantsByContents[contents.id] != nil else { return }
-        presentationRequests[contents.id, default: 0] &+= 1
+        writableState(contents.id).requests &+= 1
     }
 
     func presentationRequest(for contents: any WebContents) -> Int {
-        presentationRequests[contents.id] ?? 0
+        existingState(contents.id)?.requests ?? 0
     }
 }
 

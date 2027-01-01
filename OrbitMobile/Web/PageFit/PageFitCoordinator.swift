@@ -12,6 +12,38 @@ nonisolated enum PageFitStatus: Equatable, Sendable {
     case disabled
 }
 
+// one per tab, so a status change redraws only what shows that tab.
+@MainActor
+@Observable
+private final class PageFitStatusSlot {
+    var status: PageFitStatus
+    // set once the tab is forgotten, so whatever read the slot looks again.
+    var isRemoved = false
+
+    init(_ status: PageFitStatus) {
+        self.status = status
+    }
+}
+
+// what orbit has in a document; an injection that would leave it equal changes nothing.
+private struct PageFitContents: Equatable {
+    let style: String?
+    let viewportTag: Bool
+    let reflowsText: Bool
+
+    init(_ result: PageFitProbeResult) {
+        style = result.orbitStyle
+        viewportTag = result.orbitReflowed
+        reflowsText = result.orbitReflowedText
+    }
+
+    init(_ css: PageFitCSS) {
+        style = css.text.isEmpty ? nil : css.text
+        viewportTag = css.reflows
+        reflowsText = css.reflows && css.reflowsText
+    }
+}
+
 @MainActor
 @Observable
 final class PageFitCoordinator {
@@ -21,16 +53,27 @@ final class PageFitCoordinator {
     private static let lateLayoutDelay: Duration = .milliseconds(1500)
     private static let widthChangeThreshold: CGFloat = 40
 
-    private var statuses: [TabID: PageFitStatus] = [:]
+    @ObservationIgnored private var slots: [TabID: PageFitStatusSlot] = [:]
+    // read by lookups that found no slot, so a tab's first status still reaches them.
+    private var missingStatusEpoch: UInt64 = 0
+    @ObservationIgnored private var tracked: [TabID: TrackedTab] = [:]
     @ObservationIgnored private var tasks: [TabID: Task<Void, Never>] = [:]
     @ObservationIgnored private var widths: [TabID: CGFloat] = [:]
     @ObservationIgnored private let cache = PageFitCache()
     @ObservationIgnored private let settings = PageFitSettings.shared
 
+    private struct TrackedTab {
+        weak var tab: WebTab?
+    }
+
     private init() {}
 
     func state(for tabID: TabID) -> PageFitStatus {
-        statuses[tabID] ?? .idle
+        guard let slot = slots[tabID], !slot.isRemoved else {
+            _ = missingStatusEpoch
+            return .idle
+        }
+        return slot.status
     }
 
     func pageDidFinish(_ tab: WebTab) {
@@ -42,7 +85,7 @@ final class PageFitCoordinator {
         guard width > 0 else { return }
         if let last = widths[tab.id], abs(width - last) <= Self.widthChangeThreshold { return }
         widths[tab.id] = width
-        guard statuses[tab.id] != nil else { return }
+        guard slots[tab.id] != nil else { return }
         start(tab, recheck: false, settle: .milliseconds(300))
     }
 
@@ -52,22 +95,45 @@ final class PageFitCoordinator {
         start(tab, recheck: false, settle: nil)
     }
 
+    // the site was added to or taken off "shown as original", from the page menu or from settings.
+    func originalChoiceDidChange(host: String) {
+        for tab in tracked.values.compactMap(\.tab) where Self.host(of: tab.webView.url) == host {
+            start(tab, recheck: false, settle: nil)
+        }
+    }
+
     func forget(_ tabID: TabID) {
         tasks.removeValue(forKey: tabID)?.cancel()
-        statuses.removeValue(forKey: tabID)
+        removeStatus(for: tabID)
         widths.removeValue(forKey: tabID)
+        tracked.removeValue(forKey: tabID)
+    }
+
+    private func setStatus(_ status: PageFitStatus, for id: TabID) {
+        if let slot = slots[id] {
+            if slot.status != status { slot.status = status }
+        } else {
+            slots[id] = PageFitStatusSlot(status)
+            missingStatusEpoch &+= 1
+        }
+    }
+
+    private func removeStatus(for id: TabID) {
+        slots.removeValue(forKey: id)?.isRemoved = true
     }
 
     // MARK: running
 
     private func start(_ tab: WebTab, recheck: Bool, settle: Duration?) {
+        tracked[tab.id] = TrackedTab(tab: tab)
         tasks[tab.id]?.cancel()
         tasks[tab.id] = Task { [weak self, weak tab] in
             guard let self, let tab else { return }
             if let settle {
                 try? await Task.sleep(for: settle)
-                if Task.isCancelled { return }
             }
+            // a run replaced or forgotten before it began must not put a status back.
+            if Task.isCancelled { return }
             await fit(tab)
             await fitRows(tab)
             // the camera wrap measures the fitted layout, so it follows every fit.
@@ -89,24 +155,24 @@ final class PageFitCoordinator {
     private func fit(_ tab: WebTab) async {
         let id = tab.id
         guard let url = tab.webView.url, let host = Self.host(of: url) else {
-            statuses.removeValue(forKey: id)
+            removeStatus(for: id)
             return
         }
         let hadStyle: Bool
-        if case .fitted = statuses[id] { hadStyle = true } else { hadStyle = false }
+        if case .fitted = slots[id]?.status { hadStyle = true } else { hadStyle = false }
 
         guard settings.isEnabled else {
-            statuses[id] = .disabled
+            setStatus(.disabled, for: id)
             if hadStyle { await unfit(tab) }
             return
         }
         guard !settings.showsOriginal(host: host) else {
-            statuses[id] = .original
+            setStatus(.original, for: id)
             await unfit(tab)
             return
         }
 
-        if !hadStyle { statuses[id] = .measuring }
+        if !hadStyle { setStatus(.measuring, for: id) }
         var result: PageFitProbeResult
         do {
             result = try await PageFitProbe.run(in: tab.webView)
@@ -124,33 +190,36 @@ final class PageFitCoordinator {
             return
         } catch {
             Self.logger.error("probe failed: \(error.localizedDescription, privacy: .public)")
-            if statuses[id] == .measuring { statuses[id] = .idle }
+            if slots[id]?.status == .measuring { setStatus(.idle, for: id) }
             return
         }
         guard isCurrent(tab, url: url) else { return }
         widths[id] = tab.webView.bounds.width
 
+        var contents: PageFitContents? = PageFitContents(result)
         guard result.needsFit else {
-            statuses[id] = .notNeeded
-            await inject(.empty, into: tab)
+            setStatus(.notNeeded, for: id)
+            await inject(.empty, into: tab, holding: contents)
             return
         }
 
         let wantsModel = settings.usesAppleIntelligence && PageFitIntelligence.isAvailable
         let key = PageFitCacheKey(url: url, host: host, result: result, appleIntelligence: wantsModel)
         if let hit = cache.outcome(for: key) {
-            await finish(tab, url: url, css: hit.css, usedAppleIntelligence: hit.usedAppleIntelligence)
+            await finish(tab, url: url, css: hit.css, holding: contents, usedAppleIntelligence: hit.usedAppleIntelligence)
             return
         }
 
         var css = PageFitFixer.css(for: result)
-        if !css.isEmpty { await inject(css, into: tab) }
+        if !css.isEmpty { contents = await inject(css, into: tab, holding: contents) }
         guard isCurrent(tab, url: url) else { return }
 
         var usedModel = false
         var modelFailed = false
         let indices = PageFitPlanner.candidateIndices(in: result)
         if wantsModel, !indices.isEmpty {
+            // the page can change while the model thinks, so what it holds is no longer known.
+            contents = nil
             if let rules = await PageFitPlanner.plan(for: result, indices: indices) {
                 css.append(PageFitValueValidator.css(for: rules, findings: result.findings))
                 usedModel = !rules.isEmpty
@@ -163,15 +232,16 @@ final class PageFitCoordinator {
         if !modelFailed {
             cache.store(PageFitOutcome(css: css, usedAppleIntelligence: usedModel), for: key)
         }
-        await finish(tab, url: url, css: css, usedAppleIntelligence: usedModel)
+        await finish(tab, url: url, css: css, holding: contents, usedAppleIntelligence: usedModel)
     }
 
-    private func finish(_ tab: WebTab, url: URL, css: PageFitCSS, usedAppleIntelligence: Bool) async {
-        await inject(css, into: tab)
+    private func finish(_ tab: WebTab, url: URL, css: PageFitCSS, holding contents: PageFitContents?, usedAppleIntelligence: Bool) async {
+        await inject(css, into: tab, holding: contents)
         guard isCurrent(tab, url: url) else { return }
-        statuses[tab.id] = css.isEmpty
-            ? .notNeeded
-            : .fitted(ruleCount: css.ruleCount, usedAppleIntelligence: usedAppleIntelligence)
+        setStatus(
+            css.isEmpty ? .notNeeded : .fitted(ruleCount: css.ruleCount, usedAppleIntelligence: usedAppleIntelligence),
+            for: tab.id
+        )
     }
 
     // a top row whose items overlap or overflow lets its text field narrow, in every layout and whether or not a
@@ -201,11 +271,17 @@ final class PageFitCoordinator {
         }
     }
 
-    private func inject(_ css: PageFitCSS, into tab: WebTab) async {
+    // skips the round trip when the document already holds this; returns what it holds afterwards, nil if unknown.
+    @discardableResult
+    private func inject(_ css: PageFitCSS, into tab: WebTab, holding contents: PageFitContents?) async -> PageFitContents? {
+        let wanted = PageFitContents(css)
+        guard wanted != contents else { return contents }
         do {
             try await PageFitProbe.inject(css, in: tab.webView)
+            return wanted
         } catch {
             Self.logger.error("inject failed: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 }

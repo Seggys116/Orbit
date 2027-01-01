@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import SwiftUI
+import WebKit
 @testable import Orbit
 
 @MainActor
@@ -43,6 +44,53 @@ final class WindowControllerResizeRegressionTests: XCTestCase {
         for _ in 0..<4 {
             window.layoutIfNeeded()
             window.displayIfNeeded()
+        }
+    }
+
+    func testNativePaneConcealsAndReusesTheWebPageInItsWindow() throws {
+        try WebKitLiveEngineHost.runLive {
+            let environment = AppEnvironment.demo
+            let tab = try XCTUnwrap(environment.activeTab)
+            let page = try await WebKitLiveEngineHost.makeContents()
+            environment._test_attachWebContents(page, for: tab.id)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.orderOut(nil)
+                window.contentView = nil
+                window.close()
+                environment._test_detachWebContents(for: tab.id)
+                page.close()
+            }
+            window.contentView = NSHostingView(rootView: ContentCardView().environment(environment))
+            window.orderFront(nil)
+
+            @MainActor func waitForVisibility(_ visible: Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while page.declaredVisibility != visible, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(page.declaredVisibility, visible)
+                XCTAssertTrue(page.view.window === window)
+                XCTAssertEqual(page.view.isHiddenOrHasHiddenAncestor, !visible)
+            }
+
+            try await waitForVisibility(true)
+            let host = try XCTUnwrap(page.view.superview)
+            let slot = try XCTUnwrap(host.superview as? PageSlotView)
+            XCTAssertTrue(window.makeFirstResponder(page.view))
+            environment.openNewTabPage()
+            try await waitForVisibility(false)
+            XCTAssertTrue(slot.isHidden)
+            XCTAssertFalse((window.firstResponder as? NSView)?.isDescendant(of: slot) == true)
+            XCTAssertTrue(WebContentsPresentation.shared.isUnclaimed(page))
+            environment.activateTab(tab.id)
+            try await waitForVisibility(true)
+            XCTAssertTrue(page.view.superview === host)
+            XCTAssertTrue(host.superview === slot)
         }
     }
 
@@ -214,5 +262,242 @@ final class WindowControllerResizeRegressionTests: XCTestCase {
             contentView, close — the way this file's tearDownWindow() does.
             """
         )
+    }
+}
+
+@MainActor
+final class WindowClickRecoveryTests: XCTestCase {
+
+    private final class Catcher: NSView, OrbitClickCatching {
+        private(set) var presses = 0
+        override func hitTest(_ point: NSPoint) -> NSView? { orbitContainsHitTestPoint(point) ? self : nil }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { presses += 1 }
+    }
+
+    // the class name is what marks it as a swiftui container that swallows the press
+    private final class NSHostingViewStandIn: NSView {
+        var dispatched: NSEvent.EventType?
+        override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { dispatched = (window as? OrbitPageWindow)?.dispatchingEventType }
+    }
+
+    private func mouseEvent(_ type: NSEvent.EventType, in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: NSPoint(x: 50, y: 50), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+    }
+
+    private func makeTree() -> (root: NSView, wrapper: NSView, catcher: Catcher) {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let wrapper = NSView(frame: root.bounds)
+        let catcher = Catcher(frame: root.bounds)
+        root.addSubview(wrapper)
+        wrapper.addSubview(catcher)
+        return (root, wrapper, catcher)
+    }
+
+    private let probe = NSPoint(x: 50, y: 50)
+
+    func test_recoveryFindsACatcherInAVisibleSubtree() {
+        let tree = makeTree()
+        XCTAssertTrue(OrbitWindowContentView.topmostClickCatcher(in: tree.root, atPointInWindow: probe) === tree.catcher)
+    }
+
+    func test_aPressSentToTheWindowIsRecoveredWhileTheLastDequeuedEventIsAPointerMove() throws {
+        let window = OrbitBorderlessWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let content = OrbitWindowContentView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let catcher = Catcher(frame: content.bounds)
+        content.addSubview(catcher)
+        content.addSubview(NSHostingViewStandIn(frame: content.bounds))
+        window.contentView = content
+        window.orderFront(nil)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        NSApp.postEvent(try mouseEvent(.mouseMoved, in: window), atStart: true)
+        _ = NSApp.nextEvent(matching: .mouseMoved, until: Date().addingTimeInterval(1), inMode: .default, dequeue: true)
+        XCTAssertEqual(NSApp.currentEvent?.type, .mouseMoved, "test precondition")
+
+        window.sendEvent(try mouseEvent(.leftMouseDown, in: window))
+
+        XCTAssertEqual(catcher.presses, 1)
+        XCTAssertNil(window.dispatchingEventType, "nothing is being dispatched once sendEvent returns")
+    }
+
+    func test_thePageWindowSaysWhichEventItIsDispatching() throws {
+        let window = OrbitBorderlessWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let view = NSHostingViewStandIn(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        window.contentView = view
+        window.orderFront(nil)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        window.sendEvent(try mouseEvent(.leftMouseDown, in: window))
+
+        XCTAssertEqual(view.dispatched, .leftMouseDown)
+    }
+
+    func test_aControlFadingInIsAlreadyClickable() {
+        let tree = makeTree()
+        tree.wrapper.alphaValue = 0.000_25
+        XCTAssertTrue(OrbitWindowContentView.topmostClickCatcher(in: tree.root, atPointInWindow: probe) === tree.catcher)
+    }
+
+    func test_recoverySkipsHiddenOrTransparentCatcher() {
+        let hidden = makeTree()
+        hidden.catcher.isHidden = true
+        XCTAssertNil(OrbitWindowContentView.topmostClickCatcher(in: hidden.root, atPointInWindow: probe))
+
+        let transparent = makeTree()
+        transparent.catcher.alphaValue = 0
+        XCTAssertNil(OrbitWindowContentView.topmostClickCatcher(in: transparent.root, atPointInWindow: probe))
+    }
+
+    func test_onlyPointerTravelAndScrollingSkipRecovery() {
+        for type: NSEvent.EventType in [.mouseMoved, .cursorUpdate, .scrollWheel] {
+            XCTAssertTrue(OrbitWindowContentView.skipsClickRecovery(during: type), "\(type.rawValue)")
+        }
+        for type: NSEvent.EventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .leftMouseUp] {
+            XCTAssertFalse(OrbitWindowContentView.skipsClickRecovery(during: type), "\(type.rawValue)")
+        }
+        XCTAssertFalse(OrbitWindowContentView.skipsClickRecovery(during: nil))
+    }
+
+    func test_theSwiftUIContainerAnswerIsStableAcrossRepeatedAsks() {
+        let plain = NSView()
+        let hosting = NSHostingView(rootView: EmptyView())
+        for _ in 0..<2 {
+            XCTAssertFalse(OrbitWindowContentView.isSwiftUIContainer(plain))
+            XCTAssertTrue(OrbitWindowContentView.isSwiftUIContainer(hosting))
+        }
+        XCTAssertFalse(OrbitWindowContentView.isSwiftUIContainer(nil))
+    }
+}
+
+@MainActor
+final class HoverCoordinatorTests: XCTestCase {
+
+    func test_monitorsExistOnlyWhileTheyHaveWorkToDo() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        window.contentView = content
+        let left = OrbitHoverTrackingNSView(frame: NSRect(x: 0, y: 0, width: 50, height: 50))
+        let right = OrbitHoverTrackingNSView(frame: NSRect(x: 100, y: 0, width: 50, height: 50))
+        content.addSubview(left)
+        content.addSubview(right)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let coordinator = OrbitHoverCoordinator()
+        XCTAssertFalse(coordinator.isMonitoringLocally)
+        coordinator.attach(left)
+        coordinator.attach(right)
+        XCTAssertTrue(coordinator.isMonitoringLocally)
+        XCTAssertFalse(coordinator.isMonitoringOtherApps)
+
+        coordinator.pointerMoved(in: window, to: NSPoint(x: 10, y: 10), isDrag: false)
+        XCTAssertTrue(left.isHovering)
+        XCTAssertFalse(right.isHovering)
+        XCTAssertTrue(coordinator.isMonitoringOtherApps)
+
+        coordinator.pointerMoved(in: nil, to: NSPoint(x: 10, y: 10), isDrag: false)
+        XCTAssertFalse(left.isHovering)
+        XCTAssertFalse(coordinator.isMonitoringOtherApps)
+
+        coordinator.pointerMoved(in: window, to: NSPoint(x: 110, y: 10), isDrag: false)
+        coordinator.pointerLeftApp()
+        XCTAssertFalse(right.isHovering)
+        XCTAssertFalse(coordinator.isMonitoringOtherApps)
+
+        right.isHidden = true
+        coordinator.pointerMoved(in: window, to: NSPoint(x: 110, y: 10), isDrag: false)
+        XCTAssertFalse(right.isHovering)
+
+        coordinator.detach(left)
+        coordinator.detach(right)
+        XCTAssertFalse(coordinator.isMonitoringLocally)
+    }
+}
+
+@MainActor
+final class ScrollerRetrofitScopeTests: XCTestCase {
+
+    private func makeScrollView(in parent: NSView) -> NSScrollView {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        parent.addSubview(scrollView)
+        scrollView.hasVerticalScroller = true
+        return scrollView
+    }
+
+    func test_aScrollViewInsideAWebViewIsLeftToWebKit() {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let nested = NSView(frame: webView.bounds)
+        webView.addSubview(nested)
+        let scrollView = makeScrollView(in: nested)
+
+        XCTAssertFalse(OrbitScrollerInstaller.apply(to: scrollView))
+        XCTAssertFalse(scrollView.verticalScroller is OrbitScroller)
+    }
+
+    private final class LinkedScrollView: NSScrollView {
+        var peer: NSScrollView?
+        var horizontalSwaps = 0
+
+        override var verticalScroller: NSScroller? {
+            get { super.verticalScroller }
+            set {
+                super.verticalScroller = newValue
+                if let peer { OrbitScrollerInstaller.apply(to: peer) }
+            }
+        }
+
+        override var horizontalScroller: NSScroller? {
+            get { super.horizontalScroller }
+            set {
+                super.horizontalScroller = newValue
+                horizontalSwaps += 1
+            }
+        }
+    }
+
+    func test_aRetrofitThatReachesAnotherScrollViewAndBackSwapsEachScrollerOnce() {
+        let outer = LinkedScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let inner = LinkedScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        for view in [outer, inner] {
+            view.hasVerticalScroller = true
+            view.hasHorizontalScroller = true
+            view.verticalScroller = NSScroller()
+            view.horizontalScroller = NSScroller()
+            view.horizontalSwaps = 0
+        }
+        outer.peer = inner
+        inner.peer = outer
+
+        OrbitScrollerInstaller.apply(to: outer)
+
+        XCTAssertEqual(outer.horizontalSwaps, 1)
+        XCTAssertEqual(inner.horizontalSwaps, 1)
+    }
+
+    func test_aChromeScrollViewStillGetsTheThinScroller() {
+        let scrollView = makeScrollView(in: NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100)))
+        OrbitScrollerInstaller.apply(to: scrollView)
+        XCTAssertTrue(scrollView.verticalScroller is OrbitScroller)
     }
 }

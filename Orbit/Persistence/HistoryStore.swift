@@ -53,6 +53,7 @@ public struct HistoryVisit: Sendable, Hashable {
 public actor HistoryStore {
 
     private let db: OpaquePointer
+    private var visitsSinceCheckpoint = 0
     private var statementCache: [String: OpaquePointer] = [:]
 
     // MARK: Init / teardown
@@ -184,83 +185,104 @@ public actor HistoryStore {
 
     /// `record(visit:)` that also returns the chrome.history row, so a caller that needs both does not query the row a second time.
     public func recordReportingRow(visit: HistoryVisit) throws -> RecordedVisit {
+        try recordingTransaction(count: 1) { try insert(visit) }
+    }
+
+    @discardableResult
+    public func record(visits: [HistoryVisit]) throws -> Int {
+        guard !visits.isEmpty else { return 0 }
+        return try recordingTransaction(count: visits.count) {
+            for visit in visits { _ = try insert(visit) }
+            return visits.count
+        }
+    }
+
+    private func recordingTransaction<Result>(count: Int, _ body: () throws -> Result) throws -> Result {
+        try transactionCommand("BEGIN IMMEDIATE;")
+        do {
+            let result = try body()
+            try transactionCommand("COMMIT;")
+            visitsSinceCheckpoint += count
+            if visitsSinceCheckpoint >= 32 {
+                checkpointPassive()
+                visitsSinceCheckpoint = 0
+            }
+            return result
+        } catch {
+            try? transactionCommand("ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func insert(_ visit: HistoryVisit) throws -> RecordedVisit {
         let urlString = visit.url.absoluteString
         let host = visit.url.host() ?? ""
         let time = visit.visitedAt.timeIntervalSince1970
 
-        try exec("BEGIN IMMEDIATE;")
-        do {
-            let upsert = try statement("""
-            INSERT INTO urls (url, title, host, visit_count, typed_count, last_visit_time, profile_id, space_id)
-            VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-            ON CONFLICT(url) DO UPDATE SET
-                title = CASE WHEN excluded.title = '' THEN urls.title ELSE excluded.title END,
-                host = excluded.host,
-                visit_count = urls.visit_count + 1,
-                typed_count = urls.typed_count + excluded.typed_count,
-                last_visit_time = excluded.last_visit_time,
-                profile_id = excluded.profile_id,
-                space_id = excluded.space_id
-            WHERE excluded.last_visit_time >= urls.last_visit_time OR urls.last_visit_time IS NULL;
-            """)
-            sqlite3_reset(upsert)
-            sqlite3_clear_bindings(upsert)
-            try bindText(upsert, 1, urlString)
-            try bindText(upsert, 2, visit.title)
-            try bindText(upsert, 3, host)
-            try bindInt(upsert, 4, visit.wasTyped ? 1 : 0)
-            try bindDouble(upsert, 5, time)
-            try bindText(upsert, 6, visit.profileID.uuidString)
-            try bindOptionalText(upsert, 7, visit.spaceID?.uuidString)
-            let stepResult = sqlite3_step(upsert)
-            guard stepResult == SQLITE_DONE else {
-                throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
-            }
-
-            let touchedRows = sqlite3_changes(db)
-            if touchedRows == 0 {
-                let bump = try statement("""
-                UPDATE urls SET
-                    visit_count = visit_count + 1,
-                    typed_count = typed_count + ?
-                WHERE url = ?;
-                """)
-                sqlite3_reset(bump)
-                sqlite3_clear_bindings(bump)
-                try bindInt(bump, 1, visit.wasTyped ? 1 : 0)
-                try bindText(bump, 2, urlString)
-                guard sqlite3_step(bump) == SQLITE_DONE else {
-                    throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
-                }
-            }
-
-            let urlID = try rowID(forURL: urlString)
-
-            let insertVisit = try statement("""
-            INSERT INTO visits (url_id, visit_time, was_typed, profile_id, space_id)
-            VALUES (?, ?, ?, ?, ?);
-            """)
-            sqlite3_reset(insertVisit)
-            sqlite3_clear_bindings(insertVisit)
-            try bindInt64(insertVisit, 1, urlID)
-            try bindDouble(insertVisit, 2, time)
-            try bindInt(insertVisit, 3, visit.wasTyped ? 1 : 0)
-            try bindText(insertVisit, 4, visit.profileID.uuidString)
-            try bindOptionalText(insertVisit, 5, visit.spaceID?.uuidString)
-            guard sqlite3_step(insertVisit) == SQLITE_DONE else {
-                throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
-            }
-
-            try exec("COMMIT;")
-        } catch {
-            try? exec("ROLLBACK;")
-            throw error
+        let upsert = try statement("""
+        INSERT INTO urls (url, title, host, visit_count, typed_count, last_visit_time, profile_id, space_id)
+        VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+        ON CONFLICT(url) DO UPDATE SET
+            title = CASE WHEN excluded.title = '' THEN urls.title ELSE excluded.title END,
+            host = excluded.host,
+            visit_count = urls.visit_count + 1,
+            typed_count = urls.typed_count + excluded.typed_count,
+            last_visit_time = excluded.last_visit_time,
+            profile_id = excluded.profile_id,
+            space_id = excluded.space_id
+        WHERE excluded.last_visit_time >= urls.last_visit_time OR urls.last_visit_time IS NULL;
+        """)
+        sqlite3_reset(upsert)
+        sqlite3_clear_bindings(upsert)
+        try bindText(upsert, 1, urlString)
+        try bindText(upsert, 2, visit.title)
+        try bindText(upsert, 3, host)
+        try bindInt(upsert, 4, visit.wasTyped ? 1 : 0)
+        try bindDouble(upsert, 5, time)
+        try bindText(upsert, 6, visit.profileID.uuidString)
+        try bindOptionalText(upsert, 7, visit.spaceID?.uuidString)
+        let stepResult = sqlite3_step(upsert)
+        guard stepResult == SQLITE_DONE else {
+            throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
         }
-        checkpointPassive()
+
+        let touchedRows = sqlite3_changes(db)
+        if touchedRows == 0 {
+            let bump = try statement("""
+            UPDATE urls SET
+                visit_count = visit_count + 1,
+                typed_count = typed_count + ?
+            WHERE url = ?;
+            """)
+            sqlite3_reset(bump)
+            sqlite3_clear_bindings(bump)
+            try bindInt(bump, 1, visit.wasTyped ? 1 : 0)
+            try bindText(bump, 2, urlString)
+            guard sqlite3_step(bump) == SQLITE_DONE else {
+                throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
+            }
+        }
 
         guard let recorded = try recordedVisit(forURL: urlString) else {
-            throw HistoryStoreError.invalidRow(reason: "Row for \(urlString) vanished immediately after upsert.")
+            throw HistoryStoreError.invalidRow(reason: "No urls row for \(urlString) after upsert.")
         }
+        let urlID = recorded.row.id
+
+        let insertVisit = try statement("""
+        INSERT INTO visits (url_id, visit_time, was_typed, profile_id, space_id)
+        VALUES (?, ?, ?, ?, ?);
+        """)
+        sqlite3_reset(insertVisit)
+        sqlite3_clear_bindings(insertVisit)
+        try bindInt64(insertVisit, 1, urlID)
+        try bindDouble(insertVisit, 2, time)
+        try bindInt(insertVisit, 3, visit.wasTyped ? 1 : 0)
+        try bindText(insertVisit, 4, visit.profileID.uuidString)
+        try bindOptionalText(insertVisit, 5, visit.spaceID?.uuidString)
+        guard sqlite3_step(insertVisit) == SQLITE_DONE else {
+            throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
+        }
+
         return recorded
     }
 
@@ -283,8 +305,10 @@ public actor HistoryStore {
             SELECT url, title, visit_count, typed_count, last_visit_time, profile_id, space_id, host
             FROM urls ORDER BY last_visit_time DESC LIMIT ?;
             """)
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
+            defer {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+            }
             try bindInt(stmt, 1, Int32(max(limit, 1) * 4))
             candidates = try readCandidates(stmt).map {
                 Candidate(entry: $0.entry, visitCount: $0.visitCount, typedCount: $0.typedCount, host: $0.host)
@@ -299,8 +323,10 @@ public actor HistoryStore {
             WHERE history_fts MATCH ?
             LIMIT ?;
             """)
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
+            defer {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+            }
             try bindText(stmt, 1, ftsQuery)
             try bindInt(stmt, 2, Int32(max(limit, 1) * 4))
             candidates = try readCandidates(stmt).map {
@@ -318,8 +344,10 @@ public actor HistoryStore {
                 WHERE \(clause)
                 ORDER BY last_visit_time DESC LIMIT ?;
                 """)
-                sqlite3_reset(likeStmt)
-                sqlite3_clear_bindings(likeStmt)
+                defer {
+                    sqlite3_reset(likeStmt)
+                    sqlite3_clear_bindings(likeStmt)
+                }
                 var index: Int32 = 1
                 for term in terms {
                     let pattern = "%\(Self.escapeLikePattern(term))%"
@@ -397,8 +425,10 @@ public actor HistoryStore {
         ORDER BY visits.visit_time DESC
         LIMIT ?;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
         try bindDouble(stmt, 1, dateRange.lowerBound.timeIntervalSince1970)
         try bindDouble(stmt, 2, dateRange.upperBound.timeIntervalSince1970)
         try bindInt(stmt, 3, Int32(max(limit, 1)))
@@ -452,8 +482,10 @@ public actor HistoryStore {
         ORDER BY last_visit_time DESC
         LIMIT ?;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
 
         var index: Int32 = 1
         try bindText(stmt, index, "%\(Self.escapeLikePattern(trimmed))%")
@@ -489,7 +521,7 @@ public actor HistoryStore {
     public func deleteEntries(forHost host: String, includingSubdomains: Bool = true) throws -> Int {
         let stmt: OpaquePointer
         if includingSubdomains {
-            stmt = try statement("DELETE FROM urls WHERE host = ? OR host LIKE ?;")
+            stmt = try statement("DELETE FROM urls WHERE host = ? OR host LIKE ? ESCAPE '\\';")
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             try bindText(stmt, 1, host)
@@ -509,7 +541,7 @@ public actor HistoryStore {
     }
 
     public func clear(since: Date? = nil) throws {
-        try exec("BEGIN IMMEDIATE;")
+        try transactionCommand("BEGIN IMMEDIATE;")
         do {
             if let since {
                 let deleteVisits = try statement("DELETE FROM visits WHERE visit_time >= ?;")
@@ -530,9 +562,9 @@ public actor HistoryStore {
                 try exec("DELETE FROM visits;")
                 try exec("DELETE FROM urls;")
             }
-            try exec("COMMIT;")
+            try transactionCommand("COMMIT;")
         } catch {
-            try? exec("ROLLBACK;")
+            try? transactionCommand("ROLLBACK;")
             throw error
         }
         checkpointPassive()
@@ -561,8 +593,10 @@ public actor HistoryStore {
         SELECT id, url, title, last_visit_time, visit_count, typed_count
         FROM urls WHERE url = ? LIMIT 1;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
         try bindText(stmt, 1, url.absoluteString)
         return try readURLRows(stmt).first
     }
@@ -588,8 +622,10 @@ public actor HistoryStore {
         ORDER BY urls.last_visit_time DESC
         LIMIT ?;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
 
         var index: Int32 = 1
         try bindDouble(stmt, index, start?.timeIntervalSince1970 ?? 0)
@@ -616,8 +652,10 @@ public actor HistoryStore {
         WHERE urls.url = ?
         ORDER BY visits.visit_time ASC, visits.id ASC;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
         try bindText(stmt, 1, url.absoluteString)
 
         var results: [HistoryVisitRow] = []
@@ -639,7 +677,7 @@ public actor HistoryStore {
     @discardableResult
     public func deleteVisits(in dateRange: ClosedRange<Date>) throws -> [URL] {
         var purged: [URL] = []
-        try exec("BEGIN IMMEDIATE;")
+        try transactionCommand("BEGIN IMMEDIATE;")
         do {
             let deleteVisits = try statement("DELETE FROM visits WHERE visit_time >= ? AND visit_time <= ?;")
             sqlite3_reset(deleteVisits)
@@ -658,7 +696,10 @@ public actor HistoryStore {
             """)
 
             let orphans = try statement("SELECT url FROM urls WHERE visit_count = 0;")
-            sqlite3_reset(orphans)
+            defer {
+                sqlite3_reset(orphans)
+                sqlite3_clear_bindings(orphans)
+            }
             while true {
                 let step = sqlite3_step(orphans)
                 if step == SQLITE_DONE { break }
@@ -669,9 +710,9 @@ public actor HistoryStore {
             }
 
             try exec("DELETE FROM urls WHERE visit_count = 0;")
-            try exec("COMMIT;")
+            try transactionCommand("COMMIT;")
         } catch {
-            try? exec("ROLLBACK;")
+            try? transactionCommand("ROLLBACK;")
             throw error
         }
         checkpointPassive()
@@ -704,14 +745,14 @@ public actor HistoryStore {
         SELECT id, url, title, last_visit_time, visit_count, typed_count, profile_id, space_id
         FROM urls WHERE url = ? LIMIT 1;
         """)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
-        try bindText(stmt, 1, urlString)
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
+        defer {
             sqlite3_reset(stmt)
-            return nil
+            sqlite3_clear_bindings(stmt)
         }
-        defer { sqlite3_reset(stmt) }
+        try bindText(stmt, 1, urlString)
+        let step = sqlite3_step(stmt)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else { throw HistoryStoreError.sqlFailed(reason: lastErrorMessage()) }
         guard let storedURL = columnText(stmt, 1), let url = URL(string: storedURL),
               let profileID = UUID(uuidString: columnText(stmt, 6) ?? "") else { return nil }
         let title = columnText(stmt, 2) ?? ""
@@ -736,20 +777,6 @@ public actor HistoryStore {
             typedCount: typedCount
         )
         return RecordedVisit(entry: entry, row: row)
-    }
-
-    private func rowID(forURL urlString: String) throws -> Int64 {
-        let stmt = try statement("SELECT id FROM urls WHERE url = ? LIMIT 1;")
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
-        try bindText(stmt, 1, urlString)
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
-            sqlite3_reset(stmt)
-            throw HistoryStoreError.invalidRow(reason: "No urls row for \(urlString) after upsert.")
-        }
-        let id = sqlite3_column_int64(stmt, 0)
-        sqlite3_reset(stmt)
-        return id
     }
 
     private func readCandidates(_ stmt: OpaquePointer) throws -> [(entry: HistoryEntry, visitCount: Int, typedCount: Int, host: String)] {
@@ -785,6 +812,14 @@ public actor HistoryStore {
 
     private func exec(_ sql: String) throws {
         if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+            throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
+        }
+    }
+
+    private func transactionCommand(_ sql: String) throws {
+        let stmt = try statement(sql)
+        defer { sqlite3_reset(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw HistoryStoreError.sqlFailed(reason: lastErrorMessage())
         }
     }

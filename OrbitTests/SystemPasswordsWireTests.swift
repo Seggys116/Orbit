@@ -377,6 +377,120 @@ final class SystemPasswordsMessagesTests: XCTestCase {
     }
 }
 
+final class SystemPasswordsCancellationTests: XCTestCase {
+    func testCancelledRequestsOnlyDiscardDistinguishableLateReplies() throws {
+        // the hostless target links the wire types but omits the actor. exercise its real source in one swift invocation.
+        let features = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Orbit/Features")
+        let sources = [
+            "Passwords/PublicSuffixData", "Passwords/PublicSuffixList", "Passwords/PasswordAutofillLogic",
+            "SystemPasswords/SRPBigUInt", "SystemPasswords/SRPClient", "SystemPasswords/SystemPasswordsHelperLocator",
+            "SystemPasswords/SystemPasswordsProtocol", "SystemPasswords/SystemPasswordsTransport",
+            "SystemPasswords/SystemPasswordsWire", "SystemPasswords/SystemPasswordsSession",
+        ]
+        let source = try sources.map {
+            try String(contentsOf: features.appendingPathComponent($0 + ".swift"), encoding: .utf8)
+        }.joined(separator: "\n")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["swift", "-default-isolation=MainActor", "-"]
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: Data((source + "\n" + Self.probe).utf8))
+        try input.fileHandleForWriting.close()
+        let diagnostics = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, diagnostics)
+        XCTAssertTrue(diagnostics.contains("session checks passed"), diagnostics)
+    }
+
+    private static let probe = """
+    extension SystemPasswordsSession {
+        func exercise() async throws {
+            let pipe = SystemPasswordsTransport(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [])
+            try pipe.launch()
+            defer { pipe.close() }
+            transport = pipe
+            let cipher = try SystemPasswordsCipher(sessionKey: Array(0..<16))
+            channel = Channel(transactionID: "test", cipher: cipher)
+
+            func reply(_ command: SystemPasswordsCommand, _ body: [String: Any]) throws {
+                let sealed = try cipher.seal(JSONSerialization.data(withJSONObject: body), layout: .helperToClient)
+                let smsg = ["TID": "test", "SDATA": capabilities.encoding.encode(Array(sealed), hexPrefix: false)]
+                receive(try JSONSerialization.data(withJSONObject: ["cmd": command.rawValue, "payload": ["SMSG": smsg]]))
+            }
+            func ready() async throws {
+                let deadline = ContinuousClock.now + .seconds(2)
+                while waiter == nil {
+                    guard ContinuousClock.now < deadline else { throw SystemPasswordsError.timedOut }
+                    await Task.yield()
+                }
+            }
+            func cancel<T>(_ task: Task<T, Error>) async throws {
+                try await ready()
+                task.cancel()
+                guard case .failure(SystemPasswordsError.cancelled) = await task.result else {
+                    throw SystemPasswordsError.protocolFailure("expected cancellation")
+                }
+            }
+
+            let first = Task { try await self.password(username: "alice", host: "github.com") }
+            try await ready()
+            try reply(.getPasswordForLoginName, ["USR": "alice", "PWD": SystemPasswordsMessages.passwordNotIncluded])
+            try await cancel(first)
+            let retry = Task { try await self.password(username: "alice", host: "github.com") }
+            try await ready()
+            try reply(.getPasswordForLoginName, ["USR": "alice", "PWD": "fresh"])
+            guard waiter == nil, try await retry.value == "fresh" else {
+                throw SystemPasswordsError.protocolFailure("lost the retry after cancelled authentication")
+            }
+
+            try await cancel(Task { try await self.save(username: "alice", password: "new", host: "example.com") })
+            let logins = Task { try await self.logins(host: "example.com") }
+            try await ready()
+            try reply(.getLoginNamesForURL, ["STATUS": SystemPasswordsStatus.noResults.rawValue])
+            guard waiter == nil, try await logins.value.isEmpty else {
+                throw SystemPasswordsError.protocolFailure("lost noResults after cancelled save")
+            }
+
+            try await cancel(Task { try await self.password(username: "alice", host: "github.com") })
+            try reply(.getPasswordForLoginName, ["USR": "alice", "PWD": "late"])
+            guard inbox.isEmpty else { throw SystemPasswordsError.protocolFailure("idle reply entered inbox") }
+
+            try await cancel(Task { try await self.password(username: "alice", host: "github.com") })
+            let bob = Task { try await self.password(username: "bob", host: "github.com") }
+            try await ready()
+            try reply(.getPasswordForLoginName, ["USR": "alice", "PWD": "late"])
+            guard waiter != nil else { throw SystemPasswordsError.protocolFailure("accepted another account") }
+            try reply(.getPasswordForLoginName, ["USR": "bob", "PWD": "current"])
+            guard waiter == nil, try await bob.value == "current" else {
+                throw SystemPasswordsError.protocolFailure("lost the current account")
+            }
+
+            try await cancel(Task { try await self.password(username: "alice", host: "github.com") })
+            let unnamed = Task { try await self.password(username: "bob", host: "github.com") }
+            try await ready()
+            try reply(.getPasswordForLoginName, ["PWD": "unnamed"])
+            guard waiter == nil, try await unnamed.value == "unnamed" else {
+                throw SystemPasswordsError.protocolFailure("discarded an ambiguous reply")
+            }
+        }
+    }
+    do {
+        try await SystemPasswordsSession().exercise()
+        print("session checks passed")
+    } catch {
+        print(error)
+        exit(1)
+    }
+    """
+}
+
 final class SystemPasswordPolicyTests: XCTestCase {
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)

@@ -6,8 +6,9 @@ import WebKit
 final class PageParking {
     static let shared = PageParking()
 
-    static let capacity = 3
-    static let grace: Duration = .seconds(5)
+    // devices below 8 gb keep the tighter park limit to avoid webcontent jetsam
+    static let capacity = ProcessInfo.processInfo.physicalMemory >= 7 * 1024 * 1024 * 1024 ? 6 : 3
+    static let grace: Duration = .seconds(15)
 
     private struct Entry {
         weak var tab: WebTab?
@@ -31,7 +32,7 @@ final class PageParking {
             webView.autoresizingMask = []
             lot.addSubview(webView)
             webView.frame = CGRect(origin: .zero, size: size)
-            if !wasInWindow {
+            if !wasInWindow, tab.state.hasDrawnFirstFrame {
                 tab.state.needsRepaint = true
                 tab.awaitRepaint()
             }
@@ -57,7 +58,7 @@ final class PageParking {
         guard let entry = entries[id] else { return }
         didUnpark(id)
         guard let tab = entry.tab, tab.webView.superview is PageParkingView else { return }
-        tab.state.needsRepaint = true
+        tab.state.needsRepaint = tab.state.hasDrawnFirstFrame
         tab.webView.removeFromSuperview()
     }
 

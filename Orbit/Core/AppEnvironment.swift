@@ -10,6 +10,8 @@ import WebKit
 final class AppEnvironment {
 
     static let shared = AppEnvironment()
+    // lets a caller reach shared only when something else has already built it
+    private static weak var createdShared: AppEnvironment?
 
     // Deliberately a factory, not static let: a single shared instance would
     // let one test's leftover mutations become the next test's starting
@@ -256,7 +258,7 @@ final class AppEnvironment {
 
     // MARK: - Extension points for the Features agent
 
-    let extensionPoints = UIExtensionPoints()
+    @ObservationIgnored private(set) var extensionPoints = UIExtensionPoints()
 
     // MARK: - Sidebar UI state
 
@@ -418,6 +420,7 @@ final class AppEnvironment {
             historyStore: (try? HistoryStore()),
             syncsWithICloud: true
         )
+        AppEnvironment.createdShared = self
     }
 
     private init(
@@ -581,6 +584,7 @@ final class AppEnvironment {
 
     // Safe to call more than once, and safe on AppEnvironment.shared — never touches the engine, stores, or document.
     func disposeWindowSession() {
+        cancelDeferredNativePages()
         for tabID in Array(webContents.keys) {
             releaseWebContents(for: tabID, windowClosing: true)
         }
@@ -633,6 +637,8 @@ final class AppEnvironment {
         currentFindResult = .none
         windowActiveSpaceID = nil
         windowActiveTabBySpace.removeAll()
+        // only a window's own environment ends here; shared lives on and keeps what was installed into it
+        if engineProvider != nil { extensionPoints = UIExtensionPoints() }
     }
 
     // Cmd+T in an Incognito window must open a tab in that window's own
@@ -728,6 +734,7 @@ final class AppEnvironment {
         // environment closing its window must not take the whole process's
         // renderer down with it. `disposeWindowSession()` is that path.
         guard engineProvider == nil else { return true }
+        cancelDeferredNativePages()
         stopBackgroundTabRendererPolicy()
         let finished = ownEngine?.shutdown() ?? true
         ownEngine = nil
@@ -1156,6 +1163,7 @@ final class AppEnvironment {
     func prefetchRenderer(for id: TabID) {
         guard webContents[id] == nil,
               let tab = store.tab(id), tab.section != .archived,
+              !OrbitScheme.parse(tab.url).isNative,
               otherEnvironmentDisplaying(id) == nil else { return }
         materializeWebContents(for: id, url: tab.url, isWake: true)
     }
@@ -1227,10 +1235,12 @@ final class AppEnvironment {
 
     // MARK: - Bookmarked (pinned) rows that are also open tabs
 
-    // Reads webContents, not Tab.isUnloaded — that flag is untrustworthy
-    // immediately after a relaunch or Restore Data restore, when no tab has a
-    // renderer yet. webContents is the thing that actually knows.
-    func isTabOpen(_ id: TabID) -> Bool { webContents[id].map { !isWarmed($0) } ?? false }
+    func isTabOpen(_ id: TabID) -> Bool {
+        if let contents = webContents[id] { return !isWarmed(contents) }
+        // only native documents can be open without a renderer, including after a relaunch
+        guard let tab = store.tab(id), tab.section != .archived, !tab.isUnloaded else { return false }
+        return OrbitScheme.parse(tab.url).isNative
+    }
 
     /// The active tab id the closing verbs below compare against: this window's own selection when independent, the document's otherwise.
     private func activeTabIDForSuccession(in spaceID: SpaceID) -> TabID? {
@@ -1417,7 +1427,10 @@ final class AppEnvironment {
     private static let engineUnavailableRetryLimit = 6
 
     /// `isWake` is a page coming back for a tab that already existed (after its renderer was let go, at launch, or when a pane shows it): it is not a new visit, and its saved session, if any, is restored in place of loading the last address.
-    func materializeWebContents(for tabID: TabID, url: URL, retryCount: Int = 0, isWake: Bool = false, restoresSession: Bool = true) {
+    func materializeWebContents(
+        for tabID: TabID, url: URL, retryCount: Int = 0, isWake: Bool = false,
+        restoresSession: Bool = true, defersNativePage: Bool = true
+    ) {
         guard webContents[tabID] == nil else { return }
 
         // The tab's page may already be live in another window (it was last used there). Moving that page here keeps its
@@ -1426,6 +1439,16 @@ final class AppEnvironment {
             adoptWebContents(for: tabID, from: holder)
             return
         }
+
+        // the native surface is on screen at once; its web view follows a frame later
+        let isNative = OrbitScheme.parse(url).isNative
+        if isNative, defersNativePage {
+            store.setRendererLive(tabID, true)
+            if activeTabID == tabID { LaunchGate.shared.pageDidCommit() }
+            deferNativePage(for: tabID, url: url, isWake: isWake, restoresSession: restoresSession)
+            return
+        }
+        deferredNativePages.removeValue(forKey: tabID)?.task.cancel()
 
         #if DEBUG
         if let factory = _test_webContentsFactory {
@@ -1480,7 +1503,10 @@ final class AppEnvironment {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: delayNanoseconds)
                     guard let self, self.state.tabs[tabID] != nil else { return }
-                    self.materializeWebContents(for: tabID, url: url, retryCount: retryCount + 1, isWake: isWake, restoresSession: restoresSession)
+                    self.materializeWebContents(
+                        for: tabID, url: url, retryCount: retryCount + 1, isWake: isWake,
+                        restoresSession: restoresSession, defersNativePage: false
+                    )
                 }
                 return
             }
@@ -1499,11 +1525,12 @@ final class AppEnvironment {
         BoostRuntime.shared.prepareSession(session, env: self)
         SiteDarkModeRuntime.shared.prepareSession(session, env: self)
         if isWake { quietLoadTabIDs.insert(tabID) }
+        if isNative, contents is WebKitWebContents { unfinishedNativePages.insert(tabID) }
         if isWake, restoresSession, let saved = releasedSessionStates.removeValue(forKey: tabID), contents.restoreSessionState(saved.data) {
             if saved.needsReload(at: Date()) { (contents as? WebKitWebContents)?.reloadOnceRestored() }
             // The page and its whole back/forward list are back as they were; loading the last address instead would start a one-entry list.
             releasedSessionOrder.removeAll { $0 == tabID }
-        } else if let hold = firstLoadHold {
+        } else if let hold = firstLoadHold, !isNative {
             loadOnceCachedRulesLand(contents, tabID: tabID, url: url, hold: hold)
         } else {
             contents.load(url)
@@ -1528,6 +1555,62 @@ final class AppEnvironment {
         }
     }
 
+    // MARK: - Native pages
+
+    private struct DeferredNativePage {
+        var url: URL
+        var isWake: Bool
+        var restoresSession: Bool
+        var task: Task<Void, Never>
+    }
+
+    private static let nativePageDelay: Duration = .milliseconds(20)
+    @ObservationIgnored private var deferredNativePages: [TabID: DeferredNativePage] = [:]
+    // native pages still loading, and the address asked for meanwhile
+    @ObservationIgnored var unfinishedNativePages: Set<TabID> = []
+    @ObservationIgnored var loadsAwaitingNativePage: [TabID: URL] = [:]
+
+    private func deferNativePage(for tabID: TabID, url: URL, isWake: Bool, restoresSession: Bool) {
+        guard deferredNativePages[tabID] == nil else { return }
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.nativePageDelay)
+            guard !Task.isCancelled else { return }
+            self?.materializeDeferredNativePage(tabID)
+        }
+        deferredNativePages[tabID] = DeferredNativePage(url: url, isWake: isWake, restoresSession: restoresSession, task: task)
+    }
+
+    /// For a caller that needs the page now. Does nothing unless one is still owed.
+    func materializeDeferredNativePage(_ tabID: TabID) {
+        guard let page = deferredNativePages.removeValue(forKey: tabID) else { return }
+        page.task.cancel()
+        guard let tab = store.tab(tabID), tab.section != .archived, !tab.isUnloaded else { return }
+        materializeWebContents(
+            for: tabID, url: page.url, isWake: page.isWake, restoresSession: page.restoresSession,
+            defersNativePage: false
+        )
+    }
+
+    func adoptDeferredNativePage(_ tabID: TabID, from source: AppEnvironment) {
+        guard let page = source.deferredNativePages.removeValue(forKey: tabID) else { return }
+        page.task.cancel()
+        deferNativePage(for: tabID, url: page.url, isWake: page.isWake, restoresSession: page.restoresSession)
+    }
+
+    private func cancelDeferredNativePages() {
+        for page in deferredNativePages.values { page.task.cancel() }
+        deferredNativePages.removeAll()
+    }
+
+    /// The native page is in the back list now, so the address asked for meanwhile can follow it.
+    @discardableResult
+    func nativePageDidFinish(_ tabID: TabID, in contents: any WebContents) -> Bool {
+        unfinishedNativePages.remove(tabID)
+        guard let destination = loadsAwaitingNativePage.removeValue(forKey: tabID) else { return false }
+        contents.load(destination)
+        return true
+    }
+
     // Holds the launch's first navigation until the cached rules are installed, so the page's first requests are
     // already filtered, but never longer than the cap. A navigation issued meanwhile through loadInTab bumps
     // navigationGeneration and wins; a released or replaced tab drops the load.
@@ -1550,6 +1633,8 @@ final class AppEnvironment {
     }
 
     private func loadInTab(_ tabID: TabID, url: URL, retryingFirstLoad: Bool) {
+        // the native page goes in first, so it stays behind the new address in the back list
+        materializeDeferredNativePage(tabID)
         pendingDownloadDiscards.removeValue(forKey: tabID)
         if !retryingFirstLoad || initialDownloadActions[tabID] == nil {
             initialDownloadActions[tabID] = store.tab(tabID).map(NewTabPageModel.isNewTabPage) == true ? .restoreNewTab : nil
@@ -1565,7 +1650,7 @@ final class AppEnvironment {
         if var tab = state.tabs[tabID], tab.url != url {
             let isBlankPane: Bool
             if case .newTab = OrbitScheme.parse(tab.url) { isBlankPane = true } else { isBlankPane = false }
-            if isBlankPane || webContents[tabID] == nil {
+            if isBlankPane || webContents[tabID] == nil || loadsAwaitingNativePage[tabID] != nil {
                 tab.url = url
                 state.tabs[tabID] = tab
             }
@@ -1575,6 +1660,12 @@ final class AppEnvironment {
             materializeWebContents(for: tabID, url: url)
             return
         }
+        // a second load now would cancel the native page before it reaches the back list
+        if unfinishedNativePages.contains(tabID), webContents[tabID]?.navigationState.isLoading == true {
+            loadsAwaitingNativePage[tabID] = url
+            return
+        }
+        loadsAwaitingNativePage.removeValue(forKey: tabID)
         // Deliberately still this exact optional chain after the generation
         // bump — a test asserts that ordering by reading this function's
         // source text, so rewriting the call shape would silently retire the guard.
@@ -1801,9 +1892,11 @@ final class AppEnvironment {
     // processRoot is included explicitly and de-duplicated by identity: it
     // is not one of the open windows' environments when every browser window
     // is closed and only a Library or Settings window is up.
+    // appearance is observed before the root is chosen, so asking must not build shared
     static func applyContentAppearanceEverywhere() {
         var seen: [AppEnvironment] = []
-        for environment in [processRoot] + OrbitWindowController.openEnvironments
+        let existingRoot = [explicitProcessRoot ?? createdShared].compactMap { $0 }
+        for environment in existingRoot + OrbitWindowController.openEnvironments
         where !seen.contains(where: { $0 === environment }) {
             seen.append(environment)
             environment.applyContentAppearanceToLiveTabs()
@@ -1818,9 +1911,14 @@ final class AppEnvironment {
         initialDownloadActions.removeValue(forKey: tabID)
         pendingDownloadDiscards.removeValue(forKey: tabID)
         downloadIDByTab.removeValue(forKey: tabID)
+        deferredNativePages.removeValue(forKey: tabID)?.task.cancel()
+        unfinishedNativePages.remove(tabID)
+        loadsAwaitingNativePage.removeValue(forKey: tabID)
         if !keepingSessionState { forgetSessionState(for: tabID) }
         ReaderCoordinator.shared.tabDidRelease(tabID)
         DarkModeRevealCenter.shared.discard(tabID)
+        // an answer still on its way describes the page being released
+        unsavedInputCheckGeneration.removeValue(forKey: tabID)
         if webContents[tabID] == nil {
             for holder in otherEnvironmentsHoldingPage(tabID) {
                 holder.releaseWebContents(for: tabID, destroyRenderer: destroyRenderer, keepingSessionState: keepingSessionState)
@@ -1838,6 +1936,7 @@ final class AppEnvironment {
         // Must run before .close() destroys the native WebContents: OrbitTabRegistry's contract
         // (orbit_tab_registry.h's OrbitTabInfo) requires OrbitTabsRemoved first, or its raw_ptr dangles.
         let wasRegistered = webContents[tabID] is WebKitWebContents
+        let releasedContentsID = webContents[tabID]?.id
         // Also on the path that leaves the view alive for a moment: a floating window must not wait for it.
         (webContents[tabID] as? WebKitWebContents)?.endPictureInPictureForClose()
         if windowClosing, let contents = webContents[tabID] as? WebKitWebContents {
@@ -1857,6 +1956,7 @@ final class AppEnvironment {
             webContents[tabID]?.close()
         }
         detachWebContents(for: tabID)
+        if let releasedContentsID { LinkHoverStatus.shared.forget(contentsID: releasedContentsID) }
         // After the removal, so the closing tab no longer takes an index off
         // everything that followed it in the strip.
         if wasRegistered {
@@ -1949,7 +2049,8 @@ final class AppEnvironment {
 
     // tabs whose page held something typed or chosen when they were left, and the ones still being looked at; see AppEnvironment+UnsavedInput
     @ObservationIgnored var tabsHoldingUnsavedInput: Set<TabID> = []
-    @ObservationIgnored var unsavedInputChecksInFlight: Set<TabID> = []
+    @ObservationIgnored var unsavedInputCheckGeneration: [TabID: UInt64] = [:]
+    @ObservationIgnored var lastUnsavedInputCheck: UInt64 = 0
 
     // Root's copy only. Renderers a pane has put on screen: only those have a picture worth keeping on release.
     @ObservationIgnored private var shownRendererIDs: Set<UUID> = []

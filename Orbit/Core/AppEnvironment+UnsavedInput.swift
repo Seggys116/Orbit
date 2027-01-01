@@ -4,18 +4,20 @@ import Foundation
 extension AppEnvironment {
 
     var rendererPolicyUnsavedInputTabIDs: Set<TabID> {
-        tabsHoldingUnsavedInput.union(unsavedInputChecksInFlight)
+        tabsHoldingUnsavedInput.union(unsavedInputCheckGeneration.keys)
     }
 
     // held until the page answers, so the release the same tab switch can trigger never beats the check
     func checkForUnsavedInput(in tabID: TabID) {
         guard let contents = webContents[tabID], !contents.isClosed else { return }
-        unsavedInputChecksInFlight.insert(tabID)
+        lastUnsavedInputCheck &+= 1
+        let generation = lastUnsavedInputCheck
+        unsavedInputCheckGeneration[tabID] = generation
         Task { @MainActor [weak self, weak contents] in
             var holds = false
             if let contents { holds = await Self.pageHoldsUnsavedInput(contents) }
-            guard let self else { return }
-            unsavedInputChecksInFlight.remove(tabID)
+            guard let self, unsavedInputCheckGeneration[tabID] == generation else { return }
+            unsavedInputCheckGeneration.removeValue(forKey: tabID)
             if holds { tabsHoldingUnsavedInput.insert(tabID) } else { tabsHoldingUnsavedInput.remove(tabID) }
         }
     }

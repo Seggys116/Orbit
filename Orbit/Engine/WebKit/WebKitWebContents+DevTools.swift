@@ -82,6 +82,8 @@ private final class InspectorDockSession {
     var commanded: DevToolsDockSide?
     var stopped = false
     var applyingLayout = false
+    var frontendLoad: NSKeyValueObservation?
+    weak var observedFrontend: WKWebView?
 
     init(requested: DevToolsDockSide) { self.requested = requested }
 }
@@ -91,13 +93,20 @@ private enum InspectorDockSteering {
     static var sessions: [ObjectIdentifier: InspectorDockSession] = [:]
     static var windows: [ObjectIdentifier: NSWindow] = [:]
     static var windowWatch: [NSObjectProtocol] = []
+    static var activeInspectorCount: Int { sessions.count }
+
+    static func stopWindowWatchIfIdle() {
+        guard activeInspectorCount == 0 else { return }
+        for observer in windowWatch { NotificationCenter.default.removeObserver(observer) }
+        windowWatch.removeAll()
+    }
     static var reparentScheduled: Set<ObjectIdentifier> = []
     static var concealing: Set<ObjectIdentifier> = []
     static var closedFrontendWatch: [ObjectIdentifier: [NSKeyValueObservation]] = [:]
 
     /// Installed before Developer Tools can open, so the window can be hidden inside WebKit's `makeKeyAndOrderFront` before AppKit paints it.
     static func installWindowWatch() {
-        guard windowWatch.isEmpty else { return }
+        guard activeInspectorCount > 0, windowWatch.isEmpty else { return }
         let names: [Notification.Name] = [
             NSWindow.didBecomeKeyNotification,
             NSWindow.didBecomeMainNotification,
@@ -116,8 +125,6 @@ extension WebKitWebContents: InspectorDockableContents {
 
 
     func embedForInspectorDocking(in container: NSView) {
-        // Must precede any inspector: show() orders WebKit's window front and this watch has to undo it before drawing.
-        InspectorDockSteering.installWindowWatch()
         // A pane owns the page now. The undocked-host watch would pull it back out of this container.
         stopUndockedPageHostWatch()
         inspectorReparentLock = false
@@ -150,7 +157,8 @@ extension WebKitWebContents: InspectorDockableContents {
             MainActor.assumeIsolated { self?.relayoutDockedInspector() }
         }
 
-        if !inspectorCloseSuppressed, developerToolsAreOpen(), let session = dockSession, !session.stopped, session.requested != .undocked {
+        if !inspectorCloseSuppressed, let session = dockSession, !session.stopped, developerToolsAreOpen(), session.requested != .undocked {
+            resumeDockSteering(session)
             reparentDockedInspectorIfNeeded()
             relayoutDockedInspector()
         }
@@ -280,7 +288,6 @@ extension WebKitWebContents: InspectorDockableContents {
 
     /// `show()` has already ordered a separate window front; hide it and move the inspector into the pane before returning to the click.
     func applyDeveloperToolsDock(_ inspector: NSObject) {
-        InspectorDockSteering.installWindowWatch()
         let side = DevToolsDockPreference.current
         steerDock(side)
         guard side != .undocked else { return }
@@ -300,42 +307,67 @@ extension WebKitWebContents: InspectorDockableContents {
         DevToolsDockPreference.current = side
         session.requested = side
         session.commanded = nil
+        resumeDockSteering(session)
     }
 
     private var dockSession: InspectorDockSession? {
         InspectorDockSteering.sessions[ObjectIdentifier(self)]
     }
 
-    private func steerDock(_ side: DevToolsDockSide) {
+    func beginDockSteering() {
+        // the inspector's own close button tells nobody, so a reopen drops what the last one left
+        if dockSession != nil, !developerToolsAreOpen() { stopDockSteering() }
+        ensureDockSession()
+    }
+
+    private func ensureDockSession() {
+        guard dockSession == nil else { return }
         let key = ObjectIdentifier(self)
-        if let session = InspectorDockSteering.sessions[key], !session.stopped {
-            session.requested = side
-            session.commanded = nil
-            return
-        }
-        let session = InspectorDockSession(requested: side)
-        InspectorDockSteering.sessions[key] = session
+        InspectorDockSteering.closedFrontendWatch[key] = nil
+        InspectorDockSteering.sessions[key] = InspectorDockSession(requested: DevToolsDockPreference.current)
+        InspectorDockSteering.installWindowWatch()
+    }
+
+    private func steerDock(_ side: DevToolsDockSide) {
+        ensureDockSession()
+        guard let session = dockSession else { return }
+        session.requested = side
+        session.commanded = nil
+        resumeDockSteering(session)
+    }
+
+    private func resumeDockSteering(_ session: InspectorDockSession) {
+        guard !session.stopped, session.task == nil, !isClosed else { return }
         session.task = Task { @MainActor [weak self] in
+            defer { session.task = nil }
             await self?.runDockSteering(session)
         }
     }
 
-    private func stopDockSteering() {
+    func stopDockSteering() {
+        stopObservingInspectorWindowClose()
         let key = ObjectIdentifier(self)
+        InspectorDockSteering.closedFrontendWatch[key] = nil
+        InspectorDockSteering.windows[key] = nil
         guard let session = InspectorDockSteering.sessions.removeValue(forKey: key) else { return }
         session.stopped = true
+        session.frontendLoad = nil
         session.task?.cancel()
+        InspectorDockSteering.stopWindowWatchIfIdle()
     }
 
     private func runDockSteering(_ session: InspectorDockSession) async {
+        var settled = 0
         var seenOpen = false
-        while !session.stopped, !Task.isCancelled, !isClosed {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !session.stopped, !Task.isCancelled, !isClosed, ContinuousClock.now < deadline {
             if developerToolsAreOpen() {
                 seenOpen = true
                 // Before any await: the window WebKit ordered front during `show()` is still on screen.
                 embedInspectorBesideThePage()
             } else if seenOpen {
-                break
+                stopDockSteering()
+                return
             } else {
                 try? await Task.sleep(for: .milliseconds(80))
                 continue
@@ -345,16 +377,39 @@ extension WebKitWebContents: InspectorDockableContents {
                 await installDockHookIfNeeded(session)
                 await absorbFrontendDockRequest(session)
                 await applyDockSide(session)
+                let ready = session.requested == .undocked ? !isDeveloperToolsDocked :
+                    isDeveloperToolsDocked && session.commanded == session.requested
+                settled = ready && session.hooked && session.wrapReady ? settled + 1 : 0
             } else {
                 hostUndockedFrontendInWindow()
+                settled = inspectorFrontendWebView?.window != nil ? settled + 1 : 0
             }
+            if settled >= 3 { return }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        if dockSession === session { InspectorDockSteering.sessions[ObjectIdentifier(self)] = nil }
+        if !seenOpen, dockSession === session { stopDockSteering() }
     }
 
     private func installDockHookIfNeeded(_ session: InspectorDockSession) async {
         guard let frontend = developerToolsFrontend else { return }
+        if session.observedFrontend !== frontend.webView {
+            // a new frontend boots asking for its own side, which must not be stored as the person's choice
+            session.requested = DevToolsDockPreference.current
+            session.hooked = false
+            session.wrapReady = false
+            session.commanded = nil
+            session.observedFrontend = frontend.webView
+            session.frontendLoad = frontend.webView.observe(\.isLoading, options: [.new]) { [weak self, weak session] _, change in
+                guard change.newValue == false else { return }
+                MainActor.assumeIsolated {
+                    guard let self, let session, !session.stopped else { return }
+                    session.wrapReady = false
+                    session.hooked = false
+                    session.commanded = nil
+                    self.resumeDockSteering(session)
+                }
+            }
+        }
         installDockSideRelay(on: frontend.webView)
         // Wrap is rechecked every pass since the page reloads; `__orbitSuppressDockEcho` keeps Orbit's own command from reading as a click.
         let sideLiteral = JavaScriptLiteral.string(session.requested.rawValue)
@@ -552,7 +607,9 @@ extension WebKitWebContents: InspectorDockableContents {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 InspectorDockSteering.reparentScheduled.remove(key)
-                self?.embedInspectorBesideThePage()
+                guard let self, let session = self.dockSession else { return }
+                self.embedInspectorBesideThePage()
+                self.resumeDockSteering(session)
             }
         }
     }
@@ -649,7 +706,7 @@ extension WebKitWebContents: InspectorDockableContents {
     }
 
     func relayoutDockedInspector() {
-        guard !isClosed, developerToolsAreOpen(), canDockInspector, let session = dockSession, !session.stopped,
+        guard !isClosed, let session = dockSession, !session.stopped, developerToolsAreOpen(), canDockInspector,
               !session.applyingLayout, session.requested != .undocked else { return }
         layoutDockedInspector(session.requested, session: session)
     }

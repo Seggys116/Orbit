@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import SQLite3
 import XCTest
 @testable import Orbit
 
@@ -342,6 +343,72 @@ final class ArcImportCoordinatorTests: XCTestCase {
         let dev = try XCTUnwrap(env.store.spaces.first { $0.name == "Dev" })
         let linear = try XCTUnwrap(rules.first { $0.pattern == "linear.app" })
         XCTAssertEqual(linear.destination, .space(dev.id), "An Arc space destination must be remapped to the imported Space.")
+    }
+
+    func testRoutingRulesAreAddedOnceEachAcrossTheBatchAndTheExistingOnes() throws {
+        env.store.state.routingRules = [RoutingRule(pattern: "Meet.Google.com", destination: .littleOrbit)]
+        let payload = try readFixture(sidebar: Self.twoSpaceSidebarJSON)
+        let preferences = ArcAppPreferences(routingRules: [
+            ArcRoutingRule(arcID: UUID(), match: .contains("meet.google.com"), destination: .mostRecentSpace),
+            ArcRoutingRule(arcID: UUID(), match: .contains("linear.app"), destination: .space(devSpaceID)),
+            ArcRoutingRule(arcID: UUID(), match: .equals(" LINEAR.app "), destination: .mostRecentSpace),
+            ArcRoutingRule(arcID: UUID(), match: .endsWith("github.com"), destination: .littleArc),
+        ])
+
+        let summary = ArcImportCoordinator.apply(payload, appPreferences: preferences, env: env, defaults: testDefaults)
+
+        XCTAssertEqual(summary.routingRulesImported, 2)
+        let rules = env.store.state.routingRules
+        XCTAssertEqual(rules.map(\.pattern), ["Meet.Google.com", "linear.app", "github.com"])
+        XCTAssertEqual(rules[0].destination, .littleOrbit, "An existing rule is left as the user had it.")
+        let dev = try XCTUnwrap(env.store.spaces.first { $0.name == "Dev" })
+        XCTAssertEqual(rules[1].destination, .space(dev.id), "The first rule for a pattern wins.")
+        XCTAssertEqual(rules[2].destination, .littleOrbit)
+    }
+
+    func testArcHistoryIsRecordedInFullAndReportsEachStep() async throws {
+        try writeArcFixtures(sidebar: Self.twoSpaceSidebarJSON)
+        let profileDirectory = ArcImportReader.chromiumProfileDirectory(homeDirectory: home)
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        try writeArcHistory(visits: 130, at: profileDirectory.appendingPathComponent("History", isDirectory: false))
+        let historyStore = try HistoryStore(databaseURL: scratch.appendingPathComponent("arc-history.sqlite3"))
+        var advanced: [Int] = []
+
+        let summary = try await ArcImportCoordinator.performImport(
+            env: env,
+            reader: BrowserDataReader(homeDirectory: home),
+            historyStore: historyStore,
+            importSiteData: false
+        ) { event in
+            if case .advanced(.history, let completed) = event { advanced.append(completed) }
+        }
+
+        XCTAssertEqual(summary.historyEntriesImported, 130)
+        XCTAssertEqual(advanced, [50, 100])
+        let entries = try await historyStore.entries(in: Date(timeIntervalSince1970: 0)...Date(timeIntervalSince1970: 4_000_000_000), limit: 500)
+        XCTAssertEqual(entries.count, 130)
+        XCTAssertTrue(entries.allSatisfy { $0.profileID == env.store.defaultProfile?.id && $0.spaceID == nil })
+    }
+
+    private func writeArcHistory(visits: Int, at databaseURL: URL) throws {
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            throw NSError(domain: "ArcImportCoordinatorTests", code: 1)
+        }
+        defer { sqlite3_close(handle) }
+        let rows = (0..<visits).map { index in
+            "('https://example.com/\(index)', 'Page \(index)', 1, 0, \(13_322_774_400_000_000 - index * 1_000_000), 0)"
+        }
+        let sql = """
+        CREATE TABLE urls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, url LONGVARCHAR, title LONGVARCHAR,
+            visit_count INTEGER DEFAULT 0 NOT NULL, typed_count INTEGER DEFAULT 0 NOT NULL,
+            last_visit_time INTEGER NOT NULL, hidden INTEGER DEFAULT 0 NOT NULL
+        );
+        INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES \(rows.joined(separator: ","));
+        """
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
     }
 
     func testSearchEngineMapsOnlyWhenOrbitActuallyHasThatEngine() {

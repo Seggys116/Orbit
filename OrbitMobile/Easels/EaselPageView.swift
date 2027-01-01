@@ -41,6 +41,25 @@ struct EaselPageView: View {
     }
 }
 
+// reading, decoding and encoding pictures, away from the main actor.
+nonisolated private enum EaselImageCoding {
+    @concurrent static func image(at url: URL) async -> UIImage? {
+        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+    }
+
+    static func png(from data: Data) async -> (png: Data, size: CGSize)? {
+        await Task.detached(priority: .userInitiated) {
+            guard let image = UIImage(data: data), let png = image.pngData() else { return nil }
+            return (png, image.size)
+        }.value
+    }
+
+    static func png(of image: UIImage) async -> Data? {
+        await Task.detached(priority: .userInitiated) { image.pngData() }.value
+    }
+}
+
 private struct EaselCanvasScreen: View {
     @Environment(MobileBrowser.self) private var browser
     @Bindable var model: EaselCanvasModel
@@ -57,6 +76,8 @@ private struct EaselCanvasScreen: View {
     // the title bar's lower edge on screen, measured, since the page may or may not run under the status bar.
     @State private var headerBottom: CGFloat = 0
     @State private var canvasTop: CGFloat = 0
+    // the canvas's own size: in split view or on one half of a duo it is not the screen's.
+    @State private var canvasSize: CGSize = .zero
 
     static let space = "easelViewport"
     private static let screenSpace = "easelScreen"
@@ -120,6 +141,7 @@ private struct EaselCanvasScreen: View {
             }
             .coordinateSpace(.named(Self.space))
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.screenSpace)).minY } action: { canvasTop = $0 }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { canvasSize = $0 }
             .clipped()
             .simultaneousGesture(pinch)
         }
@@ -387,14 +409,15 @@ private struct EaselCanvasScreen: View {
     private func fitToContent() {
         let frames = model.items.map(\.frame)
         guard let first = frames.first else { return resetZoom() }
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return }
         let bounds = frames.dropFirst().reduce(first) { $0.union($1) }
-        let screen = UIScreen.main.bounds.size
-        let available = CGSize(width: screen.width - 48, height: screen.height - insets.top - insets.bottom - 200)
+        // a short canvas can be smaller than the margins taken from it.
+        let available = CGSize(width: max(1, canvasSize.width - 48), height: max(1, canvasSize.height - insets.top - insets.bottom - 200))
         let zoom = min(Self.zoomRange.upperBound, max(Self.zoomRange.lowerBound, min(available.width / max(bounds.width, 1), available.height / max(bounds.height, 1))))
         withAnimation(MobileMotion.standard) {
             model.viewportZoom = zoom
             model.viewportOrigin = CGPoint(
-                x: (screen.width - bounds.width * zoom) / 2 - bounds.minX * zoom,
+                x: (canvasSize.width - bounds.width * zoom) / 2 - bounds.minX * zoom,
                 y: 6 + (available.height - bounds.height * zoom) / 2 - bounds.minY * zoom
             )
         }
@@ -402,8 +425,8 @@ private struct EaselCanvasScreen: View {
 
     // where something added lands: the middle of what the canvas shows.
     private var visibleCenter: CGPoint {
-        let screen = UIScreen.main.bounds.size
-        return canvasPoint(CGPoint(x: screen.width / 2, y: screen.height / 2))
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return canvasPoint(.zero) }
+        return canvasPoint(CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2))
     }
 
     // MARK: adding
@@ -419,10 +442,10 @@ private struct EaselCanvasScreen: View {
     }
 
     private func insertPhoto(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data),
-              let png = image.pngData(), let fileName = model.storeImageData(png) else { return }
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              let photo = await EaselImageCoding.png(from: data), let fileName = model.storeImageData(photo.png) else { return }
         let width: CGFloat = 240
-        let height = image.size.width > 0 ? width * image.size.height / image.size.width : 160
+        let height = photo.size.width > 0 ? width * photo.size.height / photo.size.width : 160
         let center = visibleCenter
         model.activeTool = .select
         _ = model.addItem(.image(fileName: fileName), frame: CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height))
@@ -451,13 +474,16 @@ private struct EaselCanvasScreen: View {
         let size = image?.size ?? CGSize(width: 390, height: 640)
         let width: CGFloat = 280
         let height = min(width * size.height / max(size.width, 1), 420)
+        // encoded before the card exists, so the card finds its picture cached when it first looks.
+        var png: Data?
+        if let image { png = await EaselImageCoding.png(of: image) }
         let center = visibleCenter
         model.activeTool = .select
         let id = model.addItem(
             .liveWebRegion(url: url, selector: nil, cropRect: crop),
             frame: CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
         )
-        if let png = image?.pngData() { model.cacheWebRegionSnapshot(itemID: id, pngData: png) }
+        if let png { model.cacheWebRegionSnapshot(itemID: id, pngData: png) }
     }
 
     private func addLink(to tab: Tab) {
@@ -479,6 +505,19 @@ private struct EaselItemCard: View {
 
     @State private var textDraft = ""
     @FocusState private var textFocused: Bool
+    @State private var picture = Picture.loading
+
+    private enum Picture {
+        case loading
+        case loaded(String, UIImage)
+        case missing
+    }
+
+    // a picture that was not on this device yet is looked for again whenever the easel changes.
+    private struct PictureRequest: Equatable {
+        var fileName: String
+        var updatedAt: Date?
+    }
 
     private static let snapTolerance: CGFloat = 6
     private static let minimumSide: CGFloat = 24
@@ -590,21 +629,36 @@ private struct EaselItemCard: View {
     @ViewBuilder
     private func imageCard(_ fileName: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        if let data = model.imageData(fileName: fileName), let image = UIImage(data: data) {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .clipShape(shape)
-        } else {
-            shape.fill(.quaternary)
-                .overlay {
-                    VStack(spacing: 4) {
-                        Image(systemName: "photo")
-                        Text("Image is on another device").font(.caption2)
+        let request = PictureRequest(fileName: fileName, updatedAt: browser.services.easelStore.index.first { $0.id == model.easelID }?.updatedAt)
+        Group {
+            switch picture {
+            case .loaded(_, let image):
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .clipShape(shape)
+            case .loading:
+                shape.fill(.quaternary)
+            case .missing:
+                shape.fill(.quaternary)
+                    .overlay {
+                        VStack(spacing: 4) {
+                            Image(systemName: "photo")
+                            Text("Image is on another device").font(.caption2)
+                        }
+                        .foregroundStyle(.secondary)
                     }
-                    .foregroundStyle(.secondary)
-                }
+            }
         }
+        .task(id: request) { await loadPicture(fileName) }
+    }
+
+    private func loadPicture(_ fileName: String) async {
+        if case .loaded(fileName, _) = picture { return }
+        let url = browser.services.easelStore.imageURL(fileName: fileName, forEasel: model.easelID)
+        let image = await EaselImageCoding.image(at: url)
+        guard !Task.isCancelled else { return }
+        picture = image.map { .loaded(fileName, $0) } ?? .missing
     }
 
     private func linkCard(url: URL, title: String) -> some View {
@@ -730,7 +784,10 @@ private struct LiveRegionCard: View {
     }
 
     private func refresh() async {
-        if let data = model.cachedWebRegionSnapshotData(itemID: item.id) { image = UIImage(data: data) }
+        let cached = browser.services.easelStore.imageURL(fileName: EaselCanvasModel.webRegionCacheFileName(item.id), forEasel: model.easelID)
+        let stored = await EaselImageCoding.image(at: cached)
+        guard !Task.isCancelled else { return }
+        if let stored { image = stored }
         let live = browser.pages.liveTabs.first {
             $0.webView.url?.host() == url.host() && $0.webView.url?.path == url.path && $0.webView.bounds.width > 0
         }
@@ -748,9 +805,11 @@ private struct LiveRegionCard: View {
             ).intersection(live.webView.bounds)
             guard !configuration.rect.isNull, !configuration.rect.isEmpty else { return }
         }
-        guard let captured = try? await live.webView.takeSnapshot(configuration: configuration) else { return }
+        guard let captured = try? await live.webView.takeSnapshot(configuration: configuration), !Task.isCancelled else { return }
         image = captured
-        if let png = captured.pngData() { model.cacheWebRegionSnapshot(itemID: item.id, pngData: png) }
+        let png = await EaselImageCoding.png(of: captured)
+        guard !Task.isCancelled else { return }
+        if let png { model.cacheWebRegionSnapshot(itemID: item.id, pngData: png) }
     }
 }
 
@@ -825,15 +884,17 @@ private struct EaselGrid: View {
             let startX = origin.x.truncatingRemainder(dividingBy: spacing)
             let startY = origin.y.truncatingRemainder(dividingBy: spacing)
             let dot = max(1.2, 1.6 * min(zoom, 1.4))
+            var dots = Path()
             var x = startX
             while x < size.width {
                 var y = startY
                 while y < size.height {
-                    context.fill(Path(ellipseIn: CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)), with: .color(.secondary.opacity(0.28)))
+                    dots.addEllipse(in: CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot))
                     y += spacing
                 }
                 x += spacing
             }
+            context.fill(dots, with: .color(.secondary.opacity(0.28)))
         }
         .allowsHitTesting(false)
     }

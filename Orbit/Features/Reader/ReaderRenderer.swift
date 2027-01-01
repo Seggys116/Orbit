@@ -710,35 +710,22 @@ nonisolated private final class ReaderPageBuilder {
     private func friendlyDate(_ raw: String, timeOnly: Bool = false) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 10 else { return nil }
-        let gmt = TimeZone(identifier: "GMT")
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.timeZone = gmt
-        parser.dateFormat = "yyyy-MM-dd"
-        guard var instant = parser.date(from: String(trimmed.prefix(10))) else { return nil }
+        guard var instant = ReaderDateFormatters.parser("yyyy-MM-dd").date(from: String(trimmed.prefix(10))) else { return nil }
         var hasTime = false
         let characters = Array(trimmed)
         if characters.count >= 16, characters[10] == "T" || characters[10] == " " {
-            parser.dateFormat = "yyyy-MM-dd HH:mm"
             let stamp = String(characters[0..<10]) + " " + String(characters[11..<16])
-            if let withTime = parser.date(from: stamp) {
+            if let withTime = ReaderDateFormatters.parser("yyyy-MM-dd HH:mm").date(from: stamp) {
                 instant = withTime
                 hasTime = true
             }
         }
         // the page's wall-clock time is kept as written, so format in the same zone it was parsed in
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = gmt
         if timeOnly {
             guard hasTime else { return nil }
-            formatter.dateStyle = .none
-            formatter.timeStyle = .short
-        } else {
-            formatter.dateStyle = .long
-            formatter.timeStyle = hasTime ? .short : .none
+            return ReaderDateFormatters.display(date: .none, time: .short, locale: locale).string(from: instant)
         }
-        return formatter.string(from: instant)
+        return ReaderDateFormatters.display(date: .long, time: hasTime ? .short : .none, locale: locale).string(from: instant)
     }
 
     private static let fractions: [(value: Double, glyph: String, spoken: String)] = [

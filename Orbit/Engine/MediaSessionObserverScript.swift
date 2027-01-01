@@ -28,9 +28,15 @@ public enum MediaSessionObserverScript {
           // must keep winning against the page's own controls and newly added elements.
           window.__orbitDesiredMuted = typeof window.__orbitDesiredMuted === 'boolean' ? window.__orbitDesiredMuted : null;
 
+          var __orbitSent = {};
+
           function post(payload) {
-            try { \(postExpression); } catch (e) {}
+            var reading = JSON.stringify(payload);
+            if (__orbitSent[payload.kind] === reading) { return; }
+            try { \(postExpression); __orbitSent[payload.kind] = reading; } catch (e) {}
           }
+
+          window.addEventListener('pageshow', function() { __orbitSent = {}; });
 
           function reportMetadata() {
             try {
@@ -58,6 +64,7 @@ public enum MediaSessionObserverScript {
           // only a muted page is watched for media added later
           var __orbitMuteWatch = null;
           window.__orbitWatchMute = function() {
+            __orbitSent = {};
             if (window.__orbitDesiredMuted !== true) {
               if (__orbitMuteWatch) { __orbitMuteWatch.disconnect(); __orbitMuteWatch = null; }
               return;
@@ -217,6 +224,7 @@ public enum MediaSessionObserverScript {
           var __orbitPollTimer = null;
 
           function pollTick() {
+            __orbitSent = {};
             if (!anyLiveMedia()) { disarmPoll(); }
             document.querySelectorAll('video, audio').forEach(enforceMute);
             reportPlaybackState();
@@ -233,6 +241,7 @@ public enum MediaSessionObserverScript {
 
           document.addEventListener('visibilitychange', function() {
             if (document.hidden) { return; }
+            __orbitSent = {};
             if (anyLiveMedia()) { armPoll(); }
             document.querySelectorAll('video, audio').forEach(enforceMute);
             reportPlaybackState();
@@ -253,7 +262,7 @@ public enum MediaSessionObserverScript {
             checkMediaSession();
             if (anyLiveMedia()) { armPoll(); }
           }
-          window.__orbitMediaWake = look;
+          window.__orbitMediaWake = function() { __orbitSent = {}; look(); };
 
           // a page can announce a track with no media element and no event: look as it settles, then only while it is used
           [1000, 3000, 8000].forEach(function(delay) { setTimeout(look, delay); });

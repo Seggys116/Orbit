@@ -10,7 +10,6 @@ struct SidebarBottomBar: View {
     @State private var isHoveringDownloadsPanel = false
     @State private var downloadsPreviewTask: Task<Void, Never>?
     @State private var downloadsCloseTask: Task<Void, Never>?
-    @State private var downloadsEscapeMonitor: Any?
     @State private var barWidth: CGFloat = 0
     @State private var spaceAboveBar: CGFloat?
     @State private var isNewItemMenuPresented = false
@@ -64,13 +63,24 @@ struct SidebarBottomBar: View {
                     },
                     onDismiss: { setDownloadsPreview(false) }
                 )
+                .background { escapeCatcher }
             }
         }
         .onDisappear {
             downloadsPreviewTask?.cancel()
             downloadsCloseTask?.cancel()
-            removeDownloadsEscapeMonitor()
         }
+    }
+
+    @ViewBuilder
+    private var escapeCatcher: some View {
+        #if DEBUG
+        if !screenshotModeDisabled {
+            DownloadsEscapeCatcher { setDownloadsPreview(false) }
+        }
+        #else
+        DownloadsEscapeCatcher { setDownloadsPreview(false) }
+        #endif
     }
 
     // MARK: Space pager region (always present, centred, overflow-safe)
@@ -127,26 +137,11 @@ struct SidebarBottomBar: View {
             setDownloadsPreview(false)
             env.toggleLibrary()
         } label: {
-            Image(systemName: "archivebox")
-                .font(.system(size: OrbitMetrics.iconFavicon, weight: .medium))
-                .foregroundStyle(theme.readableForeground)
-                .frame(width: OrbitMetrics.sidebarBottomBarIconSize, height: OrbitMetrics.sidebarBottomBarIconSize)
-                .background {
-                    if showDownloadsPreview || isHoveringLibraryButton || env.isLibraryMode {
-                        RoundedRectangle(cornerRadius: OrbitMetrics.sidebarFaviconCornerRadius, style: .continuous)
-                            .fill(theme.readableForeground.opacity(OrbitMetrics.sidebarActiveRowOpacity))
-                    }
-                }
-                .overlay {
-                    LibraryDownloadRing(
-                        activity: env.downloadStore.activity,
-                        completedAt: env.downloadStore.lastCompletedAt,
-                        color: theme.readableForeground,
-                        reduceMotion: reduceMotion
-                    )
-                }
-                .accessibilityLabel(Self.libraryAccessibilityLabel(activity: env.downloadStore.activity))
-                .accessibilityAddTraits(env.isLibraryMode ? .isSelected : [])
+            LibraryButtonLabel(
+                theme: theme,
+                isHighlighted: showDownloadsPreview || isHoveringLibraryButton,
+                reduceMotion: reduceMotion
+            )
         }
         .onHover { hovering in
             isHoveringLibraryButton = hovering
@@ -232,29 +227,82 @@ struct SidebarBottomBar: View {
         downloadsCloseTask = nil
         if shown {
             env.downloadStore.startWatchingFolder()
-            installDownloadsEscapeMonitor()
         } else {
             isHoveringDownloadsPanel = false
-            removeDownloadsEscapeMonitor()
         }
         // Reduce Motion keeps the fade and drops the movement (see DownloadsPreviewOverlay's transition).
         withAnimation(reduceMotion ? OrbitMotion.fade : OrbitMotion.quick) { showDownloadsPreview = shown }
     }
+}
 
-    private func installDownloadsEscapeMonitor() {
-        removeDownloadsEscapeMonitor()
-        downloadsEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return event } // kVK_Escape
-            setDownloadsPreview(false)
+// reads download activity here so a progress tick does not re-evaluate the whole bar and its pager
+private struct LibraryButtonLabel: View {
+    @Environment(AppEnvironment.self) private var env
+    var theme: SpaceTheme
+    var isHighlighted: Bool
+    var reduceMotion: Bool
+
+    var body: some View {
+        Image(systemName: "archivebox")
+            .font(.system(size: OrbitMetrics.iconFavicon, weight: .medium))
+            .foregroundStyle(theme.readableForeground)
+            .frame(width: OrbitMetrics.sidebarBottomBarIconSize, height: OrbitMetrics.sidebarBottomBarIconSize)
+            .background {
+                if isHighlighted || env.isLibraryMode {
+                    RoundedRectangle(cornerRadius: OrbitMetrics.sidebarFaviconCornerRadius, style: .continuous)
+                        .fill(theme.readableForeground.opacity(OrbitMetrics.sidebarActiveRowOpacity))
+                }
+            }
+            .overlay {
+                LibraryDownloadRing(
+                    activity: env.downloadStore.activity,
+                    completedAt: env.downloadStore.lastCompletedAt,
+                    color: theme.readableForeground,
+                    reduceMotion: reduceMotion
+                )
+            }
+            .accessibilityLabel(SidebarBottomBar.libraryAccessibilityLabel(activity: env.downloadStore.activity))
+            .accessibilityAddTraits(env.isLibraryMode ? .isSelected : [])
+    }
+}
+
+private struct DownloadsEscapeCatcher: NSViewRepresentable {
+    var dismiss: () -> Void
+
+    func makeNSView(context: Context) -> DownloadsEscapeView { DownloadsEscapeView() }
+    func updateNSView(_ view: DownloadsEscapeView, context: Context) { view.dismiss = dismiss }
+    static func dismantleNSView(_ view: DownloadsEscapeView, coordinator: ()) { view.removeMonitor() }
+}
+
+private final class DownloadsEscapeView: NSView {
+    var dismiss: (() -> Void)?
+    private var monitor: Any?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeMonitor()
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53, belongs(event.window) else { return event } // kVK_Escape
+            dismiss?()
             return nil
         }
     }
 
-    private func removeDownloadsEscapeMonitor() {
-        if let downloadsEscapeMonitor {
-            NSEvent.removeMonitor(downloadsEscapeMonitor)
+    private func belongs(_ other: NSWindow?) -> Bool {
+        var candidate = other
+        while let current = candidate {
+            if current === window { return true }
+            candidate = current.parent
         }
-        downloadsEscapeMonitor = nil
+        return false
+    }
+
+    func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
     }
 }
 

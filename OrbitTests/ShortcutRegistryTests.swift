@@ -306,4 +306,55 @@ final class ShortcutRegistryTests: XCTestCase {
         registry.setBinding(unusedBinding, for: command.id)
         XCTAssertEqual(registry.conflicts(for: command.id), [], "A command with a unique binding must not list itself.")
     }
+
+    // MARK: - Lookup tables
+
+    func testASharedBindingResolvesToTheEarlierCommandAndFallsThroughWhenItLeaves() {
+        let registry = ShortcutRegistry.shared
+        let event = KeyEventFixtures.keyDownEvent(for: unusedBinding)
+        registry.setBinding(unusedBinding, for: .toggleSidebar)
+        registry.setBinding(unusedBinding, for: .newWindow)
+
+        XCTAssertEqual(registry.command(matching: event), .newWindow, "newWindow is declared before toggleSidebar, so it must win.")
+
+        registry.setBinding(nil, for: .newWindow)
+        XCTAssertEqual(registry.command(matching: event), .toggleSidebar)
+
+        registry.setBinding(nil, for: .toggleSidebar)
+        XCTAssertNil(registry.command(matching: event))
+    }
+
+    func testReloadingFromStoreRebuildsTheLookup() throws {
+        let registry = ShortcutRegistry.shared
+        let event = KeyEventFixtures.keyDownEvent(for: unusedBinding)
+        let data = try JSONEncoder().encode([ShortcutCommandID.history.rawValue: Optional(unusedBinding)])
+        scratchDefaults.set(data, forKey: ShortcutRegistry.defaultsKey)
+
+        XCTAssertNil(registry.command(matching: event))
+        registry.reloadOverridesFromStore()
+        XCTAssertEqual(registry.command(matching: event), .history)
+    }
+
+    func testAKeyTheActiveLayoutCannotNameFallsBackToTheASCIILayout() throws {
+        let keyCode: UInt16 = 13
+        let flags: NSEvent.ModifierFlags = [.command, .control, .option]
+        let ascii = try XCTUnwrap(ShortcutRegistry.asciiCapableCharacter(forKeyCode: keyCode, modifiers: flags))
+        XCTAssertEqual(ShortcutRegistry.asciiCapableCharacter(forKeyCode: keyCode, modifiers: flags), ascii, "A cached layout must translate the same.")
+        ShortcutRegistry.shared.setBinding(KeyBinding(key: ascii, modifiers: flags), for: .history)
+
+        // cyrillic, and the ascii punctuation a hebrew layout produces on a letter key
+        for typed in ["\u{0446}", "'"] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                context: nil, characters: typed, charactersIgnoringModifiers: typed, isARepeat: false, keyCode: keyCode
+            ))
+            XCTAssertEqual(ShortcutRegistry.shared.command(matching: event), .history, "typed \(typed)")
+        }
+    }
+
+    func testAnInMemoryRegistryResolvesItsDefaults() {
+        let registry = ShortcutRegistry(inMemoryForTesting: true)
+        XCTAssertEqual(registry.command(matching: KeyEventFixtures.keyDownEvent(for: .cmd("t"))), .newTabCommandBar)
+        XCTAssertEqual(registry.command(matching: KeyEventFixtures.keyDownEvent(for: KeyBinding(key: "f12", modifiers: []))), .openDeveloperTools)
+    }
 }

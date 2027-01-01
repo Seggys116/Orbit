@@ -8,12 +8,14 @@ import WebKit
 @MainActor
 final class WebKitContentBlocking {
 
-    static let identifierPrefix = "orbit-cb-"
+    nonisolated static let identifierPrefix = "orbit-cb-"
     private static let probeIdentifier = "orbit-cb-probe"
     private static let legacyIdentifier = "orbit-content-blocking"
     private static let logger = Logger(subsystem: "com.orbit.browser", category: "WebKitContentBlocking")
     private static var associationKey: UInt8 = 0
     private static var cachedCapabilities: SafariRuleCapabilities?
+    private static let runtime = ProcessInfo.processInfo.operatingSystemVersionString + "/" +
+        (Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? UUID().uuidString)
 
     // WebKit reports blocked loads only through this private navigation delegate callback.
     static let countingSelector = NSSelectorFromString("_webView:contentRuleListWithIdentifier:performedAction:forURL:")
@@ -31,6 +33,14 @@ final class WebKitContentBlocking {
     private let controllers = NSHashTable<WKUserContentController>.weakObjects()
     private var installed: [WKContentRuleList] = []
     private var generation = 0
+    private var cosmeticFallback: ContentBlockerRuleSet?
+    private var installedRevision: UInt64?
+
+    func fallback(for controller: WKUserContentController) -> ContentBlockerRuleSet? {
+        guard !installed.isEmpty, controllers.contains(controller),
+              installedRevision == blocker?.configurationRevision else { return nil }
+        return cosmeticFallback
+    }
 
     private(set) var blocker: ContentBlocker?
     private(set) var lastReport = ContentBlockingEngineReport()
@@ -86,6 +96,8 @@ final class WebKitContentBlocking {
     }
 
     private func applyUnconditionally(_ newBlocker: ContentBlocker?) async {
+        installedRevision = nil
+        cosmeticFallback = nil
         blocker = newBlocker
         generation += 1
         let mine = generation
@@ -97,24 +109,43 @@ final class WebKitContentBlocking {
             return
         }
 
-        let capabilities = await resolveCapabilities()
-        guard mine == generation else { return }
-
+        let revision = newBlocker.configurationRevision
         let ruleSet = newBlocker.currentRuleSet
-        var translation = await Self.translate(ruleSet, capabilities: capabilities)
+        let allowlist = newBlocker.allowlistedHosts
+        let runtime = Self.runtime
+        let directory = ruleSet.cacheSource?.directory ?? FilterListStore.defaultDirectory()
+        let cacheURL = directory.appendingPathComponent("webkit-rules-v1.cache")
+        let cache = await RuleListCache.read(at: cacheURL, runtime: runtime)
+        let capabilities = await resolveCapabilities(cached: cache?.capabilities.value)
+        guard mine == generation else { return }
+        let stamp = ruleSet.cacheSource.map {
+            RuleListCache.Stamp(signature: $0.signature, allowlist: allowlist)
+        }
+        if let stamp, let cache, cache.capabilities.value == capabilities,
+           let manifest = cache.manifest, manifest.stamp == stamp, manifest.isValid,
+           let fallback = ruleSet.cosmeticFallback(indices: manifest.fallback),
+           let lists = await lookUpAll(manifest.identifiers) {
+            guard mine == generation else { return }
+            cosmeticFallback = fallback
+            installedRevision = revision
+            replaceInstalled(with: lists)
+            publish(manifest.report.value, to: newBlocker)
+            return
+        }
+        guard mine == generation else { return }
+        var (translation, coverage) = await Self.translate(ruleSet, capabilities: capabilities)
         guard mine == generation else { return }
 
-        var compiled = await Self.plan(translation, allowlist: newBlocker.allowlistedHosts)
+        var compiled = await Self.plan(translation, allowlist: allowlist)
         var report = translation.report
-        // WebKit compiles from the planned lists. Keeping this translation cached
-        // left every url-filter string resident after the WKContentRuleLists existed.
         translation = SafariTranslation()
         if compiled.exceptionsDropped > 0 {
             report.note("Dropped \(compiled.exceptionsDropped) exception rule(s) beyond the per-list limit")
         }
 
         var lists: [WKContentRuleList] = []
-        var currentIdentifiers: Set<String> = []
+        var genericOffset = 0
+        var specificOffset = 0
         var planned = compiled.lists
         compiled.lists = []
         for index in planned.indices {
@@ -124,8 +155,8 @@ final class WebKitContentBlocking {
             let rules = DroppableRules(planned[index].rules)
             planned[index] = SafariRuleListPlan(kind: kind, index: listIndex, rules: [])
             let encoded = DroppableString(await Self.encode(rules.value))
-            let identifier = Self.identifier(kind: kind, index: listIndex, json: encoded.value)
-            currentIdentifiers.insert(identifier)
+            let identifier = await Self.identifier(kind: kind, index: listIndex, json: encoded.value)
+            let hideCount = kind == .network ? 0 : rules.value.firstIndex { $0.action.selector == nil } ?? rules.value.count
             let list = await compilePrepared(
                 kind: kind,
                 index: listIndex,
@@ -134,6 +165,15 @@ final class WebKitContentBlocking {
                 identifier: identifier,
                 report: &report
             )
+            if kind != .network {
+                let generic = kind == .genericCosmetic
+                let offset = generic ? genericOffset : specificOffset
+                let indices = generic ? coverage.generic : coverage.specific
+                for position in rules.dropped where position < hideCount {
+                    coverage.fallback.append(indices[offset + position])
+                }
+                if generic { genericOffset += hideCount } else { specificOffset += hideCount }
+            }
             rules.drop()
             encoded.value = ""
             if let list {
@@ -146,20 +186,40 @@ final class WebKitContentBlocking {
         guard mine == generation else { return }
 
         report.ruleLists = lists.count
+        if report.failedRuleLists == 0 {
+            cosmeticFallback = ruleSet.cosmeticFallback(indices: coverage.fallback)
+            installedRevision = revision
+        }
         replaceInstalled(with: lists)
+        publish(report, to: newBlocker)
+        let identifiers = lists.compactMap(\.identifier)
+        if Self.cachedCapabilities != nil {
+            let manifest = stamp.flatMap { key in
+                report.failedRuleLists == 0 && identifiers.count == lists.count ? RuleListCache.Manifest(
+                    stamp: key, identifiers: identifiers, report: .init(report), fallback: coverage.fallback
+                ) : nil
+            }
+            if manifest != nil || cache == nil {
+                await RuleListCache(runtime: runtime, capabilities: .init(capabilities), manifest: manifest).write(to: cacheURL)
+            }
+        }
+        guard mine == generation else { return }
+        await removeStaleLists(keeping: Set(identifiers), generation: mine)
+    }
+
+    private func publish(_ report: ContentBlockingEngineReport, to blocker: ContentBlocker) {
         lastReport = report
-        newBlocker.setEngineReport(report)
+        blocker.setEngineReport(report)
         Self.logger.info(
             """
             Content rules: \(report.networkRules, privacy: .public) network, \
-            \(report.cosmeticRules, privacy: .public) cosmetic in \(lists.count, privacy: .public) list(s); \
+            \(report.cosmeticRules, privacy: .public) cosmetic in \(report.ruleLists, privacy: .public) list(s); \
             \(report.rulesDroppedAtCompile, privacy: .public) dropped at compile, \
             \(report.failedRuleLists, privacy: .public) list(s) failed, \
             \(report.skippedRegexRules, privacy: .public) regex and \
             \(report.skippedUnsupportedRules, privacy: .public) other rules skipped
             """
         )
-        await removeStaleLists(keeping: currentIdentifiers)
     }
 
     private func replaceInstalled(with lists: [WKContentRuleList]) {
@@ -172,10 +232,11 @@ final class WebKitContentBlocking {
 
     // MARK: Compile
 
-    private static func identifier(kind: SafariRuleListPlan.Kind, index: Int, json: String) -> String {
+    @concurrent
+    private nonisolated static func identifier(kind: SafariRuleListPlan.Kind, index: Int, json: String) async -> String {
         let digest = SHA256.hash(data: Data(json.utf8))
         let hash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
-        return "\(identifierPrefix)\(kind.rawValue)-\(index)-\(hash)"
+        return "\(identifierPrefix)\(kind.rawValue)-\(index)-v2-\(hash)"
     }
 
     func compileResilient(
@@ -240,6 +301,7 @@ final class WebKitContentBlocking {
             Self.logger.error("Dropping invalid rule \(position, privacy: .public): \(sample, privacy: .public)")
             report.note("Dropped invalid rule: \(sample)")
         }
+        rules.dropped = invalid.sorted()
         report.rulesDroppedAtCompile += invalid.count
 
         var kept = indexed.filter { !invalid.contains($0.offset) }.map(\.element)
@@ -247,7 +309,9 @@ final class WebKitContentBlocking {
         guard !kept.isEmpty else { return nil }
         let repairedJSON = DroppableString(await Self.encode(kept))
         kept = []
-        let repaired = await compileOwning(identifier: identifier, box: repairedJSON)
+        // a repaired list cannot stand in for a full list on the next cache miss
+        let repairedID = await Self.identifier(kind: kind, index: index, json: repairedJSON.value)
+        let repaired = await compileOwning(identifier: repairedID + "-repaired", box: repairedJSON)
         if repaired.list == nil {
             let message = repaired.error.map { Self.describe($0) } ?? "no list returned"
             Self.logger.error("Repaired rule list \(identifier, privacy: .public) still failed: \(message, privacy: .public)")
@@ -297,6 +361,24 @@ final class WebKitContentBlocking {
         }
     }
 
+    private func lookUpAll(_ identifiers: [String]) async -> [WKContentRuleList]? {
+        guard !identifiers.isEmpty else { return [] }
+        return await withCheckedContinuation { continuation in
+            var lists = [WKContentRuleList?](repeating: nil, count: identifiers.count)
+            var remaining = identifiers.count
+            for (index, identifier) in identifiers.enumerated() {
+                store.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
+                    if list?.identifier == identifier { lists[index] = list }
+                    remaining -= 1
+                    if remaining == 0 {
+                        let found = lists.compactMap { $0 }
+                        continuation.resume(returning: found.count == identifiers.count ? found : nil)
+                    }
+                }
+            }
+        }
+    }
+
     private func removeList(_ identifier: String) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             store.removeContentRuleList(forIdentifier: identifier) { _ in
@@ -313,9 +395,10 @@ final class WebKitContentBlocking {
         }
     }
 
-    private func removeStaleLists(keeping keep: Set<String>) async {
+    private func removeStaleLists(keeping keep: Set<String>, generation mine: Int) async {
         for identifier in await availableIdentifiers() where identifier == Self.legacyIdentifier
             || (identifier.hasPrefix(Self.identifierPrefix) && !keep.contains(identifier)) {
+            guard mine == generation else { return }
             await removeList(identifier)
         }
     }
@@ -342,8 +425,8 @@ final class WebKitContentBlocking {
     private nonisolated static func translate(
         _ ruleSet: ContentBlockerRuleSet,
         capabilities: SafariRuleCapabilities
-    ) async -> SafariTranslation {
-        SafariContentRuleTranslator.translate(ruleSet, capabilities: capabilities)
+    ) async -> (SafariTranslation, SafariContentRuleTranslator.CosmeticCoverage) {
+        SafariContentRuleTranslator.translateWithCoverage(ruleSet, capabilities: capabilities)
     }
 
     @concurrent
@@ -359,8 +442,11 @@ final class WebKitContentBlocking {
     // MARK: Capability probe
 
     // Compiles tiny lists to learn which optional rule features this WebKit accepts.
-    private func resolveCapabilities() async -> SafariRuleCapabilities {
-        if let cached = Self.cachedCapabilities { return cached }
+    private func resolveCapabilities(cached: SafariRuleCapabilities?) async -> SafariRuleCapabilities {
+        if let cached = Self.cachedCapabilities ?? cached {
+            Self.cachedCapabilities = cached
+            return cached
+        }
 
         var features: [(label: String, rule: String)] = []
         for type in ["fetch", "ping", "websocket", "other"] {
@@ -369,6 +455,7 @@ final class WebKitContentBlocking {
         features.append(("load-context", #"{"trigger":{"url-filter":"orbit-probe","resource-type":["document"],"load-context":["top-frame"]},"action":{"type":"block"}}"#))
         features.append(("redirect", #"{"trigger":{"url-filter":"orbit-probe"},"action":{"type":"redirect","redirect":{"url":"data:text/plain,"}}}"#))
 
+        var reliable = true
         var supported = Set<String>()
         let combined = "[" + features.map(\.rule).joined(separator: ",") + "]"
         if await compile(identifier: Self.probeIdentifier, json: combined).list != nil {
@@ -377,6 +464,7 @@ final class WebKitContentBlocking {
             for feature in features {
                 let outcome = await compile(identifier: Self.probeIdentifier, json: "[\(feature.rule)]")
                 if outcome.list != nil { supported.insert(feature.label) }
+                else if !Self.isCompileFailure(outcome.error) { reliable = false }
             }
         }
         await removeList(Self.probeIdentifier)
@@ -389,7 +477,7 @@ final class WebKitContentBlocking {
         if !unsupported.isEmpty {
             Self.logger.error("WebKit rejected content rule feature(s): \(unsupported.joined(separator: ", "), privacy: .public)")
         }
-        Self.cachedCapabilities = resolved
+        if reliable { Self.cachedCapabilities = resolved }
         return resolved
     }
 }
@@ -402,7 +490,129 @@ private final class DroppableString {
 }
 
 private final class DroppableRules {
+    var dropped: [Int] = []
     var value: [SafariRule]
     init(_ value: [SafariRule]) { self.value = value }
     func drop() { value = [] }
+}
+
+private nonisolated struct RuleListCache: Codable, Sendable {
+    let runtime: String
+    let capabilities: Capabilities
+    let manifest: Manifest?
+
+    struct Capabilities: Codable, Sendable {
+        let resourceTypes: Set<String>
+        let loadContext: Bool
+        let redirect: Bool
+
+        init(_ capabilities: SafariRuleCapabilities) {
+            resourceTypes = capabilities.resourceTypes
+            loadContext = capabilities.loadContext
+            redirect = capabilities.redirect
+        }
+
+        var value: SafariRuleCapabilities {
+            SafariRuleCapabilities(resourceTypes: resourceTypes, loadContext: loadContext, redirect: redirect)
+        }
+    }
+
+    struct Stamp: Codable, Sendable, Equatable {
+        let signature: String
+        let allowlistHash: Data
+        let translatorVersion: Int
+        let format: UInt32
+
+        init(signature: String, allowlist: Set<String>) {
+            self.signature = signature
+            let hosts = allowlist.sorted().map { "\($0.utf8.count):\($0)" }.joined()
+            allowlistHash = Data(SHA256.hash(data: Data(hosts.utf8)))
+            translatorVersion = 1
+            format = CompiledFilterListCache.formatVersion
+        }
+    }
+
+    struct Manifest: Codable, Sendable {
+        let stamp: Stamp
+        let identifiers: [String]
+        let report: Report
+        let fallback: [Int]
+
+        var isValid: Bool {
+            report.failedRuleLists == 0 && report.ruleLists == identifiers.count &&
+                Set(identifiers).count == identifiers.count &&
+                identifiers.allSatisfy { $0.hasPrefix(WebKitContentBlocking.identifierPrefix) }
+        }
+    }
+
+    struct Report: Codable, Sendable {
+        let networkRules: Int
+        let cosmeticRules: Int
+        let ruleLists: Int
+        let failedRuleLists: Int
+        let rulesDroppedAtCompile: Int
+        let skippedRegexRules: Int
+        let skippedUnsupportedRules: Int
+        let redirectStubs: Int
+        let redirectsBlockedInstead: Int
+        let parserUnsupportedRules: Int
+        let parserInvalidRegexRules: Int
+        let messages: [String]
+
+        init(_ report: ContentBlockingEngineReport) {
+            networkRules = report.networkRules
+            cosmeticRules = report.cosmeticRules
+            ruleLists = report.ruleLists
+            failedRuleLists = report.failedRuleLists
+            rulesDroppedAtCompile = report.rulesDroppedAtCompile
+            skippedRegexRules = report.skippedRegexRules
+            skippedUnsupportedRules = report.skippedUnsupportedRules
+            redirectStubs = report.redirectStubs
+            redirectsBlockedInstead = report.redirectsBlockedInstead
+            parserUnsupportedRules = report.parserUnsupportedRules
+            parserInvalidRegexRules = report.parserInvalidRegexRules
+            messages = report.messages
+        }
+
+        var value: ContentBlockingEngineReport {
+            var report = ContentBlockingEngineReport()
+            report.networkRules = networkRules
+            report.cosmeticRules = cosmeticRules
+            report.ruleLists = ruleLists
+            report.failedRuleLists = failedRuleLists
+            report.rulesDroppedAtCompile = rulesDroppedAtCompile
+            report.skippedRegexRules = skippedRegexRules
+            report.skippedUnsupportedRules = skippedUnsupportedRules
+            report.redirectStubs = redirectStubs
+            report.redirectsBlockedInstead = redirectsBlockedInstead
+            report.parserUnsupportedRules = parserUnsupportedRules
+            report.parserInvalidRegexRules = parserInvalidRegexRules
+            report.messages = messages
+            return report
+        }
+    }
+
+    @concurrent
+    nonisolated static func read(at url: URL, runtime: String) async -> Self? {
+        guard let data = try? Data(contentsOf: url), data.count > SHA256.Digest.byteCount else { return nil }
+        let payload = data.dropFirst(SHA256.Digest.byteCount)
+        guard data.prefix(SHA256.Digest.byteCount).elementsEqual(SHA256.hash(data: payload)),
+              let cache = try? PropertyListDecoder().decode(Self.self, from: payload),
+              cache.runtime == runtime else { return nil }
+        return cache
+    }
+
+    @concurrent
+    nonisolated func write(to url: URL) async {
+        do {
+            let payload = try PropertyListEncoder().encode(self)
+            var data = Data(SHA256.hash(data: payload))
+            data.append(payload)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            Logger(subsystem: "com.orbit.browser", category: "WebKitContentBlocking")
+                .error("Could not cache WebKit rules: \(error.localizedDescription, privacy: .public)")
+        }
+    }
 }

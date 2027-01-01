@@ -41,16 +41,13 @@ final class BoostsEditorWindowController: NSWindowController {
         window.contentView = NSHostingView(rootView: BoostsEditorView(host: host).orbitEnvironment(AppEnvironment.processRoot))
         window.center()
         let controller = BoostsEditorWindowController(window: window)
+        window.delegate = controller
         openWindows[host] = controller
         controller.showWindow(nil)
         window.makeKeyAndOrderFront(nil)
         return controller
     }
 
-    override func windowDidLoad() {
-        super.windowDidLoad()
-        window?.delegate = self
-    }
 }
 
 extension BoostsEditorWindowController: NSWindowDelegate {

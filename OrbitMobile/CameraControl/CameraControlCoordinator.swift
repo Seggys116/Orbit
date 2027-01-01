@@ -23,7 +23,7 @@ final class CameraControlCoordinator {
         var resting: Set<CameraControlAction> = []
     }
 
-    private unowned let browser: MobileBrowser
+    private weak var browser: MobileBrowser?
     private weak var host: UIViewController?
     private let settings = CameraControlSettings.shared
     private let scroller = CameraControlScroller()
@@ -73,6 +73,10 @@ final class CameraControlCoordinator {
 
     func tearDown() {
         isSceneActive = false
+        browser = nil
+        armTask?.cancel()
+        armTask = nil
+        scroller.stop()
         disarm()
         tabTask?.cancel()
         settleTask?.cancel()
@@ -91,7 +95,7 @@ final class CameraControlCoordinator {
     }
 
     private func currentWish() -> Wish {
-        guard settings.isSupported, settings.isEnabled, browser.isFrontWindow else { return Wish() }
+        guard let browser, settings.isSupported, settings.isEnabled, browser.isFrontWindow else { return Wish() }
         // the empty temporary space is a home drawn in the overview, and sliding through the spaces can stop on it.
         let isWanted = (browser.presentation == .page || browser.showsHome) && browser.commandBar == nil && !browser.isSettingsPresented
         let layout = currentLayout()
@@ -100,7 +104,7 @@ final class CameraControlCoordinator {
     }
 
     private func currentLayout() -> CameraControlLayout? {
-        guard let space = browser.activeSpace else { return nil }
+        guard let browser, let space = browser.activeSpace else { return nil }
         let configuration = settings.configuration
         var layout = CameraControlLayout(kind: configuration.kind, spaceID: space.id, tabs: [], spaces: [], actions: [])
         switch configuration.kind {
@@ -123,6 +127,7 @@ final class CameraControlCoordinator {
 
     // whether an action has anything to do for the page on screen.
     private func applies(_ action: CameraControlAction) -> Bool {
+        guard let browser else { return false }
         switch action {
         case .newTab: return true
         case .tabOverview: return !browser.showsHome
@@ -150,7 +155,7 @@ final class CameraControlCoordinator {
         guard next.isWanted else {
             // the address bar and the overview are quick visits, and a camera that restarts after each one misses the
             // next press; watch() turns it off when the visit turns out long.
-            if !settings.isEnabled || !browser.isFrontWindow { disarm() }
+            if !settings.isEnabled || browser?.isFrontWindow != true { disarm() }
             return
         }
         // new controls would close an open overlay, so they wait for it to go.
@@ -171,6 +176,7 @@ final class CameraControlCoordinator {
     }
 
     private func install(_ layout: CameraControlLayout) {
+        guard let browser else { return }
         installed = layout
         shownTab = layout.tabIndex(of: wish.activeTabID) ?? 0
         shownPercent = 0
@@ -241,12 +247,14 @@ final class CameraControlCoordinator {
     }
 
     private func showCurrentSpace() {
+        guard let browser else { return }
         guard let index = installed?.spaces.firstIndex(where: { $0.id == browser.activeSpace?.id }), index != shownSpace else { return }
         shownSpace = index
         spacesPicker?.selectedIndex = index
     }
 
     private func showCurrentPercent() {
+        guard let browser else { return }
         let page = CameraControlScroller.page(in: browser)
         pageSlider?.isEnabled = page != nil
         guard let percent = page?.percent, percent != shownPercent else { return }
@@ -257,6 +265,7 @@ final class CameraControlCoordinator {
     // MARK: moving the controls
 
     func tabMoved(to index: Int) {
+        guard let browser else { return }
         guard isUsable, let tabs = installed?.tabs, tabs.indices.contains(index), index != shownTab else { return }
         shownTab = index
         tabTask?.cancel()
@@ -270,12 +279,13 @@ final class CameraControlCoordinator {
         }
         tabTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self, browser.store.tab(id) != nil else { return }
+            guard !Task.isCancelled, let browser = self?.browser, browser.store.tab(id) != nil else { return }
             browser.selectWithoutAnimation(id)
         }
     }
 
     func spaceMoved(to index: Int) {
+        guard let browser else { return }
         guard isUsable, let spaces = installed?.spaces, spaces.indices.contains(index), index != shownSpace else { return }
         shownSpace = index
         tabTask?.cancel()
@@ -290,18 +300,20 @@ final class CameraControlCoordinator {
         }
         tabTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self, browser.store.space(id) != nil else { return }
+            guard !Task.isCancelled, let self, let browser = self.browser, browser.store.space(id) != nil else { return }
             show(space: id)
         }
     }
 
     private func show(space id: SpaceID) {
+        guard let browser else { return }
         browser.captureActiveSnapshot()
         browser.switchSpaceWithoutAnimation(id)
         if browser.homeSpaceID == nil { browser.presentation = .page }
     }
 
     func pageMoved(to value: Float) {
+        guard let browser else { return }
         let percent = CameraControlTravel.snapped(Double(value))
         guard isUsable, percent != shownPercent else { return }
         shownPercent = percent
@@ -310,7 +322,7 @@ final class CameraControlCoordinator {
     }
 
     func actionMoved(_ action: CameraControlAction, to index: Int) {
-        guard index != Self.restingIndex else { return }
+        guard browser != nil, index != Self.restingIndex else { return }
         // a finger still sliding after the action ran keeps reporting, and one slide must not close two tabs.
         let isSameSlide = lastSlide.map { $0.duration(to: .now) < .milliseconds(800) } ?? false
         lastSlide = .now
@@ -376,6 +388,7 @@ final class CameraControlCoordinator {
     }
 
     private func perform(_ action: CameraControlAction) {
+        guard let browser else { return }
         switch action {
         case .newTab:
             browser.beginNewTab()
@@ -431,10 +444,10 @@ final class CameraControlCoordinator {
     // MARK: the camera
 
     // whether the controls have the page to themselves.
-    private var isUsable: Bool { wish.isWanted && host?.presentedViewController == nil }
+    private var isUsable: Bool { browser != nil && wish.isWanted && host?.presentedViewController == nil }
 
     private var canArm: Bool {
-        isUsable && isSceneActive
+        !Task.isCancelled && isUsable && isSceneActive
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
 
@@ -446,6 +459,7 @@ final class CameraControlCoordinator {
             for _ in 0..<12 where self?.host?.presentedViewController != nil {
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            guard !Task.isCancelled else { return }
             await self?.startCamera()
             self?.armTask = nil
         }
@@ -530,7 +544,9 @@ final class CameraControlCoordinator {
         let pausesForAudio = settings.configuration.pausesForAudio
         if pausesForAudio, AVAudioSession.sharedInstance().isOtherAudioPlaying || ReaderCenter.shared.controller.isPlaying { return true }
         // the window can close while a page is being asked, so nothing here reaches for it again.
-        for webView in browser.pages.liveTabIDs.compactMap({ browser.pages.existing($0)?.webView }) {
+        guard let pages = browser?.pages else { return true }
+        for webView in pages.liveTabs.map(\.webView) {
+            guard !Task.isCancelled, browser != nil else { return true }
             if webView.cameraCaptureState != .none || webView.microphoneCaptureState != .none { return true }
             if pausesForAudio, await webView.requestMediaPlaybackState() == .playing { return true }
         }

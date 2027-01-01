@@ -17,12 +17,19 @@ extension AppEnvironment {
     // Tabs on the profile move to Default first, in every window: WebKit refuses to remove a store a web view still uses.
     func deleteSiteProfile(_ id: SiteProfileID) {
         guard let profile = store.siteProfile(id) else { return }
+        let boundTabs = state.tabs.values.filter { $0.siteProfileID == id }
+        var discarded: [(environment: AppEnvironment, tabID: TabID, url: URL)] = []
         for environment in siteProfileEnvironments() {
-            for tabID in environment.state.tabs.values.filter({ $0.siteProfileID == id }).map(\.id) {
-                environment.switchSiteProfile(tabID: tabID, to: nil)
+            for tab in boundTabs where environment.webContents[tab.id] != nil {
+                let url = environment.webContents[tab.id]?.navigationState.url ?? tab.url
+                environment.discardPageForSiteProfileChange(tab.id)
+                discarded.append((environment, tab.id, url))
             }
         }
         store.deleteSiteProfile(id)
+        for page in discarded {
+            page.environment.reopenPageAfterSiteProfileChange(page.tabID, url: page.url)
+        }
         let engine = self.engine
         Task { @MainActor in
             await Self.removeSiteProfileStores([profile], engine: engine)
@@ -60,6 +67,11 @@ extension AppEnvironment {
         guard store.setSiteProfile(profileID, forTab: tabID) else { return }
         guard wasLive else { return }
 
+        discardPageForSiteProfileChange(tabID)
+        reopenPageAfterSiteProfileChange(tabID, url: liveURL ?? tab.url)
+    }
+
+    private func discardPageForSiteProfileChange(_ tabID: TabID) {
         navigationGeneration[tabID, default: 0] += 1
         releaseWebContents(for: tabID, keepingSessionState: false)
         removeNavigationState(for: tabID)
@@ -69,8 +81,10 @@ extension AppEnvironment {
         crashedTabs.remove(tabID)
         unresponsiveTabs.remove(tabID)
         store.setRendererLive(tabID, false)
+    }
 
-        materializeWebContents(for: tabID, url: liveURL ?? tab.url)
+    private func reopenPageAfterSiteProfileChange(_ tabID: TabID, url: URL) {
+        materializeWebContents(for: tabID, url: url)
         if activeTabID == tabID, !isCommandBarPresented, !isFindBarPresented {
             webContents[tabID]?.focus()
         }
