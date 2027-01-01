@@ -31,7 +31,7 @@ final class LibraryTests: XCTestCase {
     }
 
     func test_dateGroupTitle_overAWeekAgoIsAFullDate() {
-        let now = Date()
+        let now = calendar.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12))!
         let threeWeeksAgo = calendar.date(byAdding: .day, value: -21, to: now)!
         let title = LibraryDateGrouping.title(for: threeWeeksAgo, calendar: calendar, now: now)
         let dateFormatter = DateFormatter()

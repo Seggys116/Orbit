@@ -392,21 +392,36 @@ final class SystemPasswordsCancellationTests: XCTestCase {
             try String(contentsOf: features.appendingPathComponent($0 + ".swift"), encoding: .utf8)
         }.joined(separator: "\n")
 
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-session-probe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let main = directory.appendingPathComponent("main.swift")
+        try (source + "\n" + Self.probe).write(to: main, atomically: true, encoding: .utf8)
+        let binary = directory.appendingPathComponent("probe")
+
+        let build = try run("/usr/bin/xcrun", ["swiftc", "-default-isolation", "MainActor", "-o", binary.path, main.path])
+        XCTAssertEqual(build.status, 0, build.output)
+        guard build.status == 0 else { return }
+        let checks = try run(binary.path, [])
+        XCTAssertEqual(checks.status, 0, checks.output)
+        XCTAssertTrue(checks.output.contains("session checks passed"), checks.output)
+    }
+
+    // the test runner's own library paths would be picked up by the compiler
+    private func run(_ executable: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["swift", "-default-isolation=MainActor", "-"]
-        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter {
+            ["PATH", "HOME", "TMPDIR", "DEVELOPER_DIR"].contains($0.key)
+        }
         let output = Pipe()
-        process.standardInput = input
         process.standardOutput = output
         process.standardError = output
         try process.run()
-        try input.fileHandleForWriting.write(contentsOf: Data((source + "\n" + Self.probe).utf8))
-        try input.fileHandleForWriting.close()
-        let diagnostics = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
-        XCTAssertEqual(process.terminationStatus, 0, diagnostics)
-        XCTAssertTrue(diagnostics.contains("session checks passed"), diagnostics)
+        return (process.terminationStatus, text)
     }
 
     private static let probe = """
